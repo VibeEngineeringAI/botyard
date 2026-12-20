@@ -1,16 +1,16 @@
-import { useQuery } from "@tanstack/react-query";
+import { onlineManager, useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { RoutingDecision, TaskKind, UsageCounters, UsageDimension, UsageRow } from "@botyard/core";
-import { api, type UsageQuery } from "../../lib/api.ts";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import type { RoutingDecision, TaskKind, UsageCounters, UsageDimension, UsageReport, UsageRow } from "@botyard/core";
+import { api, errorMessage, type UsageQuery } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Card, EmptyState, Input, PageHeader, QueryState, Select, Table } from "../../ui/index.ts";
+import { Button, Card, EmptyState, ErrorState, Icon, Input, ListSkeleton, PageHeader, Select, Table } from "../../ui/index.ts";
 import { UsageIcon } from "../../ui/modelIcons.tsx";
 import { useProfileMap } from "../models/hooks.ts";
 import { TASKS, tokens } from "../models/logic.ts";
 import { DecisionDrawer } from "../routing/DecisionDrawer.tsx";
-import { DIMENSIONS, RANGES, ZERO, add, assignSlots, count, filterOf, fold, metricValue, money, periodLabel, refOf, sortValue, spanOf, spend, spendNotes, type Group, type Metric, type SortKey, type UsageFilters, type UsageSearch } from "./logic.ts";
+import { DIMENSIONS, RANGES, ZERO, add, assignSlots, comparableReport, count, filterOf, fold, metricValue, money, periodLabel, refOf, sortValue, spanOf, spend, spendNotes, type Group, type Metric, type SortKey, type UsageFilters, type UsageSearch } from "./logic.ts";
 import { useNames, type Named } from "./names.ts";
 import { UsageChart, seriesColor, type ChartSeries } from "./UsageChart.tsx";
 import { UsageDrawer } from "./UsageDrawer.tsx";
@@ -70,12 +70,14 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
   const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
 
   const query: UsageQuery = { from: span.from, to: span.to, bucket: span.bucket, by: [dimension], ...filters };
-  const report = useQuery({ queryKey: qk.usage.report(query), queryFn: () => api.usage.report(query), placeholderData: (previous) => previous });
+  const report = useQuery({ queryKey: qk.usage.report(query), queryFn: () => api.usage.report(query), placeholderData: (previous) => comparableReport(previous, span.bucket, dimension) });
   // Every person, bot, model and task with calls in the range: the choices the filters offer.
   const facetQuery: UsageQuery = { from: span.from, to: span.to, bucket: "all", by: ["user", "bot", "model", "task"] };
   const facets = useQuery({ queryKey: qk.usage.report(facetQuery), queryFn: () => api.usage.report(facetQuery), placeholderData: (previous) => previous });
 
-  const folded = useMemo(() => fold(report.data?.rows ?? [], dimension, span.periods), [report.data, dimension, span]);
+  // Rows counted in other periods or split another way are never folded into this view.
+  const rows = report.data && comparableReport(report.data, span.bucket, dimension)?.rows;
+  const folded = useMemo(() => fold(rows ?? [], dimension, span.periods), [rows, dimension, span]);
   // A series keeps its colour while it stays on screen, whatever the filters do.
   const memory = useRef(new Map<UsageDimension, Map<string, number>>());
   const slots = useMemo(() => {
@@ -84,7 +86,8 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
     return assignSlots(folded.groups, folded.total, taken);
   }, [folded, dimension]);
 
-  const open = openKey === undefined ? undefined : folded.groups.find((group) => group.key === openKey);
+  // On the previous view's figures a row's details would be that view's under this view's range: they wait for this one.
+  const open = openKey === undefined || report.isPlaceholderData ? undefined : folded.groups.find((group) => group.key === openKey);
   const set = (patch: UsageFilters) => {
     const next = { ...filters, ...patch };
     for (const key of Object.keys(next) as (keyof UsageFilters)[]) if (next[key] === undefined) delete next[key];
@@ -108,7 +111,7 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
             <FilterBar filters={filters} set={set} clear={() => setFilters({})} facets={facets.data?.rows ?? []} named={named} />
           </section>
 
-          <QueryState query={report}>
+          <ReportState report={report} shown={rows !== undefined}>
             {() => (
               <div className={cn("flex flex-col gap-5 transition-opacity", report.isPlaceholderData && "opacity-60")}>
                 <Charts folded={folded} slots={slots} periods={span.periods} dimension={dimension} each={each} named={named} />
@@ -125,7 +128,7 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
                 </p>
               </div>
             )}
-          </QueryState>
+          </ReportState>
         </div>
       </div>
       {decision ? (
@@ -146,6 +149,85 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
         )
       )}
     </main>
+  );
+}
+
+const loadedAt = (ms: number) => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+
+function Notice({ tone = "info", children, action }: { tone?: "info" | "alert"; children: ReactNode; action?: ReactNode }) {
+  return (
+    <div role={tone === "alert" ? "alert" : "status"} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-control border border-line bg-sunken px-3 py-2 text-[12.5px] text-subtle">
+      <span className="min-w-0 flex-1">{children}</span>
+      {action}
+    </div>
+  );
+}
+
+/**
+ * The report's state, said in words. Figures are drawn only when they are this
+ * view's (or the previous view's while this one loads, said so). A query that
+ * cannot run offline never turns into "No calls": it says it is waiting for the connection.
+ */
+/** Whether TanStack Query thinks the device is online: the same signal that pauses and resumes queries. */
+function useOnline(): boolean {
+  return useSyncExternalStore(
+    (listener) => onlineManager.subscribe(listener),
+    () => onlineManager.isOnline(),
+  );
+}
+
+function ReportState({ report, shown, children }: { report: UseQueryResult<UsageReport>; shown: boolean; children: () => ReactNode }) {
+  const online = useOnline();
+  // A retry can also wait while the tab is in the background ("paused" while online): that is still loading.
+  const retrying = report.isFetching && report.failureCount > 0;
+  const failed = report.error && !report.isFetching;
+
+  if (!shown || (report.isPlaceholderData && !online)) {
+    if (!online) {
+      return (
+        <Card role="status">
+          <EmptyState icon={<UsageIcon />} title="You are offline">
+            The figures for this view load when the connection is back.
+          </EmptyState>
+        </Card>
+      );
+    }
+    if (failed) return <ErrorState message={errorMessage(report.error)} onRetry={() => void report.refetch()} />;
+    return (
+      <div className="flex flex-col gap-2">
+        {retrying && <Notice>Could not load the figures yet. Trying again.</Notice>}
+        <ListSkeleton label="Loading usage" />
+      </div>
+    );
+  }
+
+  let notice: ReactNode = null;
+  if (report.isPlaceholderData) {
+    notice = <Notice>{retrying ? "Could not load this view yet. Trying again. The figures below are from the previous view." : "Loading this view. The figures below are from the previous view."}</Notice>;
+  } else if (!online) {
+    // Before any refresh error: offline, "Try again" could not do anything.
+    notice = <Notice>You are offline. These figures were loaded at {loadedAt(report.dataUpdatedAt)} and may be out of date.</Notice>;
+  } else if (failed) {
+    notice = (
+      <Notice
+        tone="alert"
+        action={
+          <Button size="sm" icon={<Icon.Retry size={14} />} onClick={() => void report.refetch()}>
+            Try again
+          </Button>
+        }
+      >
+        Could not refresh: {errorMessage(report.error)} These figures were loaded at {loadedAt(report.dataUpdatedAt)}.
+      </Notice>
+    );
+  } else if (retrying) {
+    notice = <Notice>Could not refresh the figures yet. Trying again.</Notice>;
+  }
+  return (
+    <div aria-busy={report.isPlaceholderData || undefined} className="flex flex-col gap-3">
+      {notice}
+      {children()}
+    </div>
   );
 }
 
@@ -232,6 +314,10 @@ function Charts({ folded, slots, periods, dimension, each, named }: ChartsProps)
   };
   const cost = spend(total);
   const cached = total.cacheReadTokens;
+  // A metric can be zero where calls were made (a free model; a call that failed before any token).
+  const callsIn = (period?: string) => groups.reduce((sum, group) => sum + (period === undefined ? group.total : (group.byPeriod.get(period) ?? ZERO)).requests, 0);
+  const zero = (whole: string, one: (period: string) => string) => (period?: string) => (callsIn(period) === 0 ? (period === undefined ? "No calls in this period" : "No calls") : period === undefined ? whole : one(period));
+  const unpricedIn = (period: string) => groups.some((group) => (group.byPeriod.get(period)?.unpricedRequests ?? 0) > 0);
 
   return (
     <section aria-label="Usage over time" className="flex flex-col gap-3">
@@ -255,7 +341,7 @@ function Charts({ folded, slots, periods, dimension, each, named }: ChartsProps)
               </span>
             </p>
           ) : (
-            <UsageChart label={`Spend per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("spend")} format={money} />
+            <UsageChart label={`Spend per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("spend")} format={money} zero={zero("Calls in this period cost nothing", (period) => (unpricedIn(period) ? "No price" : "$0"))} />
           )}
         </MetricCard>
         <MetricCard
@@ -263,7 +349,7 @@ function Charts({ folded, slots, periods, dimension, each, named }: ChartsProps)
           value={tokens(total.inputTokens + total.outputTokens)}
           notes={[`${tokens(total.inputTokens)} in, ${tokens(total.outputTokens)} out.${cached > 0 ? ` ${tokens(cached)} of the input was read from a provider's cache.` : ""}`]}
         >
-          <UsageChart label={`Tokens per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("tokens")} format={tokens} />
+          <UsageChart label={`Tokens per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("tokens")} format={tokens} zero={zero("No tokens counted in this period", () => "No tokens")} />
         </MetricCard>
         <MetricCard title="Requests" value={count(total.requests)} notes={[total.failed > 0 ? `${count(total.failed)} got no answer from any model.` : "Model calls, including titles, routing and other background work."]}>
           <UsageChart label={`Requests per ${each} by ${dimensionLabel}`} periods={periods} series={series} value={value("requests")} format={tokens} />

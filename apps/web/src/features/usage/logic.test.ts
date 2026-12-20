@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
-import type { UsageCounters, UsageRow } from "@botyard/core";
+import type { UsageCounters, UsageReport, UsageRow } from "@botyard/core";
 import { decision } from "../models/testkit.ts";
 import { callCost, priceOfCall } from "./UsageDrawer.tsx";
-import { SERIES_SLOTS, ZERO, assignSlots, filterOf, fold, money, niceCeiling, parseUsageSearch, periodLabel, spanOf, spend, spendNotes, weight } from "./logic.ts";
+import { SERIES_SLOTS, ZERO, assignSlots, comparableReport, filterOf, fold, money, niceCeiling, parseUsageSearch, periodLabel, spanOf, spend, spendNotes, weight } from "./logic.ts";
 
 const counters = (over: Partial<UsageCounters>): UsageCounters => ({ ...ZERO, ...over });
 const row = (over: Partial<UsageRow>): UsageRow => ({ ...ZERO, requests: 1, ...over });
@@ -152,3 +152,16 @@ describe("parseUsageSearch", () => {
     expect(parseUsageSearch({ range: "1y", by: "colour", task: "dance", botId: "", model: 5 })).toEqual({ range: "30d", by: "user", model: "5" });
   });
 });
+
+describe("comparableReport", () => {
+  const report = (bucket: UsageReport["bucket"], by: UsageReport["by"]): UsageReport => ({ from: "2026-11-01", to: "2026-11-28", bucket, by, rows: [], hourlyDays: 7 });
+  it("keeps the previous report only when it has the same periods and split", () => {
+    const daily = report("day", ["user"]);
+    expect(comparableReport(daily, "day", "user")).toBe(daily);
+    expect(comparableReport(daily, "hour", "user")).toBeUndefined();
+    expect(comparableReport(daily, "day", "bot")).toBeUndefined();
+    expect(comparableReport(report("day", ["user", "bot"]), "day", "user")).toBeUndefined();
+    expect(comparableReport(undefined, "day", "user")).toBeUndefined();
+  });
+});
+

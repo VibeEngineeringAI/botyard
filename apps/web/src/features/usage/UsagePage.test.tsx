@@ -1,3 +1,4 @@
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
@@ -5,18 +6,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TaskKind, UsageCounters, UsageDimension, UsageReport, UsageRow, UsageSubjectMonth } from "@botyard/core";
 import { applyEventToCache } from "../../lib/events.ts";
 import { renderWithProviders } from "../../test/render.tsx";
-import { mockApi, resetFetch } from "../../test/mockApi.ts";
+import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { atlas, decision, haiku, providers } from "../models/testkit.ts";
 import { ZERO, type UsageSearch } from "./logic.ts";
 import { UsagePage } from "./UsagePage.tsx";
 
-afterEach(resetFetch);
+afterEach(() => {
+  resetFetch();
+  onlineManager.setOnline(true);
+});
 
 const today = new Date().toISOString().slice(0, 10);
 const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
 
 interface Entry extends UsageCounters {
+  /** The UTC day; `hour` places it within the day for hourly reports. */
   period: string;
+  hour?: string;
   userId: string | null;
   botId: string;
   provider: string;
@@ -45,7 +51,7 @@ function server(data: Entry[] = entries) {
       if (query.has("userId") && (query.get("userId") === "none" ? e.userId !== null : e.userId !== query.get("userId"))) continue;
       if ((query.get("botId") ?? e.botId) !== e.botId || (query.get("model") ?? e.model) !== e.model || (query.get("task") ?? e.task) !== e.task) continue;
       const group = {
-        ...(bucket === "all" ? {} : { period: e.period }),
+        ...(bucket === "all" ? {} : { period: bucket === "hour" ? `${e.period}T${e.hour ?? "00"}` : bucket === "month" ? e.period.slice(0, 7) : e.period }),
         ...(by.includes("user") ? { userId: e.userId } : {}),
         ...(by.includes("bot") ? { botId: e.botId } : {}),
         ...(by.includes("model") || by.includes("provider") ? { provider: e.provider } : {}),
@@ -59,8 +65,16 @@ function server(data: Entry[] = entries) {
     }
     return { from: query.get("from")!, to: query.get("to")!, bucket, by, rows: [...groups.values()], hourlyDays: 7 };
   };
+  let failures = 0;
   const api = mockApi({
-    "GET /api/usage": (_b, url) => (reports.push(url.searchParams), report(url.searchParams)),
+    "GET /api/usage": (_b, url) => {
+      reports.push(url.searchParams);
+      if (failures > 0 && url.searchParams.get("bucket") !== "all") {
+        failures--;
+        return apiError(503, "unavailable", "The usage service is down.");
+      }
+      return report(url.searchParams);
+    },
     "GET /api/usage/subjects/:kind/:id": (_b, url): UsageSubjectMonth => ({
       kind: "user", id: url.pathname.split("/").at(-1)!, month: today.slice(0, 7),
       total: { ...ZERO, requests: 40, costUsd: 7.5, estimatedUsd: 1 }, days: { [today.slice(8)]: { ...ZERO, requests: 10, costUsd: 2 } },
@@ -75,7 +89,7 @@ function server(data: Entry[] = entries) {
     "GET /api/models/profiles": () => ({ items: [haiku] }),
     "GET /api/models/policies": () => ({ items: [] }),
   });
-  return { ...api, reports, callQueries, set: (next: Entry[]) => (current = next), main: () => reports.filter((q) => q.get("bucket") !== "all").at(-1)! };
+  return { ...api, reports, callQueries, set: (next: Entry[]) => (current = next), fail: (times: number) => (failures = times), main: () => reports.filter((q) => q.get("bucket") !== "all").at(-1)! };
 }
 
 /** The page with its address state held here, as the route holds it in the URL. */
@@ -246,5 +260,198 @@ describe("UsagePage", () => {
     }
     expect(api.calls.slice(before).map((call) => call.path)).toEqual(["/api/usage", "/api/usage"]);
     expect(await screen.findByRole("table", { name: "Usage by person" })).toBeTruthy();
+  });
+});
+
+describe("UsagePage when the report cannot be fetched yet", () => {
+  const hour = new Date().toISOString().slice(11, 13);
+  /** 37 calls, all in this UTC hour: in every range, daily, hourly and monthly. */
+  const thirtySeven = [entry({ hour, requests: 37, inputTokens: 37_000, outputTokens: 3_700, costUsd: 3.7 })];
+  const charts = () => within(screen.getByRole("region", { name: "Usage over time" }));
+  /** The headline figure of a metric card. */
+  const requests = () => charts().getByRole("heading", { name: "Requests" }).nextElementSibling!.textContent;
+  const hourly = (api: ReturnType<typeof server>) => api.reports.filter((q) => q.get("bucket") === "hour");
+
+  it("does not fold daily rows into hourly periods offline, and shows the 37 calls once reconnected", async () => {
+    const api = server(thirtySeven);
+    renderWithProviders(<Harness />);
+    await screen.findByRole("table", { name: "Usage by person" });
+    expect(requests()).toBe("37");
+
+    act(() => onlineManager.setOnline(false));
+    await userEvent.click(screen.getByRole("radio", { name: "24 hours" }));
+    expect(await screen.findByText("You are offline")).toBeTruthy();
+    expect(screen.getByText("The figures for this view load when the connection is back.")).toBeTruthy();
+    // No unconfirmed zero: neither the charts nor the table say there were no calls, and no old figure is shown.
+    expect(screen.queryByText("No calls in this period")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Usage over time" })).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(hourly(api)).toHaveLength(0);
+
+    act(() => onlineManager.setOnline(true));
+    await screen.findByRole("table", { name: "Usage by person" });
+    expect(hourly(api)).toHaveLength(1);
+    expect(screen.queryByText("You are offline")).toBeNull();
+    expect(requests()).toBe("37");
+    expect(charts().getAllByRole("img").map((chart) => chart.getAttribute("aria-label"))).toEqual(["Spend per hour by person", "Tokens per hour by person", "Requests per hour by person"]);
+    expect(screen.queryByText("No calls in this period")).toBeNull();
+  });
+
+  it("shows a view already loaded when offline, saying when it was loaded, and refreshes it on reconnect", async () => {
+    const api = server(thirtySeven);
+    renderWithProviders(<Harness initial={{ range: "24h", by: "user" }} />);
+    await screen.findByRole("table", { name: "Usage by person" });
+    await userEvent.click(screen.getByRole("radio", { name: "30 days" }));
+    await waitFor(() => expect(api.main().get("bucket")).toBe("day"));
+    await screen.findByRole("table", { name: "Usage by person" });
+
+    act(() => onlineManager.setOnline(false));
+    const before = hourly(api).length;
+    await userEvent.click(screen.getByRole("radio", { name: "24 hours" }));
+    // The cached hourly report is complete and this view's own: shown, and said to be possibly out of date.
+    expect(await screen.findByText(/You are offline\. These figures were loaded at \d\d:\d\d UTC and may be out of date\./)).toBeTruthy();
+    expect(requests()).toBe("37");
+    expect(hourly(api)).toHaveLength(before);
+
+    api.set([entry({ hour, requests: 40 })]);
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(requests()).toBe("40"));
+    expect(screen.queryByText(/You are offline/)).toBeNull();
+  });
+
+  it("does not show another filter's totals offline: it waits, and then shows the filtered figures", async () => {
+    server(entries);
+    renderWithProviders(<Harness />);
+    await screen.findByRole("table", { name: "Usage by person" });
+    act(() => onlineManager.setOnline(false));
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Filter by bot" }), "bot_juno");
+    expect(await screen.findByText("You are offline")).toBeTruthy();
+    expect(screen.queryByText("≈ $3.25")).toBeNull();
+    expect(screen.queryByRole("table")).toBeNull();
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(requests()).toBe("6"));
+    expect(charts().queryByText("≈ $3.25")).toBeNull();
+  });
+
+  it("does not fold one split's rows by another offline", async () => {
+    const api = server(entries);
+    renderWithProviders(<Harness />);
+    await screen.findByRole("table", { name: "Usage by person" });
+    act(() => onlineManager.setOnline(false));
+    await userEvent.click(screen.getByRole("radio", { name: "Bot" }));
+    expect(await screen.findByText("You are offline")).toBeTruthy();
+    expect(screen.queryByRole("table")).toBeNull();
+    expect(api.reports.some((q) => q.get("by") === "bot")).toBe(false);
+    act(() => onlineManager.setOnline(true));
+    const bots = await screen.findByRole("table", { name: "Usage by bot" });
+    expect(rowsOf(bots).map((cells) => cells[0])).toEqual(["Atlas", "Juno", "Total"]);
+  });
+
+  it("says the previous view is shown while loading and retrying, and shows an error rather than old figures", async () => {
+    const api = server(entries);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 40 } } });
+    renderWithProviders(<Harness />, client);
+    await screen.findByRole("table", { name: "Usage by person" });
+
+    // Same kind of period: the previous figures stay, dimmed and said to be the previous view's, while it retries.
+    api.fail(1);
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Filter by bot" }), "bot_juno");
+    expect(await screen.findByText("Could not load this view yet. Trying again. The figures below are from the previous view.")).toBeTruthy();
+    await waitFor(() => expect(requests()).toBe("6"));
+    expect(screen.queryByText(/previous view/)).toBeNull();
+
+    // Both tries fail: an error with a way to try again, not the previous filter's totals.
+    api.fail(2);
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Filter by person" }), "u_member");
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText(/The usage service is down/)).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Usage over time" })).toBeNull();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    await screen.findByRole("table", { name: "Usage by person" });
+    expect(requests()).toBe("4");
+  });
+
+  it("keeps a loaded view when a refresh fails, saying so", async () => {
+    const api = server(entries);
+    const { client } = renderWithProviders(<Harness />);
+    await screen.findByRole("table", { name: "Usage by person" });
+    api.fail(1);
+    await act(() => client.refetchQueries({ queryKey: ["usage", "report"] }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/Could not refresh: .*The usage service is down.* These figures were loaded at \d\d:\d\d UTC\./);
+    expect(charts().getByText("≈ $3.25")).toBeTruthy();
+    await userEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("does not say 'No calls' on a chart whose metric is zero where calls were made", async () => {
+    server([entry({ hour, requests: 1, inputTokens: 0, outputTokens: 0, costUsd: 0 })]);
+    renderWithProviders(<Harness initial={{ range: "24h", by: "bot" }} />);
+    await screen.findByRole("table", { name: "Usage by bot" });
+    expect(screen.queryByText("No calls in this period")).toBeNull();
+    expect(charts().getByText("Calls in this period cost nothing")).toBeTruthy();
+    expect(charts().getByText("No tokens counted in this period")).toBeTruthy();
+
+    // The column with the free call reads "$0"; a column with no calls still reads "No calls".
+    const spendChart = charts().getByRole("img", { name: "Spend per hour by bot" });
+    spendChart.focus();
+    await userEvent.keyboard("{ArrowLeft}");
+    const plot = within(spendChart.parentElement!);
+    expect((await plot.findByRole("status")).textContent).toMatch(/\$0$/);
+    await userEvent.keyboard("{ArrowLeft}");
+    expect(plot.getByRole("status").textContent).toMatch(/No calls$/);
+  });
+
+  it("says it is offline on a first visit with nothing loaded, and loads on reconnect", async () => {
+    const api = server(thirtySeven);
+    onlineManager.setOnline(false);
+    renderWithProviders(<Harness />);
+    expect(await screen.findByText("You are offline")).toBeTruthy();
+    expect(screen.queryByText("No calls in this period")).toBeNull();
+    expect(api.reports).toHaveLength(0);
+    act(() => onlineManager.setOnline(true));
+    await screen.findByRole("table", { name: "Usage by person" });
+    expect(requests()).toBe("37");
+  });
+
+  it("says it is offline rather than repeating a failed refresh that cannot be tried again yet", async () => {
+    const api = server(entries);
+    const { client } = renderWithProviders(<Harness />);
+    await screen.findByRole("table", { name: "Usage by person" });
+    api.fail(1);
+    await act(() => client.refetchQueries({ queryKey: ["usage", "report"] }));
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    act(() => onlineManager.setOnline(false));
+    expect(await screen.findByText(/You are offline\. These figures were loaded at/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(charts().getByText("≈ $3.25")).toBeTruthy();
+    act(() => onlineManager.setOnline(true));
+    await waitFor(() => expect(screen.queryByText(/You are offline/)).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("closes a row's details while the figures are the previous view's, and reopens them for this view", async () => {
+    server(entries);
+    renderWithProviders(<Harness />);
+    const table = await screen.findByRole("table", { name: "Usage by person" });
+    await userEvent.click(within(table).getByRole("button", { name: "Details for Ada Admin" }));
+    expect(await screen.findByRole("dialog", { name: "Ada Admin" })).toBeTruthy();
+    act(() => onlineManager.setOnline(false));
+    await userEvent.click(screen.getByRole("radio", { name: "7 days" }));
+    expect(await screen.findByText("You are offline")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(search().open).toBe("u_admin");
+    act(() => onlineManager.setOnline(true));
+    expect(await screen.findByRole("dialog", { name: "Ada Admin" })).toBeTruthy();
+  });
+
+  it("reads 'No price' for a spend column whose calls have no price", async () => {
+    server([entry({ requests: 2, costUsd: 1 }), entry({ period: yesterday, requests: 3, inputTokens: 900, unpricedRequests: 3, unpricedTokens: 900, provider: "prv_local", model: "local/tiny" })]);
+    renderWithProviders(<Harness initial={{ range: "7d", by: "bot" }} />);
+    await screen.findByRole("table", { name: "Usage by bot" });
+    const spendChart = charts().getByRole("img", { name: "Spend per day by bot" });
+    spendChart.focus();
+    await userEvent.keyboard("{ArrowLeft}{ArrowLeft}");
+    expect((await within(spendChart.parentElement!).findByRole("status")).textContent).toMatch(/No price$/);
   });
 });
