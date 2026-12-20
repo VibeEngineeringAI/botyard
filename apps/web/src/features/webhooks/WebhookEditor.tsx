@@ -1,20 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useEffect, useState, type ReactNode } from "react";
-import type { PublicWebhookEndpoint, WebhookInput } from "@botyard/core";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import type { PublicWebhookEndpoint } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { DurationInput } from "../../ui/DurationInput.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "../routines/AutomationColumn.tsx";
+import { DetailQueryState } from "../routines/DetailQueryState.tsx";
+import { keepNewerEdits, SaveCancelled, SaveSuperseded, useEditorClosed, withUnsaved } from "../routines/saveGuard.ts";
 import { CurlExample } from "./CurlExample.tsx";
 import { Deliveries } from "./Deliveries.tsx";
-import { SCHEMES, draftFrom, forgetSecret, peekSecret, stashSecret, toInput, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
+import { SCHEMES, draftFrom, forgetSecret, peekSecret, stashSecret, toInput, unsavedFields, validateEndpoint, type EndpointDraft, type KeySource, type Scheme } from "./model.ts";
 import { idempotencyHeader, signatureHeaders } from "./signing.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { OthersItemNote, useOwnership } from "../routines/ownership.tsx";
@@ -24,15 +26,11 @@ import { activeBots } from "../bots/archive.tsx";
 export function WebhookDetailPage() {
   const { endpointId } = useParams({ strict: false }) as { endpointId: string };
   const query = useQuery({ queryKey: qk.webhooks.detail(endpointId), queryFn: () => api.webhooks.get(endpointId) });
-  if (query.isPending || query.error || !query.data) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Webhook endpoint" leading={<BackToList to="/webhooks" label="All endpoints" />} />
-        {query.isPending ? <ListSkeleton rows={3} /> : <ErrorState message={errorMessage(query.error)} onRetry={() => void query.refetch()} />}
-      </main>
-    );
-  }
-  return <WebhookEditor key={query.data.id} endpoint={query.data} />;
+  return (
+    <DetailQueryState query={query} title="Webhook endpoint" back={{ to: "/webhooks", label: "All endpoints" }} noun="endpoint">
+      {(endpoint) => <WebhookEditor key={endpoint.id} endpoint={endpoint} />}
+    </DetailQueryState>
+  );
 }
 
 /** /webhooks/new */
@@ -60,13 +58,17 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   useEffect(() => {
     if (endpoint) forgetSecret(endpoint.id);
   }, [endpoint]);
+  // A newer copy of the endpoint arrived (someone else's change, or this form's own save reaching the
+  // cache): take its values for every field this form has not edited. Only a new copy triggers this, not a
+  // `base` change, so a save's answer is never undone by the copy still showing.
+  const merged = useRef(endpoint);
   useEffect(() => {
-    if (!endpoint) return;
+    if (!endpoint || endpoint === merged.current) return;
+    merged.current = endpoint;
     const next = draftFrom(endpoint);
-    if (!same(next, base)) {
-      setDraft((d) => (same(d, base) ? next : d));
-      setBase(next);
-    }
+    const unsaved = unsavedFields(endpoint);
+    setDraft((d) => keepNewerEdits(d, base, next, unsaved));
+    setBase(withUnsaved(next, base, unsaved));
   }, [endpoint, base]);
 
   const creating = !endpoint;
@@ -76,24 +78,38 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
   const set = <K extends keyof EndpointDraft>(k: K, v: EndpointDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof EndpointDraft) => (showErrors ? errors[k] : undefined);
 
+  const closed = useEditorClosed();
+  const lastSubmit = useRef(0);
+  const formId = useId();
   const save = useMutation({
-    mutationFn: (input: WebhookInput) => (endpoint ? api.webhooks.update(endpoint.id, input) : api.webhooks.create(input)),
-    onSuccess: (saved) => {
+    // Sent now or failed now, never paused for the network: a held save would replay on reconnect over
+    // edits made since, or after the author discarded the draft and left.
+    networkMode: "always",
+    // One save of an endpoint at a time, in the order pressed, so an earlier save can't land after a later one.
+    // A new endpoint's form has its own scope, so a create discarded while on the wire holds up no other form.
+    scope: { id: endpoint ? `webhook-save:${endpoint.id}` : `webhook-create:${formId}` },
+    mutationFn: async ({ draft: sent, submit: n }: { draft: EndpointDraft; submit: number }) => {
+      if (closed.current) throw new SaveCancelled();
+      // Still waiting its turn when a newer save was pressed: that one carries the latest draft.
+      if (n !== lastSubmit.current) throw new SaveSuperseded();
+      const input = toInput(sent, !endpoint);
+      return endpoint ? api.webhooks.update(endpoint.id, input) : api.webhooks.create(input);
+    },
+    onSuccess: (saved, { draft: sent }) => {
       void client.invalidateQueries({ queryKey: qk.webhooks.list });
       setShowErrors(false);
       if (endpoint) {
-        client.setQueryData(qk.webhooks.detail(saved.id), saved);
+        // Before the cache update, so the "changed elsewhere" effect already sees the saved base.
         const d = draftFrom(saved);
-        setBase(d);
-        setDraft(d);
-        toast.success("Endpoint saved.");
+        const unsaved = unsavedFields(saved);
+        setBase(withUnsaved(d, sent, unsaved));
+        setDraft((current) => keepNewerEdits(current, sent, d, unsaved));
+        client.setQueryData(qk.webhooks.detail(saved.id), saved);
       } else {
+        // Kept even if the author has left: the endpoint exists, and this is the only time its secret is shown.
         const { secret: plain, ...view } = saved as typeof saved & { secret?: string };
         client.setQueryData(qk.webhooks.detail(saved.id), view);
         if (plain) stashSecret(saved.id, plain);
-        toast.success("Endpoint created.");
-        leaving.current = true;
-        void navigate({ to: "/webhooks/$endpointId", params: { endpointId: saved.id } });
       }
     },
   });
@@ -132,9 +148,27 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
     onError: (e) => toast.error(errorMessage(e)),
   });
 
+  const created = !endpoint && (save.isPending || save.isSuccess);
   const submit = () => {
     setShowErrors(true);
-    if (Object.keys(errors).length === 0) save.mutate(toInput(draft, creating));
+    // A second Create while the first is on its way, or after it answered and before the endpoint's page
+    // opens, would make a second endpoint.
+    if (created) return;
+    if (Object.keys(errors).length === 0) {
+      // A save that answers after the author left neither toasts nor pulls them back to the endpoint.
+      save.mutate({ draft, submit: ++lastSubmit.current }, {
+        onSuccess: (saved) => {
+          if (closed.current) return;
+          if (endpoint) {
+            toast.success("Endpoint saved.");
+            return;
+          }
+          toast.success("Endpoint created.");
+          leaving.current = true;
+          void navigate({ to: "/webhooks/$endpointId", params: { endpointId: saved.id } });
+        },
+      });
+    }
   };
   // New endpoints follow each sender's convention for the key until you pick one yourself.
   const chooseScheme = (s: Scheme) =>
@@ -162,7 +196,7 @@ export function WebhookEditor({ endpoint }: { endpoint?: PublicWebhookEndpoint }
               </Pill>
             )}
             <ActionHint reason={!dirty && "No changes"}>
-              <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
+              <Button variant="primary" loading={save.isPending || created} disabled={!dirty} onClick={submit}>
                 {endpoint ? "Save" : "Create"}
               </Button>
             </ActionHint>

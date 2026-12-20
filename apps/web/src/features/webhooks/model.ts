@@ -50,6 +50,17 @@ export function draftFrom(e?: PublicWebhookEndpoint): EndpointDraft {
   };
 }
 
+/** Draft fields a saved endpoint does not carry: the other target's settings and headers its scheme or key source doesn't use. */
+export function unsavedFields(e: PublicWebhookEndpoint): (keyof EndpointDraft)[] {
+  const out: (keyof EndpointDraft)[] = [];
+  if (e.target.type !== "routine") out.push("routineId");
+  if (e.target.type !== "bot") out.push("botId", "promptTemplate");
+  if (e.signature.header === undefined) out.push("sigHeader");
+  if (e.idempotency.header === undefined) out.push("keyHeader");
+  if (e.idempotency.jsonPath === undefined) out.push("jsonPath");
+  return out;
+}
+
 export function toInput(d: EndpointDraft, creating: boolean): WebhookInput {
   return {
     name: d.name.trim(),

@@ -1,15 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Routine, RoutineInput, RoutineTrigger } from "@botyard/core";
 import { api, errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { Button, Dialog, ErrorState, Field, Icon, Input, ListSkeleton, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
+import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
+import { DetailQueryState } from "./DetailQueryState.tsx";
+import { keepNewerEdits, routineSaveScope, SaveCancelled, SaveSuperseded, useEditorClosed, withUnsaved } from "./saveGuard.ts";
 import { CronField, type CronValidity } from "./CronField.tsx";
 import { browserTimeZone } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
@@ -43,6 +45,11 @@ export function draftFrom(r: Routine | undefined, defaults: { botId?: string } =
   };
 }
 
+/** Draft fields a saved routine does not carry: the settings of the triggers it does not use. */
+export function unsavedFields(r: Routine): (keyof RoutineDraft)[] {
+  return [...(r.trigger.type === "schedule" ? [] : (["cron", "timezone"] as const)), ...(r.trigger.type === "webhook" ? [] : (["endpointId"] as const))];
+}
+
 export function toInput(d: RoutineDraft): RoutineInput {
   const trigger: RoutineTrigger =
     d.triggerType === "schedule"
@@ -74,23 +81,11 @@ export function validateDraft(d: RoutineDraft, cron: CronValidity, promptHidden 
 export function RoutineDetailPage() {
   const { routineId } = useParams({ strict: false }) as { routineId: string };
   const query = useQuery({ queryKey: qk.routines.detail(routineId), queryFn: () => api.routines.get(routineId) });
-  if (query.isPending) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Routine" leading={<BackToList to="/routines" label="All routines" />} />
-        <ListSkeleton rows={3} />
-      </main>
-    );
-  }
-  if (query.error || !query.data) {
-    return (
-      <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title="Routine" leading={<BackToList to="/routines" label="All routines" />} />
-        <ErrorState message={errorMessage(query.error)} onRetry={() => void query.refetch()} />
-      </main>
-    );
-  }
-  return <RoutineEditor key={query.data.id} routine={query.data} />;
+  return (
+    <DetailQueryState query={query} title="Routine" back={{ to: "/routines", label: "All routines" }} noun="routine">
+      {(routine) => <RoutineEditor key={routine.id} routine={routine} />}
+    </DetailQueryState>
+  );
 }
 
 /** /routines/new */
@@ -122,14 +117,17 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
       setBase((d) => ({ ...d, botId: first.id }));
     }
   }, [routine, draft.botId, bots]);
-  // Someone else changed the routine (or the enabled switch in the list did): take it if the form is untouched.
+  // A newer copy of the routine arrived (someone else's change, the list's enabled switch, or this form's
+  // own save reaching the cache): take its values for every field this form has not edited. Only a new
+  // copy triggers this, not a `base` change, so a save's answer is never undone by the copy still showing.
+  const merged = useRef(routine);
   useEffect(() => {
-    if (!routine) return;
+    if (!routine || routine === merged.current) return;
+    merged.current = routine;
     const next = draftFrom(routine);
-    if (!same(next, base)) {
-      setDraft((d) => (same(d, base) ? next : { ...d, enabled: next.enabled }));
-      setBase(next);
-    }
+    const unsaved = unsavedFields(routine);
+    setDraft((d) => keepNewerEdits(d, base, next, unsaved));
+    setBase(withUnsaved(next, base, unsaved));
   }, [routine, base]);
 
   const errors = validateDraft(draft, cronValidity, promptHidden);
@@ -138,26 +136,36 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
+  const closed = useEditorClosed();
+  const lastSubmit = useRef(0);
+  const formId = useId();
   const save = useMutation({
-    mutationFn: (input: RoutineInput) => {
+    // Sent now or failed now, never paused for the network: a held save would replay on reconnect over
+    // edits made since, or after the author discarded the draft and left.
+    networkMode: "always",
+    // One save of a routine at a time, in the order pressed, so an earlier save can't land after a later one.
+    // A new routine's form has its own scope, so a create discarded while on the wire holds up no other form.
+    scope: routine ? routineSaveScope(routine.id) : { id: `routine-create:${formId}` },
+    mutationFn: async ({ draft: sent, submit: n }: { draft: RoutineDraft; submit: number }) => {
+      if (closed.current) throw new SaveCancelled();
+      // Still waiting its turn when a newer save was pressed: that one carries the latest draft.
+      if (n !== lastSubmit.current) throw new SaveSuperseded();
+      const input = toInput(sent);
       if (!routine) return api.routines.create(input);
       const { prompt, ...rest } = input;
       return api.routines.update(routine.id, promptHidden ? rest : { ...rest, prompt });
     },
-    onSuccess: (saved) => {
+    onSuccess: (saved, { draft: sent }) => {
+      if (routine) {
+        // Before the cache update below, so the "changed elsewhere" effect already sees the saved base.
+        const d = draftFrom(saved);
+        const unsaved = unsavedFields(saved);
+        setBase(withUnsaved(d, sent, unsaved));
+        setDraft((current) => keepNewerEdits(current, sent, d, unsaved));
+      }
       client.setQueryData(qk.routines.detail(saved.id), saved);
       void client.invalidateQueries({ queryKey: qk.routines.list });
       setShowErrors(false);
-      if (routine) {
-        const d = draftFrom(saved);
-        setBase(d);
-        setDraft(d);
-        toast.success("Routine saved.");
-      } else {
-        toast.success("Routine created.");
-        leaving.current = true;
-        void navigate({ to: "/routines/$routineId", params: { routineId: saved.id } });
-      }
     },
   });
   const run = useMutation({
@@ -180,9 +188,28 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     },
   });
 
+  const created = !routine && (save.isPending || save.isSuccess);
   const submit = () => {
     setShowErrors(true);
-    if (Object.keys(errors).length === 0) save.mutate(toInput(draft));
+    // A second Create while the first is on its way, or after it answered and before the routine's page
+    // opens, would make a second routine.
+    if (created) return;
+    if (Object.keys(errors).length === 0) {
+      // A save that answers after the author left neither toasts nor pulls them back to the routine.
+      // (TanStack also drops per-call callbacks after unmount; `closed` does not depend on that.)
+      save.mutate({ draft, submit: ++lastSubmit.current }, {
+        onSuccess: (saved) => {
+          if (closed.current) return;
+          if (routine) {
+            toast.success("Routine saved.");
+            return;
+          }
+          toast.success("Routine created.");
+          leaving.current = true;
+          void navigate({ to: "/routines/$routineId", params: { routineId: saved.id } });
+        },
+      });
+    }
   };
   const bot = byId.get(draft.botId);
   const endpoints = webhooks.data?.items ?? [];
@@ -208,7 +235,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
               </Button>
             )}
             <ActionHint reason={!dirty && "No changes"}>
-              <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
+              <Button variant="primary" loading={save.isPending || created} disabled={!dirty} onClick={submit}>
                 {routine ? "Save" : "Create"}
               </Button>
             </ActionHint>

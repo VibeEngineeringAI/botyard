@@ -11,6 +11,7 @@ import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "./AutomationColumn.tsx";
 import { useCronDescription } from "./model.ts";
 import { OwnedList, useOwnership } from "./ownership.tsx";
+import { routineSaveScope } from "./saveGuard.ts";
 
 /** /routines: the routine list column + the selected routine. */
 export function RoutinesPage() {
@@ -113,6 +114,10 @@ export function EnabledSwitch({ r, withLabel }: { r: Routine; withLabel?: boolea
   const client = useQueryClient();
   const toast = useToast();
   const toggle = useMutation({
+    // Never held for the network (it would replay on reconnect), and in line with the editor's saves of
+    // this routine, so the two can't land out of order.
+    networkMode: "always",
+    scope: routineSaveScope(r.id),
     mutationFn: (enabled: boolean) => api.routines.update(r.id, { enabled }),
     onMutate: (enabled) => {
       client.setQueryData<List<Routine>>(qk.routines.list, (old) => old && { ...old, items: old.items.map((x) => (x.id === r.id ? { ...x, enabled } : x)) });
