@@ -83,7 +83,7 @@ describe("PolicyMatrix", () => {
   it("says when nothing covers a cell and when a cell's models are all off", async () => {
     const off = profile("pf_off", "Old", { enabled: false });
     renderWithProviders(<PolicyMatrix tasks={{ chat: { simple: ["pf_off"], standard: [], complex: [] } }} onChange={() => {}} profiles={[off]} />);
-    expect((await screen.findByTestId("effective-chat-simple")).textContent).toBe("Every model here is off. Nothing in this policy covers it: the bot's pinned model is used, or the built-in demo model.");
+    expect((await screen.findByTestId("effective-chat-simple")).textContent).toBe("Every model here is off. Nothing in this policy covers it: the bot's pinned model is used. Without one it fails, unless the workspace has no provider of its own yet (then the built-in demo model answers).");
     expect(cell("Chat · Simple").getByText("Off: skipped")).toBeTruthy();
   });
 
@@ -98,7 +98,7 @@ describe("PolicyMatrix", () => {
     const warnings = within(await screen.findByRole("list", { name: "Warnings" }))
       .getAllByRole("listitem")
       .map((li) => li.textContent);
-    expect(warnings).toEqual(["Unattended has no enabled model at any tier. Bots fall back to their pinned model, or the built-in demo model.", "Tiny is listed for tool use but does not support tools."]);
+    expect(warnings).toEqual(["Unattended has no enabled model at any tier. Bots fall back to their pinned model; without one they fail, unless the workspace has no provider of its own yet (then the built-in demo model answers).", "Tiny is listed for tool use but does not support tools."]);
     expect(cell("Tool use · Simple").getByText("No tools")).toBeTruthy();
     expect(cell("Chat · Standard").getByText(/Context windows differ a lot \(32k to 200k\)\. Compaction is planned against the smallest\./)).toBeTruthy();
   });

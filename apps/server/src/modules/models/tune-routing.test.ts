@@ -252,3 +252,75 @@ it("returns per-bot tiers only to admins on the conversation routes", async () =
     await h.close();
   }
 });
+
+describe("policy preview matches real routing", () => {
+  // Preview a policy as a bot, and resolve the same bot for real with that policy in force: same models, same order.
+  async function harness() {
+    const h = await startHarness();
+    const store = catalog(h.ctx);
+    await store.seed();
+    const models = directory(h.ctx, store, routingLog(h.ctx).record);
+    h.ctx.services.models = models;
+    const admin = await h.addUser("root", "admin");
+    await h.addProvider({ id: "local", kind: "openai-compatible" });
+    h.ctx.events.publish({ type: "models.changed" });
+    const small = await store.saveProfile({ label: "Small", provider: "local", model: "small", tier: "small" });
+    const large = await store.saveProfile({ label: "Large", provider: "local", model: "large", tier: "large" });
+    const models_ = (choices: { model: string }[]) => choices.map(c => c.model);
+    async function both(policyId: string, botId: string, task: string, text = "hi") {
+      const preview = await h.call("POST", `models/policies/${policyId}/preview`, { text, task, botId }, 200, admin);
+      const tiered = ["chat", "tool-use", "unattended"].includes(task);
+      const live = [];
+      for (const tier of tiered ? (["simple", "standard", "complex"] as const).slice(["simple", "standard", "complex"].indexOf(preview.assessment.tier)) : ["standard" as const]) {
+        live.push(...(await models.resolve(botId, task as never, tier)).candidates);
+      }
+      // `planFor` keeps policy models first and the last-resort pins after them, deduplicated.
+      const ordered = [...live.filter(c => c.profileId), ...live.filter(c => !c.profileId)];
+      const seen = new Set<string>();
+      return { preview: models_(preview.candidates), live: models_(ordered.filter(c => !seen.has(c.model) && seen.add(c.model))) };
+    }
+    return { h, store, models, small, large, both };
+  }
+
+  it("an empty task entry uses chat's models for a demo-pinned bot, as the editor says", async () => {
+    const { h, store, small, large, both } = await harness();
+    try {
+      const policy = await store.savePolicy({ name: "Sparse", tasks: { chat: { simple: [small.id], standard: [small.id], complex: [large.id] }, summarize: { simple: [], standard: [], complex: [] } } });
+      const bot = await h.addBot("Pinned", { modelPolicyId: policy.id });
+      expect(await both(policy.id, bot.id, "summarize")).toEqual({ preview: ["small"], live: ["small"] });
+      expect(await both(policy.id, bot.id, "chat")).toEqual({ preview: ["small", "large"], live: ["small", "large"] });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("a policy with nothing for the task falls to the bot's demo pin in the preview too", async () => {
+    const { h, store, small, both } = await harness();
+    try {
+      const policy = await store.savePolicy({ name: "Titles only", tasks: { title: { simple: [], standard: [small.id], complex: [] } } });
+      const pinned = await h.addBot("Pinned", { modelPolicyId: policy.id });
+      expect(await both(policy.id, pinned.id, "chat")).toEqual({ preview: ["demo"], live: ["demo"] });
+      // Behind a policy model, a demo pin is dropped once a real provider exists.
+      expect(await both(policy.id, pinned.id, "title")).toEqual({ preview: ["small"], live: ["small"] });
+      const real = await h.addBot("Real", { modelPolicyId: policy.id, routing: { primary: { provider: "local", model: "pinned" }, fallbacks: [] } });
+      expect(await both(policy.id, real.id, "title")).toEqual({ preview: ["small", "pinned"], live: ["small", "pinned"] });
+      expect(await both(policy.id, real.id, "chat")).toEqual({ preview: ["pinned"], live: ["pinned"] });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("previews the workspace default for a bot that has no policy of its own", async () => {
+    const { h, store, models, small, large, both } = await harness();
+    try {
+      const policy = (await store.policies()).find(doc => doc.data.isDefault)!.data;
+      await store.savePolicy({ tasks: { chat: { simple: [small.id], standard: [large.id], complex: [large.id] } } }, policy.id);
+      const bot = await h.addBot("Default");
+      expect((await models.policyForBot(bot.id))?.id).toBe(policy.id);
+      expect(await both(policy.id, bot.id, "chat")).toEqual({ preview: ["small", "large"], live: ["small", "large"] });
+      expect(await both(policy.id, bot.id, "title")).toEqual({ preview: ["large"], live: ["large"] });
+    } finally {
+      await h.close();
+    }
+  });
+});

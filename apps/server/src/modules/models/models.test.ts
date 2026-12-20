@@ -268,7 +268,7 @@ it("keeps profile references valid when policy creation races deletion", async (
 });
 
 it("the directory and preview agree on task inheritance, enabled profiles, and tier order", async () => {
-  const { policyCandidates } = await import("../chat/routing.ts");
+  const { routeCandidates, providerAvailability } = await import("./directory.ts");
   const a = await setup();
   await provider(a.ctx.docs);
   const small = await a.profile("small");
@@ -286,7 +286,7 @@ it("the directory and preview agree on task inheritance, enabled profiles, and t
   ] as const) {
     const live = (await a.service.resolve("bot", task, tier)).candidates;
     expect(live.flatMap(c => c.profileId ? [c.profileId] : [])).toEqual(expected);
-    expect(policyCandidates(pol, task, tier, profiles).map(c => c.profileId)).toEqual(expected);
+    expect(routeCandidates(profiles, pol, undefined, task, tier, await providerAvailability(a.ctx)).map(c => c.profileId)).toEqual(expected);
   }
 });
 

@@ -124,4 +124,109 @@ describe("PolicyEditor", () => {
       .parentElement!.querySelectorAll("li");
     expect([...tried].map((li) => li.textContent)).toEqual(["1Sonnetanthropic/claude-sonnet-5.5Tried first", "2Built-in demo modeldemoFallback"]);
   });
+
+  it("counts every bot the default really routes: pinned bots and bots whose policy is gone included", async () => {
+    const pinned = { ...atlas, id: "bot_pinned", name: "Pinned", modelPolicyId: undefined, routing: { primary: { provider: "prv_demo", model: "demo" }, fallbacks: [] } };
+    const orphan = { ...atlas, id: "bot_orphan", name: "Orphan", modelPolicyId: "pol_deleted" };
+    const onFast = { ...atlas, id: "bot_fast", name: "Quick", modelPolicyId: "pol_fast" };
+    mockApi({
+      "GET /api/models/profiles": () => ({ items: [haiku, sonnet, tiny] }),
+      "GET /api/models/policies": () => ({ items: [balanced, fast] }),
+      "GET /api/bots": () => ({ items: [atlas, pinned, orphan, onFast] }),
+    });
+    render(balanced);
+    expect(await screen.findByText("Used by Atlas, Pinned, Orphan.")).toBeTruthy();
+    expect(screen.getByText(/every bot without a policy of its own uses it, with any pinned model as the last resort/)).toBeTruthy();
+  });
+
+  it("counts its bots before a just-created policy reaches the list", async () => {
+    const fresh = policy("pol_new", "Fresh", { isDefault: true });
+    mockApi({
+      "GET /api/models/profiles": () => ({ items: [haiku] }),
+      "GET /api/models/policies": () => ({ items: [] }),
+      "GET /api/bots": () => ({ items: [{ ...atlas, modelPolicyId: undefined }] }),
+    });
+    render(fresh);
+    expect(await screen.findByText("Used by Atlas.")).toBeTruthy();
+  });
+
+  it("marks a result out of date when the inputs change or the policy is saved, and runs it again", async () => {
+    let calls = 0;
+    const api = server({
+      "POST /api/models/policies/pol_fast/preview": () => ({ ...simplePreview, candidates: [{ profileId: "pf_haiku", provider: "prv_or", model: "anthropic/claude-haiku-5.5" }], n: ++calls }),
+      "PATCH /api/models/policies/pol_fast": (body) => ({ ...fast, ...(body as object), updatedAt: 2 }),
+    });
+    render(fast);
+    // An unsaved edit, then over to Try it.
+    await userEvent.selectOptions(await screen.findByRole("combobox", { name: "Add a model to Chat · Complex" }), "pf_sonnet");
+    await userEvent.click(screen.getByRole("tab", { name: "Try it" }));
+    expect(screen.getByText(/save first to try your changes/)).toBeTruthy();
+    await userEvent.type(screen.getByRole("textbox", { name: "Request" }), "hi there");
+    await userEvent.click(screen.getByRole("button", { name: "Try it" }));
+    const result = await screen.findByTestId("preview-result");
+    expect(result.textContent).toContain("Chat · no bot · Fast");
+    expect(result.hasAttribute("data-stale")).toBe(false);
+    expect(screen.queryByText(/Out of date/)).toBeNull();
+
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Task" }), "tool-use");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "As bot (optional)" }), "bot_atlas");
+    expect((await screen.findByText(/Out of date/)).textContent).toBe("Out of date: the task and the bot changed since this result. Try it again to see what happens now.");
+    expect(screen.getByTestId("preview-result").getAttribute("data-stale")).toBe("true");
+    // Back to what it was asked with: current again.
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Task" }), "chat");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "As bot (optional)" }), "");
+    await waitFor(() => expect(screen.queryByText(/Out of date/)).toBeNull());
+
+    // Saving the edit removes the "save first" note: the old result must not pass for the new policy.
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect((await screen.findByText(/Out of date/)).textContent).toContain("the saved policy changed");
+    expect(screen.queryByText(/save first to try your changes/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(screen.queryByText(/Out of date/)).toBeNull());
+    expect(api.writes().filter((w) => w.path.endsWith("/preview"))).toHaveLength(2);
+  });
+
+  it("says which policy the chosen bot really runs on, and when nothing would answer", async () => {
+    server({ "POST /api/models/policies/pol_fast/preview": () => ({ ...simplePreview, candidates: [] }) });
+    render(fast, "try");
+    await userEvent.type(await screen.findByRole("textbox", { name: "Request" }), "hi");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "As bot (optional)" }), "bot_atlas");
+    await userEvent.click(screen.getByRole("button", { name: "Try it" }));
+    const result = await screen.findByTestId("preview-result");
+    expect(result.textContent).toContain("Chat · as Atlas · Fast. Atlas actually runs on Balanced; this shows what it would get on Fast.");
+    expect(within(result).getByRole("status").textContent).toMatch(/^None\. This policy has no enabled model for this task/);
+  });
+
+  it("says light work ignores the tier", async () => {
+    server({ "POST /api/models/policies/pol_fast/preview": () => simplePreview });
+    render(fast, "try");
+    await userEvent.type(await screen.findByRole("textbox", { name: "Request" }), "hi");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Task" }), "title");
+    await userEvent.click(screen.getByRole("button", { name: "Try it" }));
+    expect(await screen.findByText("Title is light work: it always uses its Standard list, whatever the tier below says.")).toBeTruthy();
+  });
 });
+
+const simplePreview: PolicyPreview = {
+  assessment: {
+    score: 0.1,
+    tier: "simple",
+    rawTier: "simple",
+    method: "heuristic",
+    reasons: ["short-simple-request"],
+    signals: {
+      requestChars: 8,
+      hasCode: false,
+      hasAttachment: false,
+      multiStep: false,
+      recentToolCalls: 0,
+      recentToolFailures: 0,
+      dissatisfaction: false,
+      previousIncomplete: false,
+      recentConversationTiers: [],
+      recentEscalationRate: 0,
+    },
+    basedOn: { messages: 0, conversations: 0 },
+  },
+  candidates: [],
+};

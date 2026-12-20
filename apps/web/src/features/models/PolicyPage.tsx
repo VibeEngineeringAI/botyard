@@ -7,8 +7,8 @@ import { qk } from "../../lib/queryKeys.ts";
 import { Button, Dialog, ErrorState, Field, Icon, IconButton, Input, ListSkeleton, Menu, PageHeader, Pill, Tabs, Textarea, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
-import { usePolicy, useProfiles } from "./hooks.ts";
-import { normalizeTasks } from "./logic.ts";
+import { usePolicies, usePolicy, useProfiles } from "./hooks.ts";
+import { effectivePolicy, normalizeTasks, withPolicy } from "./logic.ts";
 import { BackToModels } from "./ModelsLayout.tsx";
 import { PolicyMatrix } from "./PolicyMatrix.tsx";
 import { PreviewPanel } from "./PreviewPanel.tsx";
@@ -74,6 +74,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
   const navigate = useNavigate();
   const profiles = useProfiles();
   const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
+  const policies = usePolicies();
   const profileMap = useMemo(() => new Map((profiles.data?.items ?? []).map((p) => [p.id, p])), [profiles.data]);
 
   const [baseline, setBaseline] = useState(policy);
@@ -144,8 +145,11 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
     setChangedElsewhere(null);
   };
 
-  const usedBy = (bots.data?.items ?? []).filter((b) => b.modelPolicyId === baseline.id || (baseline.isDefault && !b.modelPolicyId && !b.routing));
-  const subtitle = baseline.isDefault ? "Workspace default: bots without a policy or a pinned model use it" : baseline.description || "Bots set to this policy use it";
+  const policyList = withPolicy(policies.data?.items ?? [], baseline);
+  const usedBy = policies.data ? (bots.data?.items ?? []).filter((b) => effectivePolicy(b, policyList)?.id === baseline.id) : [];
+  const subtitle = baseline.isDefault
+    ? "Workspace default: every bot without a policy of its own uses it, with any pinned model as the last resort"
+    : baseline.description || "Bots set to this policy use it";
 
   return (
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
@@ -226,7 +230,7 @@ export function PolicyEditor({ policy, initialTab = "models" }: { policy: ModelP
               Fix the highlighted {invalid.size === 1 ? "setting" : "settings"} to save.
             </p>
           )}
-          {bots.data && (
+          {bots.data && policies.data && (
             <p className="m-0 text-[13px] text-subtle">
               {usedBy.length === 0 ? "No bot uses this policy yet." : `Used by ${usedBy.map((b) => b.name).join(", ")}.`}
             </p>

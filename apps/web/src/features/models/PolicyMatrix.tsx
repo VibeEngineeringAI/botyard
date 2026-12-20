@@ -12,6 +12,7 @@ import {
   cellsFor,
   contextSpread,
   emptyRoute,
+  hasEntry,
   isTiered,
   normalizeTasks,
   policyWarnings,
@@ -73,7 +74,7 @@ export function PolicyMatrix({ tasks, onChange, profiles }: PolicyMatrixProps) {
             <div className="flex flex-col gap-0.5">
               <h3 className="m-0 text-[14px] font-semibold">{TASK_INFO[task].label}</h3>
               <p className="m-0 text-[12.5px] text-subtle">{TASK_INFO[task].description}</p>
-              {!tasks[task] && task !== "chat" && <p className="m-0 mt-1 text-[12px] text-subtle">No models of its own: it uses Chat's.</p>}
+              {!hasEntry(tasks, task) && task !== "chat" && <p className="m-0 mt-1 text-[12px] text-subtle">No models of its own: it uses Chat's.</p>}
             </div>
             <div className={cn("grid grid-cols-1 gap-2", isTiered(task) && "@[640px]:grid-cols-3")}>
               {cellsFor(task).map((tier) => (
@@ -247,7 +248,7 @@ function EffectiveNote({ task, tier, hasOwn, resolved }: { task: TaskKind; tier:
   if (!resolved.borrowed && resolved.profiles.length > 0) return null;
   let text: string;
   if (resolved.profiles.length === 0) {
-    text = "Nothing in this policy covers it: the bot's pinned model is used, or the built-in demo model.";
+    text = "Nothing in this policy covers it: the bot's pinned model is used. Without one it fails, unless the workspace has no provider of its own yet (then the built-in demo model answers).";
   } else {
     const from = resolved.task !== task ? `Chat · ${COMPLEXITY_LABEL[resolved.tier]}` : COMPLEXITY_LABEL[resolved.tier];
     text = `Uses ${from}: ${resolved.profiles.map((p) => p.label).join(", ")}.`;
