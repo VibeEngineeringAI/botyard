@@ -250,6 +250,11 @@ export class Coordinator implements ComputerCoordinator {
   private host?: { data: Host; version: number };
   private cycling = false;
   private pulse?: Promise<void>;
+  /**
+   * Set when shutdown starts giving the host record up. Renewals keep arming the watchdog while
+   * shutdown halts guests (which can take longer than the lease), but none may arm it after this.
+   */
+  private released = false;
   private shutdownWork?: Promise<void>;
   /** Computers with an automatic image update queued or running. */
   private readonly updates = new Set<string>();
@@ -299,6 +304,10 @@ export class Coordinator implements ComputerCoordinator {
   private async renew() {
     const { ctx } = this;
     let at = ctx.now();
+    // The local lease runs on the monotonic clock from when its write was sent. Other hosts judge
+    // the record by `at` on their wall clocks, which this write cannot precede, so a step of this
+    // host's wall clock must neither cut the lease short nor stretch it past their 30 s.
+    let sent = performance.now();
     let stored: Doc<Host> | undefined;
     if (this.host) {
       try {
@@ -315,13 +324,21 @@ export class Coordinator implements ComputerCoordinator {
         await this.fence();
         throw unavailable();
       }
-      at = ctx.now();
-      stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at }, { condition: { version: record.version } });
+      if (this.host && record.version > this.host.version && record.data.at === at) {
+        // This renewal's own write, whose answer was lost. Writing again could only lose another answer.
+        stored = record;
+      } else {
+        if (this.released) throw unavailable();
+        at = ctx.now();
+        sent = performance.now();
+        stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at }, { condition: { version: record.version } });
+      }
     }
     this.host = { data: stored.data, version: stored.version };
     if (this.fenced) throw unavailable();
-    // Clamped: a wall clock stepped back while the write was under way must not lengthen the lease.
-    const remainingMs = Math.min(hostTimeout - 5000, Math.max(1, at + hostTimeout - 5000 - ctx.now()));
+    // Shutdown has given the record up, or is giving it up: nothing may lengthen the lease now.
+    if (this.released) return;
+    const remainingMs = Math.max(1, hostTimeout - 5000 - (performance.now() - sent));
     clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
       void this.fence().catch(() => ctx.log("coordinator", "Could not terminate an unowned guest."));
@@ -1601,16 +1618,33 @@ export class Coordinator implements ComputerCoordinator {
         }
       }));
       clearInterval(this.timer);
+      this.released = true;
       const unregister = async () => {
-        // A renewal that fails meanwhile does not keep the record from being given up.
-        await this.pulse?.catch(() => {});
-        const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
-        // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
-        // a version a stalled process remembers can never match a later claim's record.
-        if (marker?.data.session === this.session) await this.ctx.docs.transact(ws, [
-          { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
-          { type: "delete", sk: sessionKey(this.session) },
-        ]);
+        // A renewal under way usually answers soon, and waiting for it spares the write below a
+        // condition failure. One that hangs must not keep the record claimed: its write is
+        // conditioned on a version the emptied record leaves behind, and it arms nothing now.
+        const pulse = this.pulse;
+        if (pulse) {
+          let timer: NodeJS.Timeout | undefined;
+          await Promise.race([pulse.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
+          clearTimeout(timer);
+        }
+        // A renewal landing between the read and the write fails the write's condition; read again.
+        for (let attempt = 0; ; attempt++) {
+          const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
+          if (marker?.data.session !== this.session) return;
+          try {
+            // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
+            // a version a stalled process remembers can never match a later claim's record.
+            await this.ctx.docs.transact(ws, [
+              { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
+              { type: "delete", sk: sessionKey(this.session) },
+            ]);
+            return;
+          } catch (error) {
+            if (!(error instanceof ConditionFailedError) || attempt === 2) throw error;
+          }
+        }
       };
       try { await deadline(unregister(), 5000, "Timed out unregistering the computer host."); }
       finally { clearTimeout(this.watchdog); }

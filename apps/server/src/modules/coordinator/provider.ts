@@ -29,6 +29,14 @@ export interface ComputerProvider {
   currentImage(distro: string): Promise<string | undefined>;
 }
 
+/**
+ * Milliseconds on the clock the coordinator and its VM children share for watchdog deadlines.
+ * Node reads process.hrtime from CLOCK_MONOTONIC on Linux, which counts from boot for every
+ * process on the machine (forked children stay in the parent's time namespace), and a wall-clock
+ * step does not move it. It stands still while the machine is suspended, as do the timers.
+ */
+export const monotonicMs = () => Number(process.hrtime.bigint()) / 1e6;
+
 /** Maximum bytes returned by one guest file read, including binary chat images. */
 export const guestFileLimit = 5 * 1024 * 1024;
 export const outputLimit = 256 * 1024;

@@ -4,7 +4,7 @@ import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
-import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
+import { guestFileLimit, monotonicMs, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
   | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2; keepFreeBytes?: number }
@@ -134,7 +134,9 @@ async function handle(request: Request & { id: number }) {
   }
 }
 // The parent can be suspended independently of its children. Let the guest
-// exit before another host can reclaim its disk after a missed heartbeat.
+// exit before another host can reclaim its disk after a missed heartbeat. Deadlines are on the
+// monotonic clock this process shares with the parent (see `monotonicMs`), so a wall-clock step
+// between the parent's send and this process's receipt neither shortens nor stretches them.
 let watchdog: NodeJS.Timeout | undefined;
 let pendingExit: NodeJS.Immediate | undefined;
 function armWatchdog(expiresAt: number) {
@@ -143,9 +145,9 @@ function armWatchdog(expiresAt: number) {
   watchdog = setTimeout(() => {
     // Process a renewal already queued in IPC before acting on an overdue timer.
     pendingExit = setImmediate(() => process.exit(72));
-  }, Math.max(1, expiresAt - Date.now()));
+  }, Math.max(1, expiresAt - monotonicMs()));
 }
-armWatchdog(Math.min(Date.now() + 25_000, Number(process.env.BOTYARD_WATCHDOG_EXPIRES_AT) || Infinity));
+armWatchdog(Math.min(monotonicMs() + 25_000, Number(process.env.BOTYARD_WATCHDOG_EXPIRES_AT) || Infinity));
 process.on("disconnect", () => process.exit(73));
 // Whichever way this process exits (the watchdog, a lost parent), a file system tool it
 // started goes with it rather than running on against the disk image. A SIGKILL from the
@@ -154,7 +156,7 @@ process.on("exit", killTools);
 process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; expiresAt: number }) => {
   if (message.op === "watchdog") {
     // An old renewal received after a blocking disk operation cannot extend the lease.
-    if (message.expiresAt > Date.now()) armWatchdog(message.expiresAt);
+    if (message.expiresAt > monotonicMs()) armWatchdog(message.expiresAt);
     return;
   }
   try {
