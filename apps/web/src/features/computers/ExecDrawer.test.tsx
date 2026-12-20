@@ -4,13 +4,19 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { Computer } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
-import { ExecForm } from "./ExecDrawer.tsx";
+import { ExecForm, ExecOutput } from "./ExecDrawer.tsx";
 import { apiError, fakeApi } from "./testApi.ts";
 
 const computer = { id: "cmp_a", botId: "b", name: "atlas-01", state: "ready", leases: [] } as unknown as Computer;
 afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
 
 describe("ExecForm", () => {
+  it("shows successful command output without an exit code", async () => {
+    renderWithProviders(<ExecOutput command="uname" result={{ stdout: "Linux", stderr: "", exitCode: 0, timedOut: false }} />);
+    expect(await screen.findByText("Linux")).toBeTruthy();
+    expect(screen.queryByText("exit 0")).toBeNull();
+  });
+
   it("runs the command with the chosen time limit and shows stdout, stderr and the exit code", async () => {
     const api = fakeApi({ "POST /api/computers/cmp_a/exec": { stdout: "Linux atlas\n", stderr: "warning: x\n", exitCode: 2, timedOut: false } });
     const user = userEvent.setup();

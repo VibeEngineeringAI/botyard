@@ -49,9 +49,10 @@ function StatusBadge({ status, exitCode }: { status: ToolStatus; exitCode?: numb
   if (status === "error") return <Pill tone="danger" dot>Error</Pill>;
   if (status === "denied") return <Pill tone="idle" dot="hollow">Denied</Pill>;
   if (status === "awaiting-approval") return <Pill tone="accent">Needs approval</Pill>;
+  if (exitCode === 0) return null;
   if (exitCode !== undefined && exitCode !== null)
     return (
-      <Pill tone={exitCode === 0 ? "ready" : "danger"} dot mono={false}>
+      <Pill tone="danger" dot mono={false}>
         exit {exitCode}
       </Pill>
     );
