@@ -358,7 +358,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
           open={confirmDelete}
           onClose={() => setConfirmDelete(false)}
           title={`Delete “${routine.name}”?`}
-          description="Its schedule stops and its run history is no longer shown. Conversations from past runs are kept."
+          description="Its schedule stops and its run history is no longer shown. Conversations from past runs are kept, under Run conversations in the routine list."
           footer={
             <>
               <Button variant="ghost" onClick={() => setConfirmDelete(false)}>

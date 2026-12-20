@@ -122,7 +122,7 @@ function RunResult({ run, othersItem }: { run: RoutineRun; othersItem: boolean }
 function OpenLink({ run, othersItem }: { run: RoutineRun; othersItem: boolean }) {
   // Someone else's run conversation is theirs: the link would only answer "not found".
   if (!run.conversationId || othersItem) return null;
-  return <RunConversationLink conversationId={run.conversationId} activityAt={run.finishedAt ?? run.startedAt ?? run.queuedAt} />;
+  return <RunTranscriptLink conversationId={run.conversationId} activityAt={run.finishedAt ?? run.startedAt ?? run.queuedAt} />;
 }
 
 export function RunConversationLink({ conversationId, activityAt }: { conversationId: string; activityAt: number }) {
@@ -131,6 +131,24 @@ export function RunConversationLink({ conversationId, activityAt }: { conversati
     <Link to="/chats/$conversationId" params={{ conversationId }} className="whitespace-nowrap text-[13px]">
       Open conversation
     </Link>
+  );
+}
+
+/**
+ * Like `RunConversationLink`, without claiming the conversation is gone. The
+ * server deletes it in a periodic sweep 30 days after its last message (not the
+ * run's finish time), so this clock can only say it may be. The chat page shows
+ * "not found" once it really is.
+ */
+export function RunTranscriptLink({ conversationId, activityAt }: { conversationId: string; activityAt: number }) {
+  const due = Date.now() - activityAt >= RUN_CONVERSATION_RETENTION_MS;
+  return (
+    <span className="inline-flex flex-col items-start gap-0.5">
+      <Link to="/chats/$conversationId" params={{ conversationId }} className="whitespace-nowrap text-[13px]">
+        Open conversation
+      </Link>
+      {due && <span className="text-[12px] text-subtle">May be deleted (kept 30 days)</span>}
+    </span>
   );
 }
 

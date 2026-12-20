@@ -11,6 +11,7 @@ import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "./AutomationColumn.tsx";
 import { useCronDescription } from "./model.ts";
 import { OwnedList, useOwnership } from "./ownership.tsx";
+import { RunConversations } from "./RunConversations.tsx";
 
 /** /routines: the routine list column + the selected routine. */
 export function RoutinesPage() {
@@ -58,6 +59,7 @@ function RoutineList() {
           />
         )}
       </QueryState>
+      <RunConversations />
     </AutomationColumn>
   );
 }
