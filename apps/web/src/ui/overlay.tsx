@@ -15,6 +15,7 @@ import {
   type ReactNode,
 } from "react";
 import { cn } from "../lib/cn.ts";
+import { closeModalDialog, showModalDialog } from "../lib/modals.ts";
 import { IconButton } from "./controls.tsx";
 import { Icon } from "./icons.tsx";
 
@@ -39,13 +40,18 @@ function useNativeDialog(open: boolean) {
     const d = ref.current;
     if (!d) return;
     if (open && !d.open) {
-      if (typeof d.showModal === "function") d.showModal();
-      else d.setAttribute("open", "");
+      showModalDialog(d);
     } else if (!open && d.open) {
-      if (typeof d.close === "function") d.close();
-      else d.removeAttribute("open");
+      closeModalDialog(d);
     }
   }, [open]);
+  // Unmounting while open (a page that renders the dialog conditionally) takes it out of the top layer.
+  useEffect(() => {
+    const d = ref.current;
+    return () => {
+      if (d?.open) closeModalDialog(d);
+    };
+  }, []);
   return ref;
 }
 
