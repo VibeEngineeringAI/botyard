@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
-import type { Bot, ComplexityTier, ModelProfile, RoutingDecision, RoutingSummary, TaskKind } from "@botyard/core";
+import type { Bot, ComplexityTier, ModelProfile, RoutingDecision, TaskKind } from "@botyard/core";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
@@ -11,7 +11,8 @@ import { qk } from "../../lib/queryKeys.ts";
 import { BotAvatar, Button, Card, EmptyState, Mono, PageHeader, Pill, QueryState, Select, Table } from "../../ui/index.ts";
 import { RoutingIcon } from "../../ui/modelIcons.tsx";
 import { useProfileMap } from "../models/hooks.ts";
-import { COMPLEXITY_LABEL, TASKS, TASK_INFO, tokens, usd } from "../models/logic.ts";
+import { COMPLEXITY_LABEL, TASKS, TASK_INFO, tokens } from "../models/logic.ts";
+import { botLabel, countersOf, summaryCost, useCallCost, type RoutingTotals } from "./cost.ts";
 import { BackToModels } from "../models/ModelsLayout.tsx";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
 import { DecisionDrawer } from "./DecisionDrawer.tsx";
@@ -72,7 +73,7 @@ export function RoutingPage() {
             </div>
             <QueryState query={summary}>{(s) => <SummaryView summary={s} profiles={profiles} />}</QueryState>
           </section>
-          <DecisionsSection filters={filters} setFilters={setFilters} bots={bots.data?.items ?? []} botMap={botMap} profiles={profiles} onOpen={setOpen} />
+          <DecisionsSection filters={filters} setFilters={setFilters} bots={bots.data?.items ?? []} botMap={botMap} botList={bots} profiles={profiles} onOpen={setOpen} />
         </div>
       </div>
       {open && <DecisionDrawer decision={open} bot={botMap.get(open.botId)} profiles={profiles} onClose={() => setOpen(null)} />}
@@ -93,19 +94,41 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
 const tierBar: Record<ComplexityTier, string> = { simple: "bg-idle/40", standard: "bg-accent/55", complex: "bg-accent" };
 const share = (n: number, total: number) => (total ? Math.round((n / total) * 100) : 0);
 
-export function SummaryView({ summary, profiles }: { summary: RoutingSummary; profiles: ReadonlyMap<string, ModelProfile> }) {
+/** "Nov 27, 00:05 – Nov 28, 00:05 UTC": the rolling window the figures cover, in the reader's time zone. */
+function windowText(from: number, to: number): string {
+  const f = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const zone = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(to).find((p) => p.type === "timeZoneName")?.value;
+  return `${f.format(from)} – ${f.format(to)}${zone ? ` ${zone}` : ""}`;
+}
+
+export function SummaryView({ summary, profiles }: { summary: RoutingTotals; profiles: ReadonlyMap<string, ModelProfile> }) {
   const totalTiers = COMPLEXITY_ORDER.reduce((n, t) => n + (summary.byTier[t] ?? 0), 0);
-  const cost = summary.byModel.reduce((n, m) => n + m.costUsd, 0);
-  const tokensIn = summary.byModel.reduce((n, m) => n + m.inputTokens, 0);
-  const tokensOut = summary.byModel.reduce((n, m) => n + m.outputTokens, 0);
+  const total = countersOf(summary.byModel);
+  const cost = summaryCost(summary.byModel);
   const models = [...summary.byModel].sort((a, b) => b.decisions - a.decisions);
+  const atLeast = summary.limited ? "+" : "";
+  const period = summary.days === 1 ? "24 hours" : `${summary.days} days`;
   return (
     <div className="flex flex-col gap-3">
+      <p className="m-0 text-[12.5px] text-subtle">
+        {summary.from !== undefined && summary.to !== undefined
+          ? `The last ${period}, to the minute: ${windowText(summary.from, summary.to)}. Usage counts whole UTC hours, so calls near either end can fall in one period and not the other.`
+          : `The last ${period}.`}
+      </p>
+      {summary.limited && (
+        <p role="status" className="m-0 rounded-control bg-sunken px-3 py-2 text-[12.5px]">
+          Partial: only the newest {summary.decisions.toLocaleString()} calls of this period were read, so every figure here is a lower bound. Choose a shorter period for exact totals.
+        </p>
+      )}
       <div className="grid grid-cols-2 gap-2 shell:grid-cols-4">
-        <Stat label="Decisions" value={summary.decisions.toLocaleString()} />
-        <Stat label="Cost" value={usd(cost)} hint={`${tokens(tokensIn)} in · ${tokens(tokensOut)} out`} />
-        <Stat label="Fallbacks" value={summary.fallbacks.toLocaleString()} hint="Calls that needed a second model" />
-        <Stat label="Escalations" value={summary.escalations.toLocaleString()} hint="Turns that stepped up a tier" />
+        <Stat label="Decisions" value={`${summary.decisions.toLocaleString()}${atLeast}`} hint={summary.turns !== undefined ? `Model calls, in ${summary.turns.toLocaleString()}${atLeast} answered turns` : "Model calls"} />
+        <Stat
+          label="Cost"
+          value={`${cost.text}${atLeast && cost.text.includes("$") ? atLeast : ""}`}
+          hint={[cost.note, `${tokens(total.inputTokens)} in · ${tokens(total.outputTokens)} out`].filter(Boolean).join(" · ")}
+        />
+        <Stat label="Fallbacks" value={`${summary.fallbacks.toLocaleString()}${atLeast}`} hint="Calls that needed a second model" />
+        <Stat label="Escalations" value={`${summary.escalations.toLocaleString()}${atLeast}`} hint="Turns that stepped up a tier" />
       </div>
       <Card className="flex flex-col gap-2.5 p-4">
         <span className="text-[13px] font-medium">Turns per complexity tier</span>
@@ -142,7 +165,9 @@ export function SummaryView({ summary, profiles }: { summary: RoutingSummary; pr
             </tr>
           </thead>
           <tbody>
-            {models.map((m) => (
+            {models.map((m) => {
+              const c = summaryCost([m]);
+              return (
               <tr key={`${m.provider}/${m.model}`}>
                 <td>
                   <div className="flex min-w-0 flex-col">
@@ -155,9 +180,13 @@ export function SummaryView({ summary, profiles }: { summary: RoutingSummary; pr
                 <td className="whitespace-nowrap text-right font-mono max-shell:hidden">
                   {tokens(m.inputTokens)} / {tokens(m.outputTokens)}
                 </td>
-                <td className="text-right font-mono">{usd(m.costUsd)}</td>
+                <td className="whitespace-nowrap text-right font-mono" title={c.note}>
+                  {c.text}
+                  {c.note && c.text.includes("$") && <span className="block text-[11.5px] text-subtle">{c.note}</span>}
+                </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </Table>
       )}
@@ -170,11 +199,13 @@ interface SectionProps {
   setFilters: (f: DecisionFilters) => void;
   bots: Bot[];
   botMap: ReadonlyMap<string, Bot>;
+  botList: BotList;
   profiles: ReadonlyMap<string, ModelProfile>;
   onOpen: (d: RoutingDecision) => void;
 }
+type BotList = { isSuccess: boolean; isError: boolean };
 
-function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen }: SectionProps) {
+function DecisionsSection({ filters, setFilters, bots, botMap, botList, profiles, onOpen }: SectionProps) {
   const decisions = useDecisionPages(qk.routing.decisions(filters), { ...filters, limit: PAGE_SIZE });
   const set = <K extends keyof DecisionFilters>(k: K, v: string) => setFilters({ ...filters, [k]: v || undefined });
   const { items } = decisions;
@@ -230,7 +261,7 @@ function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen 
           </Card>
         }
       >
-        {() => <DecisionsTable items={items} botMap={botMap} profiles={profiles} onOpen={onOpen} />}
+        {() => <DecisionsTable items={items} botMap={botMap} botList={botList} profiles={profiles} onOpen={onOpen} />}
       </QueryState>
       {decisions.historyError && <p role="alert" className="text-danger">{errorMessage(decisions.historyError)}</p>}
       {decisions.hasNextPage && (
@@ -248,7 +279,8 @@ function attemptsText(d: RoutingDecision): string | undefined {
   return `${d.attempts.length} tries${failures.length ? ` · ${[...new Set(failures)].join(", ")}` : ""}`;
 }
 
-function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDecision[]; botMap: ReadonlyMap<string, Bot>; profiles: ReadonlyMap<string, ModelProfile>; onOpen: (d: RoutingDecision) => void }) {
+function DecisionsTable({ items, botMap, botList, profiles, onOpen }: { items: RoutingDecision[]; botMap: ReadonlyMap<string, Bot>; botList: BotList; profiles: ReadonlyMap<string, ModelProfile>; onOpen: (d: RoutingDecision) => void }) {
+  const costOf = useCallCost();
   return (
     <>
       <div className="hidden shell:block">
@@ -279,7 +311,7 @@ function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDec
                   <td>
                     <span className="flex items-center gap-2">
                       {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
-                      <span className="truncate">{bot?.name ?? "Deleted bot"}</span>
+                      <span className="truncate">{botLabel(bot, botList)}</span>
                     </span>
                   </td>
                   <td>{TASK_INFO[d.task]?.label ?? d.task}</td>
@@ -296,7 +328,7 @@ function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDec
                   <td className="whitespace-nowrap text-right font-mono text-[12.5px]">
                     {d.inputTokens !== undefined || d.outputTokens !== undefined ? `${tokens(d.inputTokens ?? 0)} / ${tokens(d.outputTokens ?? 0)}` : "—"}
                   </td>
-                  <td className="text-right font-mono text-[12.5px]">{usd(d.costUsd)}</td>
+                  <td className="whitespace-nowrap text-right font-mono text-[12.5px]">{costOf(d)}</td>
                 </tr>
               );
             })}
@@ -312,7 +344,7 @@ function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDec
               <button type="button" onClick={() => onOpen(d)} className="flex w-full flex-col gap-1.5 rounded-panel border border-line bg-surface p-3.5 text-left">
                 <span className="flex items-center gap-2">
                   {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
-                  <span className="min-w-0 flex-1 truncate font-medium">{bot?.name ?? "Deleted bot"}</span>
+                  <span className="min-w-0 flex-1 truncate font-medium">{botLabel(bot, botList)}</span>
                   <span className="font-mono text-[12px] text-subtle">{shortWhen(d.at)}</span>
                 </span>
                 <span className="flex flex-wrap items-center gap-2 text-[12.5px]">
@@ -323,7 +355,7 @@ function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDec
                 <span className="flex flex-wrap gap-x-3 font-mono text-[12px] text-subtle">
                   {tries && <span className="text-ink">{tries}</span>}
                   {(d.inputTokens !== undefined || d.outputTokens !== undefined) && <span>{`${tokens(d.inputTokens ?? 0)} / ${tokens(d.outputTokens ?? 0)} tok`}</span>}
-                  <span>{usd(d.costUsd)}</span>
+                  <span>{costOf(d)}</span>
                 </span>
               </button>
             </li>
