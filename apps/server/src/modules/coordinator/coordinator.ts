@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { lstat, mkdir, open, readdir, readFile, readlink, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -45,6 +45,13 @@ type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy, guest: Guest) => 
 type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
 const ws = keys.workspace;
 const hostTimeout = 30_000;
+/**
+ * A renewal whose wall clock moved this much more than its monotonic clock while it was under way
+ * saw a step of the wall clock, and renews again at once (see `heartbeatHost`). Store latency
+ * moves both clocks alike, and slewing (NTP's usual correction) moves them apart by well under a
+ * second; a full second is a real step, and one extra write per step is cheap.
+ */
+const wallStepMs = 1000;
 /** Most disks one computer keeps aside with unsaved changes (`unsaved-*` in its folder) before the oldest is removed. */
 const maxKeptDisks = 3;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
@@ -130,7 +137,11 @@ export function wantedDiskMiB(bot: Bot) { return bot.computer.diskMiB ?? DEFAULT
 const offline = { hostId: undefined, startedAt: undefined, idleSince: undefined, shutdownAt: undefined, leases: [] };
 const unavailable = () => new CoordinatorError("not_running", "The computer is not running on this server.");
 const foreign = (c: Computer) => new CoordinatorError("not_running", `The computer is hosted elsewhere (${c.hostId}).`);
-interface Host { session: string; at: number; pid?: number; namespace?: string }
+/**
+ * `token` is new with each write of the record, so a read can tell whether one particular write
+ * landed. `at` cannot: a wall clock that steps back can repeat it.
+ */
+interface Host { session: string; at: number; pid?: number; namespace?: string; token?: string }
 
 /**
  * A local disk's stamp names the snapshot it matches: its key and the object's etag. The key
@@ -144,29 +155,33 @@ function stampMatches(stamp: string, key: string, etag: string) {
 }
 
 /**
- * Margin subtracted from this process's wall-clock claim time before deleting leftover working
- * copies at startup. File mtimes come from the kernel's coarse wall clock (which lags Date.now()
- * by a timer tick), some file systems round to whole seconds, and small NTP steps can move wall
- * time back: 2 s keeps a newer process's copy safe while still clearing leftovers from a killed
- * process (any copy newer than that is cleared when its computer next boots).
+ * At startup, a working copy that names no session (a snapshot's copy `snap_*`, a disk resize's
+ * `new-<pid>`, a marker's temporary `*.tmp`) is removed only when its computer's record, read just
+ * before, names no other host, and the copy's mtime is older than that read by more than this.
+ * Such copies are made only while the record names the host making them (a resize and a snapshot
+ * of a running guest come after its boot is recorded, and a snapshot's copy goes before the
+ * record says stopped), so a copy older than the read belongs to a host that has given the
+ * computer up, or to an earlier process of this host. The margin is for a copy another host made
+ * after the read, with an mtime stamped by a clock that runs behind this one (another host, or the
+ * server of a network volume): the host lease already fails when hosts' clocks disagree by its own
+ * 5 s margin (30 s for other hosts, 25 s for the watchdog), so the same bound is used. A copy with
+ * an mtime ahead of this clock, or one from an earlier process just before a quick restart, is kept
+ * until its computer next boots here.
  */
-const workingCopyMarginMs = 2000;
+const workingCopySkewMs = 5000;
 
-/** Removes the working copies a process killed during a snapshot, a restore or a disk resize left beside `image`. */
-async function clearWorkingCopies(image: string, olderThan?: number, stop?: () => boolean) {
+/**
+ * Removes the working copies a process killed during a snapshot, a restore or a disk resize left
+ * beside `image`, but those `spare` (given the part of the name after the disk's) keeps.
+ */
+async function clearWorkingCopies(image: string, spare?: (suffix: string, path: string) => Promise<boolean>, stop?: () => boolean) {
   const prefix = basename(image) + ".";
   for (const name of await readdir(dirname(image))) {
     if (stop?.()) return;
     const rest = name.slice(prefix.length);
     if (name.startsWith(prefix) && !["etag", "generation", "saved"].includes(rest) && !/^claim-\w+$/.test(rest)) {
       const full = join(dirname(image), name);
-      if (olderThan !== undefined) {
-        const info = await lstat(full).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        });
-        if (!info || info.mtimeMs >= olderThan) continue;
-      }
+      if (spare && await spare(rest, full)) continue;
       if (stop?.()) return;
       await rm(full, { force: true });
     }
@@ -264,7 +279,10 @@ export class Coordinator implements ComputerCoordinator {
   private reserved = 0;
   private readonly admissions = new Map<string, { apply: Admission; reject(error: unknown): void }[]>();
   private closing = false;
+  /** Runs the sweep passes. */
   private timer?: NodeJS.Timeout;
+  /** Renews the host lease, from the claim on: startup's own work can take longer than the lease. */
+  private renewals?: NodeJS.Timeout;
   private watchdog?: NodeJS.Timeout;
   private fenced = false;
   /** The host record as this process last wrote it, so a renewal needs no read. */
@@ -317,28 +335,35 @@ export class Coordinator implements ComputerCoordinator {
     this.closing = true;
     this.cancelBoots.abort();
     clearInterval(this.timer);
+    clearInterval(this.renewals);
     clearTimeout(this.watchdog);
     await Promise.all([...this.guests.values()].map(vm => vm.kill()));
   }
   // Writes on the version this process last wrote, so a takeover (or any other write) fails the
   // condition. Only when that write is refused or unanswered is the record read: a write of ours
-  // that landed but reported an error leaves the session ours at a newer version, and anything
-  // else fences this process.
+  // that landed but reported an error leaves the session ours with this write's token, and anything
+  // else fences this process. Resolves true when the wall clock stepped forward during the write.
   private async renew() {
     const { ctx } = this;
+    // Fenced, or the record given up (or being given up) by shutdown or a failed start: another host
+    // may be taking this one's computers over, and no write may make the record look alive again.
+    if (this.fenced || this.released) throw unavailable();
     let at = ctx.now();
     // The local lease runs on the monotonic clock from when its write was sent. Other hosts judge
     // the record by `at` on their wall clocks, which this write cannot precede, so a step of this
     // host's wall clock must neither cut the lease short nor stretch it past their 30 s.
     let sent = performance.now();
+    let token = randomUUID();
     let stored: Doc<Host> | undefined;
+    /** The write failed without saying whether it landed. A refused condition says it did not. */
+    let unknown = false;
     if (this.host) {
       try {
-        stored = await ctx.docs.put(ws, this.hostKey, { ...this.host.data, at }, { condition: { version: this.host.version } });
-      } catch {
-        // Refused, or no answer (the write may have landed): either way the record says where this
-        // process stands. Confirming now, not a sweep later, keeps a flaky store from running the
-        // watchdog out on a host whose writes land.
+        stored = await ctx.docs.put(ws, this.hostKey, { ...this.host.data, at, token }, { condition: { version: this.host.version } });
+      } catch (error) {
+        // Confirming now, not a sweep later, keeps a flaky store from running the watchdog out on a
+        // host whose writes land.
+        unknown = !(error instanceof ConditionFailedError);
       }
     }
     if (!stored) {
@@ -347,29 +372,48 @@ export class Coordinator implements ComputerCoordinator {
         await this.fence();
         throw unavailable();
       }
-      if (this.host && record.version > this.host.version && record.data.at === at) {
-        // This renewal's own write, whose answer was lost. Writing again could only lose another answer.
+      if (unknown && record.data.token === token) {
+        // This very write, whose answer was lost. Writing again could only lose another answer.
         stored = record;
       } else {
-        if (this.released) throw unavailable();
+        if (this.fenced || this.released) throw unavailable();
         at = ctx.now();
         sent = performance.now();
-        stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at }, { condition: { version: record.version } });
+        token = randomUUID();
+        stored = await ctx.docs.put(ws, this.hostKey, { ...record.data, at, token }, { condition: { version: record.version } });
       }
     }
     this.host = { data: stored.data, version: stored.version };
     if (this.fenced) throw unavailable();
     // Shutdown has given the record up, or is giving it up: nothing may lengthen the lease now.
-    if (this.released) return;
-    const remainingMs = Math.max(1, hostTimeout - 5000 - (performance.now() - sent));
+    if (this.released) return false;
+    await this.armLease(sent);
+    return ctx.now() - at - (performance.now() - sent) > wallStepMs;
+  }
+  /**
+   * Arms this process's watchdog, and its guests', for the lease of a write of the host record sent
+   * at `sent` on the monotonic clock. A lease already run out (the answer came after a stall of the
+   * event loop) fences this process instead: its watchdog was due, and another host may take over.
+   */
+  private async armLease(sent: number) {
+    const remainingMs = hostTimeout - 5000 - (performance.now() - sent);
+    if (remainingMs <= 0) {
+      await this.fence();
+      throw unavailable();
+    }
     clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
-      void this.fence().catch(() => ctx.log("coordinator", "Could not terminate an unowned guest."));
+      void this.fence().catch(() => this.ctx.log("coordinator", "Could not terminate an unowned guest."));
     }, remainingMs).unref();
     this.provider.renewHostLease?.(remainingMs);
   }
   private heartbeatHost() {
-    this.pulse ??= this.renew().finally(() => { this.pulse = undefined; });
+    this.pulse ??= (async () => {
+      // A forward step of the wall clock while the write was under way left `at` that much older to
+      // hosts reading that clock (other host ids on this machine), which take over at 30 s. Waiting
+      // for the next renewal would leave it so for up to 5 s more; one more write now puts it right.
+      if (await this.renew()) await this.renew();
+    })().finally(() => { this.pulse = undefined; });
     return this.pulse;
   }
   async initialize() {
@@ -388,51 +432,67 @@ export class Coordinator implements ComputerCoordinator {
       { type: "put", sk: sessionKey(this.session), data: {}, condition: "absent" },
     ];
     if (prior?.data.session) claim.push({ type: "delete", sk: sessionKey(prior.data.session) });
-    // Captured before the claim so a working copy created by a newer process after a stall has a newer mtime.
-    const claimedWallAt = Date.now();
     // The first lease runs, like every renewal's, on the monotonic clock from when the claim was sent.
     const sent = performance.now();
     try {
-      await ctx.docs.transact(ws, claim);
-      // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
-      this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
-    } catch (error) {
-      // The answer was lost, not the claim: if the record names this session, the whole transaction landed.
-      if (error instanceof ConditionFailedError) throw error;
-      const record = await ctx.docs.get<Host>(ws, this.hostKey);
-      if (record?.data.session !== this.session) throw error;
-      this.host = { data: record.data, version: record.version };
-    }
-    try {
-      const remainingMs = hostTimeout - 5000 - (performance.now() - sent);
-      if (remainingMs <= 0) {
-        await this.fence();
-        throw unavailable();
+      try {
+        await ctx.docs.transact(ws, claim);
+        // A put raises the version by one. Should the store disagree, the first renewal's condition fails and it reads the record.
+        this.host = { data: JSON.parse(JSON.stringify(host)) as Host, version: (prior?.version ?? 0) + 1 };
+      } catch (error) {
+        // The answer was lost, not the claim: if the record names this session, the whole transaction landed.
+        if (error instanceof ConditionFailedError) throw error;
+        const record = await ctx.docs.get<Host>(ws, this.hostKey);
+        if (record?.data.session !== this.session) throw error;
+        this.host = { data: record.data, version: record.version };
       }
-      clearTimeout(this.watchdog);
-      this.watchdog = setTimeout(() => {
-        void this.fence().catch(() => ctx.log("coordinator", "Could not terminate an unowned guest."));
-      }, remainingMs).unref();
+      await this.armLease(sent);
+      // Renewals start with the claim: the work below reads and reconciles every computer record and
+      // may take longer than the lease on a slow store.
+      this.renewals = setInterval(() => {
+        void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
+      }, 5000).unref();
       await retryEvents(ctx);
-      const records: ComputerDoc[] = [];
-      for (const doc of await this.records()) records.push(await this.reconcile(doc));
+      if (this.fenced) throw unavailable();
+      for (const doc of await this.records()) {
+        // Fenced, another host may be recovering these records now.
+        if (this.fenced) throw unavailable();
+        await this.reconcile(doc);
+      }
       // Copies left by a process killed mid-copy would otherwise stay until their computer next boots here.
-      const elsewhere = new Set(records.filter(d => d.data.hostId && d.data.hostId !== ctx.config.hostId).map(d => d.data.id));
       const root = join(ctx.config.dataDir, "computers");
       const folders = await readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return [];
         throw error;
       });
-      const olderThan = claimedWallAt - workingCopyMarginMs;
+      // A restore downloads into `<disk>.<session>`. Another process on a shared data volume may be
+      // between that download and moving it into place, with nothing written to it for as long as
+      // it likes, so no age makes such a copy safe to remove. Its session does: a process registers
+      // its session before making any copy, and a session no longer registered gave its claim up or
+      // had it taken over, so its boot can no longer succeed and nothing it holds is lost.
+      const sessions = new Map<string, Promise<boolean>>();
+      const registered = (session: string) => {
+        let known = sessions.get(session);
+        if (!known) sessions.set(session, known = ctx.docs.get(ws, sessionKey(session)).then(doc => doc !== null && doc !== undefined));
+        return known;
+      };
       for (const folder of folders) {
         if (this.fenced) throw unavailable();
-        if (folder.isDirectory() && /^[\w.:-]+$/.test(folder.name) && !elsewhere.has(folder.name)) {
-          await clearWorkingCopies(this.path(folder.name), olderThan, () => this.fenced);
-        }
+        if (!folder.isDirectory() || !/^[\w.:-]+$/.test(folder.name)) continue;
+        const readAt = Date.now();
+        const current = await this.record(folder.name);
+        if (current?.data.hostId && current.data.hostId !== ctx.config.hostId) continue;
+        await clearWorkingCopies(this.path(folder.name), async (suffix, path) => {
+          if (/^host_\w+$/.test(suffix)) return suffix === this.session || await registered(suffix);
+          const info = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return undefined;
+            throw error;
+          });
+          return !info || info.mtimeMs >= readAt - workingCopySkewMs;
+        }, () => this.fenced);
       }
       if (this.fenced) throw unavailable();
       this.timer = setInterval(() => {
-        void this.heartbeatHost().catch(() => ctx.log("coordinator", "Host heartbeat failed."));
         if (this.closing) return;
         // Each sweep pass tracks its own in-flight work so a slow call in one does not hold the
         // others back, while no kind runs two passes over the same work at once.
@@ -450,22 +510,16 @@ export class Coordinator implements ComputerCoordinator {
         }
       }, 5000).unref();
     } catch (error) {
+      // Every failure from the claim on may follow a claim that landed: give it up.
       this.closing = true;
+      this.released = true;
       clearInterval(this.timer);
       this.timer = undefined;
+      clearInterval(this.renewals);
+      this.renewals = undefined;
       clearTimeout(this.watchdog);
       this.watchdog = undefined;
-      const release = (async () => {
-        const marker = await ctx.docs.get<Host>(ws, this.hostKey);
-        if (marker?.data.session === this.session) {
-          await ctx.docs.transact(ws, [
-            { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
-            { type: "delete", sk: sessionKey(this.session) },
-          ]);
-        }
-      })();
-      release.catch(() => {});
-      await deadline(release, 5000, "Timed out releasing the host claim after a failed start.")
+      await deadline(this.unregister(), 5000, "Timed out releasing the host claim after a failed start.")
         .catch(() => ctx.log("coordinator", "Could not release the host claim after a failed start."));
       throw error;
     }
@@ -1708,6 +1762,34 @@ export class Coordinator implements ComputerCoordinator {
       }
     }
   }
+  /** Gives the host record up, if it still names this session. Only once `released` is set. */
+  private async unregister() {
+    // A renewal under way usually answers soon, and waiting for it spares the write below a
+    // condition failure. One that hangs must not keep the record claimed: its write is
+    // conditioned on a version the emptied record leaves behind, and it arms nothing now.
+    const pulse = this.pulse;
+    if (pulse) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([pulse.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
+      clearTimeout(timer);
+    }
+    // A renewal landing between the read and the write fails the write's condition; read again.
+    for (let attempt = 0; ; attempt++) {
+      const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
+      if (marker?.data.session !== this.session) return;
+      try {
+        // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
+        // a version a stalled process remembers can never match a later claim's record.
+        await this.ctx.docs.transact(ws, [
+          { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
+          { type: "delete", sk: sessionKey(this.session) },
+        ]);
+        return;
+      } catch (error) {
+        if (!(error instanceof ConditionFailedError) || attempt === 2) throw error;
+      }
+    }
+  }
   shutdown() {
     this.closing = true;
     this.cancelBoots.abort();
@@ -1727,36 +1809,19 @@ export class Coordinator implements ComputerCoordinator {
         }
       }));
       clearInterval(this.timer);
+      clearInterval(this.renewals);
       this.released = true;
-      const unregister = async () => {
-        // A renewal under way usually answers soon, and waiting for it spares the write below a
-        // condition failure. One that hangs must not keep the record claimed: its write is
-        // conditioned on a version the emptied record leaves behind, and it arms nothing now.
-        const pulse = this.pulse;
-        if (pulse) {
-          let timer: NodeJS.Timeout | undefined;
-          await Promise.race([pulse.catch(() => {}), new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
-          clearTimeout(timer);
-        }
-        // A renewal landing between the read and the write fails the write's condition; read again.
-        for (let attempt = 0; ; attempt++) {
-          const marker = await this.ctx.docs.get<Host>(ws, this.hostKey);
-          if (marker?.data.session !== this.session) return;
-          try {
-            // Emptied rather than deleted, so its version only ever rises: a renewal conditioned on
-            // a version a stalled process remembers can never match a later claim's record.
-            await this.ctx.docs.transact(ws, [
-              { type: "put", sk: this.hostKey, data: { session: "", at: marker.data.at }, condition: { version: marker.version } },
-              { type: "delete", sk: sessionKey(this.session) },
-            ]);
-            return;
-          } catch (error) {
-            if (!(error instanceof ConditionFailedError) || attempt === 2) throw error;
-          }
-        }
-      };
-      try { await deadline(unregister(), 5000, "Timed out unregistering the computer host."); }
-      finally { clearTimeout(this.watchdog); }
+      // Sweep passes still under way (the timer starts no more once closing): the stores close after
+      // shutdown, so wait for them, bounded alongside unregistering. Only reads the passes' slots.
+      const passes = Promise.allSettled([this.eventSweep, this.recoverySweep, this.maintenanceSweep]);
+      let passTimer: NodeJS.Timeout | undefined;
+      const passesDone = Promise.race([passes, new Promise<void>(resolve => { passTimer = setTimeout(resolve, 5000); })])
+        .finally(() => clearTimeout(passTimer));
+      try { await deadline(this.unregister(), 5000, "Timed out unregistering the computer host."); }
+      finally {
+        clearTimeout(this.watchdog);
+        await passesDone;
+      }
       const failed = results.find(r => r.status === "rejected");
       if (failed) throw failed.reason;
     })();
