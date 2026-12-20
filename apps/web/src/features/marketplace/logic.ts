@@ -6,12 +6,13 @@ export const BUILTIN_SOURCE = "builtin";
 
 /** The browse tabs. `installed` and `updates` filter on the client; the rest map to `?type=`. */
 export type BrowseTab = "all" | "skill" | "mcp" | "bundle" | "installed" | "updates";
-export const BROWSE_TABS: { key: Exclude<BrowseTab, "updates">; label: string }[] = [
+export const BROWSE_TABS: { key: BrowseTab; label: string }[] = [
   { key: "all", label: "All" },
   { key: "skill", label: "Skills" },
   { key: "mcp", label: "MCP servers" },
   { key: "bundle", label: "Bundles" },
   { key: "installed", label: "Installed" },
+  { key: "updates", label: "Updates" },
 ];
 
 export interface BrowseSearch {
