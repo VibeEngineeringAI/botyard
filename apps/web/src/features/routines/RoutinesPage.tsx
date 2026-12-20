@@ -9,7 +9,7 @@ import { BotAvatar, EmptyState, Icon, QueryState, StatusDot, Switch, toneText, u
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { AutomationColumn, AutomationLayout, PickOne } from "./AutomationColumn.tsx";
-import { useCronDescription } from "./model.ts";
+import { updateRoutine, useCronDescription } from "./model.ts";
 import { OwnedList, useOwnership } from "./ownership.tsx";
 
 /** /routines: the routine list column + the selected routine. */
@@ -113,11 +113,11 @@ export function EnabledSwitch({ r, withLabel }: { r: Routine; withLabel?: boolea
   const client = useQueryClient();
   const toast = useToast();
   const toggle = useMutation({
-    mutationFn: (enabled: boolean) => api.routines.update(r.id, { enabled }),
+    // Through updateRoutine so a slow answer cannot replace a newer copy of the routine in the cache.
+    mutationFn: (enabled: boolean) => updateRoutine(client, r.id, { enabled }),
     onMutate: (enabled) => {
       client.setQueryData<List<Routine>>(qk.routines.list, (old) => old && { ...old, items: old.items.map((x) => (x.id === r.id ? { ...x, enabled } : x)) });
     },
-    onSuccess: (updated) => client.setQueryData(qk.routines.detail(r.id), updated),
     onError: (err) => toast.error(errorMessage(err)),
     onSettled: () => void client.invalidateQueries({ queryKey: qk.routines.all }),
   });
