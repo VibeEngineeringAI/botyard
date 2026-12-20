@@ -75,10 +75,14 @@ export { conversationVisibleTo };
 const MAX_USER_MESSAGE_CHARS = 200_000;
 const MAX_MEMBERS = 50;
 
-/** Validates people for a group chat: each must exist; the owner is a participant anyway and is left out. */
-async function checkMembers(ctx: AppContext, ids: string[], ownerId: string): Promise<string[]> {
+/**
+ * Validates people for a group chat: each must exist; the owner is a participant anyway and is left out.
+ * `present` are already in the chat and may be kept even if their account was deleted since, so a client
+ * can send the roster it read back with an addition (PROTOCOL.md).
+ */
+async function checkMembers(ctx: AppContext, ids: string[], ownerId: string, present: readonly string[] = []): Promise<string[]> {
   const unique = [...new Set(ids)].filter((id) => id !== ownerId);
-  const found = await Promise.all(unique.map((id) => KEY_PATTERN.test(keys.user(id)) ? ctx.docs.get(keys.workspace, keys.user(id)) : null));
+  const found = await Promise.all(unique.map((id) => present.includes(id) || (KEY_PATTERN.test(keys.user(id)) && ctx.docs.get(keys.workspace, keys.user(id)))));
   const missing = unique.filter((_, i) => !found[i]);
   if (missing.length) throw new HttpError(400, "invalid_request", `Unknown person: ${missing.join(", ")}`);
   if (unique.length > MAX_MEMBERS) throw new HttpError(400, "invalid_request", `A group chat can include at most ${MAX_MEMBERS} other people.`);
@@ -495,7 +499,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         if (patch.memberIds !== undefined || patch.memberEmails !== undefined) {
           if (existing.kind !== "group" || !existing.ownerId) throw new HttpError(400, "invalid_request", "Only a group chat someone started can include other people.");
           if (existing.ownerId !== viewer.userId) throw new HttpError(403, "forbidden", "Only the person who started this group chat can change who is in it.");
-          memberIds = await checkMembers(ctx, (await requestedMembers(ctx, viewerOf(c), patch)) ?? [], existing.ownerId);
+          memberIds = await checkMembers(ctx, (await requestedMembers(ctx, viewerOf(c), patch)) ?? [], existing.ownerId, existing.memberIds);
         }
         let botIds: string[] | undefined;
         if (patch.botIds) {

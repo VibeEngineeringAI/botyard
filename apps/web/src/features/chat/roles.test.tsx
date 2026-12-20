@@ -366,8 +366,8 @@ describe("adding people to a group", () => {
   it("lets the group's owner add people by email and shows unknown addresses", async () => {
     let attempt = 0;
     const api = serve(testAdmin, {
-      "PATCH /api/conversations/g_launch": (b) =>
-        attempt++ === 0 ? apiError(400, "unknown_member", "No account uses nobody@example.com.") : { ...fixtureConversations.find((c) => c.id === "g_launch")!, ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"], ...(b as object) },
+      "PATCH /api/conversations/g_launch": () =>
+        attempt++ === 0 ? apiError(400, "unknown_member", "No account uses nobody@example.com.") : { ...fixtureConversations.find((c) => c.id === "g_launch")!, ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] },
     });
     renderThread("g_launch", testAdmin);
     const header = await screen.findByRole("banner");
@@ -382,7 +382,104 @@ describe("adding people to a group", () => {
     await userEvent.type(field, "kit@example.com");
     await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
     expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
-    expect(api.writes().map((w) => w.body)).toEqual([{ memberEmails: ["nobody@example.com"] }, { memberEmails: ["kit@example.com"] }]);
+    // The member list is replaced on the server, so everyone already there goes with the new address.
+    expect(api.writes().map((w) => w.body)).toEqual([
+      { memberIds: [testMember.id, "u_sam"], memberEmails: ["nobody@example.com"] },
+      { memberIds: [testMember.id, "u_sam"], memberEmails: ["kit@example.com"] },
+    ]);
+  });
+
+  const group = () => fixtureConversations.find((c) => c.id === "g_launch")!;
+  const openMembers = async () => {
+    const header = await screen.findByRole("banner");
+    await userEvent.click(within(header).getByRole("button", { name: "Members" }));
+    return screen.findByRole("dialog", { name: "Members" });
+  };
+
+  it("keeps everyone already in the chat, as the server has them when saving", async () => {
+    // The page loaded with Mo and Sam; Sam left and Lee joined before the owner pressed Add.
+    let reads = 0;
+    const api = serve(testAdmin, {
+      "GET /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: reads++ === 0 ? [testMember.id, "u_sam"] : [testMember.id, "u_lee"] }),
+      "PATCH /api/conversations/g_launch": (b) => ({ ...group(), ownerId: testAdmin.id, memberIds: [...(b as { memberIds: string[] }).memberIds, "u_kit"] }),
+    });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(api.writes().map((w) => w.body)).toEqual([{ memberIds: [testMember.id, "u_lee"], memberEmails: ["kit@example.com"] }]);
+    expect((within(drawer).getByLabelText("Add people by email") as HTMLInputElement).value).toBe("");
+  });
+
+  it("leaves the address in the field when saving fails, and saves it on retry", async () => {
+    let attempt = 0;
+    const api = serve(testAdmin, {
+      "PATCH /api/conversations/g_launch": () =>
+        attempt++ === 0 ? apiError(503, "unavailable", "The server is busy. Try again.") : { ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] },
+    });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect((await within(drawer).findByRole("alert")).textContent).toContain("The server is busy. Try again.");
+    expect(field.value).toBe("kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(field.value).toBe("");
+    expect(api.writes().map((w) => w.body)).toEqual([
+      { memberIds: [testMember.id, "u_sam"], memberEmails: ["kit@example.com"] },
+      { memberIds: [testMember.id, "u_sam"], memberEmails: ["kit@example.com"] },
+    ]);
+  });
+
+  it("sends nothing for the owner's own address", async () => {
+    const api = serve(testAdmin);
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "Admin@Example.com");
+    expect(within(drawer).getByText("You started this chat, so you're already in it.")).toBeTruthy();
+    expect((within(drawer).getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "{Enter}");
+    expect(api.writes()).toEqual([]);
+  });
+
+  it("counts only the people who were not there yet", async () => {
+    serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "kit@example.com, mo@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("Added 1 person. The rest were already in this chat.")).toBeTruthy();
+  });
+
+  it("saves one addition at a time and keeps what was typed meanwhile", async () => {
+    let release!: () => void;
+    const saved = new Promise<void>((resolve) => (release = resolve));
+    const api = serve(testAdmin, {
+      "PATCH /api/conversations/g_launch": async () => (await saved, { ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam", "u_kit"] }),
+    });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    const field = within(drawer).getByLabelText("Add people by email") as HTMLInputElement;
+    await userEvent.type(field, "kit@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    await userEvent.type(field, ", lee@example.com{Enter}");
+    expect(api.writes()).toHaveLength(1);
+    release();
+    expect(await screen.findByText("Added kit@example.com.")).toBeTruthy();
+    expect(field.value).toBe("kit@example.com, lee@example.com");
+  });
+
+  it("says so when the person is already in the chat", async () => {
+    serve(testAdmin, { "PATCH /api/conversations/g_launch": () => ({ ...group(), ownerId: testAdmin.id, memberIds: [testMember.id, "u_sam"] }) });
+    renderThread("g_launch", testAdmin);
+    const drawer = await openMembers();
+    await userEvent.type(within(drawer).getByLabelText("Add people by email"), "mo@example.com");
+    await userEvent.click(within(drawer).getByRole("button", { name: "Add" }));
+    expect(await screen.findByText("mo@example.com is already in this chat.")).toBeTruthy();
   });
 
   it("is not offered to someone who did not start the group", async () => {

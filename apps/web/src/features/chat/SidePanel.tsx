@@ -1,7 +1,7 @@
 /** Right panel: the bot's computer, capabilities and routines (direct), or members (group). */
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link, useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -312,28 +312,50 @@ function LeaveGroup({ conversationId }: { conversationId: string }) {
   );
 }
 
-/** The group's owner adds people by email (`memberEmails`); unknown addresses come back named. */
+/**
+ * The group's owner adds people by email; unknown addresses come back named.
+ * PATCH `memberIds`/`memberEmails` replaces the whole member list (PROTOCOL.md), so the request carries
+ * everyone already in the chat as well as the new addresses. That list is read just before saving, not
+ * taken from the cache: a cached roster could drop someone added since or bring back someone who left.
+ * A member leaving, or the owner changing the list in another tab, between that read and the save is still
+ * overwritten; closing that needs an additive change on the server (see PROTOCOL.md).
+ */
 function AddPeople({ conversationId }: { conversationId: string }) {
   const client = useQueryClient();
   const toast = useToast();
+  const { user } = useViewer();
   const [text, setText] = useState("");
+  // What was in the field when Add was pressed: text typed while saving is not cleared afterwards.
+  const submitted = useRef("");
   const add = useMutation({
-    mutationFn: (memberEmails: string[]) => api.conversations.update(conversationId, { memberEmails }),
-    onSuccess: (c, emails) => {
+    mutationFn: async (memberEmails: string[]) => {
+      const current = await api.conversations.get(conversationId);
+      const conversation = await api.conversations.update(conversationId, { memberIds: current.memberIds, memberEmails });
+      return { conversation, added: conversation.memberIds.filter((id) => !(current.memberIds ?? []).includes(id)).length };
+    },
+    onSuccess: ({ conversation: c, added }, emails) => {
       client.setQueryData(qk.conversations.detail(c.id), c);
       void client.invalidateQueries({ queryKey: qk.conversations.people(c.id) });
       void client.invalidateQueries({ queryKey: qk.conversations.list });
-      setText("");
-      toast.success(emails.length === 1 ? `Added ${emails[0]}.` : `Added ${emails.length} people.`);
+      setText((now) => (now === submitted.current ? "" : now));
+      toast.success(addedMessage(emails, added));
     },
   });
-  const emails = parseEmails(text);
+  const listed = parseEmails(text);
+  // The owner is in the chat already; sending their own address would add no one.
+  const own = user.email.toLowerCase();
+  const emails = listed.filter((email) => email !== own);
+  const onlySelf = listed.length > 0 && emails.length === 0;
   return (
     <form
       className="mt-2 flex flex-col gap-2"
       onSubmit={(e) => {
         e.preventDefault();
-        if (emails.length) add.mutate(emails);
+        // One save at a time: two would each send the list as it was before the other.
+        if (emails.length && !add.isPending) {
+          submitted.current = text;
+          add.mutate(emails);
+        }
       }}
     >
       <label htmlFor={`add-people-${conversationId}`} className="text-[13px] font-medium">
@@ -347,15 +369,27 @@ function AddPeople({ conversationId }: { conversationId: string }) {
           autoComplete="off"
           placeholder="sam@example.com"
           value={text}
-          onChange={(e) => (setText(e.target.value), add.reset())}
+          onChange={(e) => {
+            setText(e.target.value);
+            // Clears an old error; never detaches a save still running.
+            if (add.isError) add.reset();
+          }}
         />
         <Button type="submit" disabled={emails.length === 0} loading={add.isPending}>
           Add
         </Button>
       </div>
+      {onlySelf && <p className="m-0 text-[13px] text-subtle">You started this chat, so you're already in it.</p>}
       {add.error && <AddressErrors error={add.error} emails={add.variables ?? []} />}
     </form>
   );
+}
+
+function addedMessage(emails: string[], added: number): string {
+  if (added === 0) return emails.length === 1 ? `${emails[0]} is already in this chat.` : "Everyone you listed is already in this chat.";
+  if (emails.length === 1) return `Added ${emails[0]}.`;
+  const people = added === 1 ? "1 person" : `${added} people`;
+  return added < emails.length ? `Added ${people}. The rest were already in this chat.` : `Added ${people}.`;
 }
 
 function initials(name: string): string {

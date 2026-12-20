@@ -330,6 +330,9 @@ reconnect and refetch as after any gap.
 - `PATCH /api/conversations/:id` `{ title?, botIds?, maxBotTurns?, memberIds?, memberEmails? }`: **only fields present
   in the body change** (renaming a group keeps its members). botIds only for groups, ≥ 2; `memberIds`/`memberEmails`
   only for groups, only by the owner; when either is present the two together replace the member list (`[]` empties it).
+  To add people, send the current `memberIds` (read just before saving) with the new `memberEmails`; the web client
+  does this. There is no additive form or precondition yet, so a member who leaves, or an addition made elsewhere,
+  between that read and the PATCH is overwritten by it.
 - `GET /api/conversations/:id/people` → `{ items: PersonSummary[] }` (`{ id, name }`): the owner first, then the members
   (for a `bot-dm`, the people of its source; for a `run`, its owner). A deleted account shows as "Deleted account".
   Readers only (404 otherwise). Use it to show names in group chats; members cannot list users.
