@@ -24,7 +24,7 @@ import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
 import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
-import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
+import { conversationPeople, peopleLabel, personLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
 import { Composer } from "./Composer.tsx";
 import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
@@ -58,7 +58,34 @@ export function ThreadPage() {
       </main>
     );
   }
-  return <Thread key={conversationId} conversation={conversation.data} bots={bots.byId} />;
+  // Without the bot list, a missing bot is unknown, not deleted: the chat stays open and offers a retry.
+  // A failed refresh keeps the last answer, so a deletion already confirmed stays confirmed.
+  const botsLookup: BotsLookup = { known: bots.data !== undefined, failed: bots.isError, retry: () => void bots.refetch() };
+  return <Thread key={conversationId} conversation={conversation.data} bots={bots.byId} botsLookup={botsLookup} />;
+}
+
+/** Whether the bot list ever answered; only then is a bot missing from it deleted. */
+export interface BotsLookup {
+  known: boolean;
+  failed: boolean;
+  retry: () => void;
+}
+
+/**
+ * Says which details couldn't be loaded, with a retry. The chat itself stays
+ * usable: nothing missing is called deleted or gone until a lookup answers.
+ */
+function LookupNotice({ failed, canPost, onRetry }: { failed: string[]; canPost: boolean; onRetry: () => void }) {
+  if (failed.length === 0) return null;
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2.5 border-b border-line bg-surface px-4 py-2 text-[13px] shell:px-6">
+      <Icon.Alert size={16} className="text-danger" />
+      <span className="flex-1">Couldn't load {failed.join(" or ")}.{canPost && " You can keep chatting."}</span>
+      <Button size="sm" icon={<Icon.Retry size={14} />} onClick={onRetry}>
+        Try again
+      </Button>
+    </div>
+  );
 }
 
 function MobileBackBar() {
@@ -89,7 +116,7 @@ function ThreadSkeleton() {
   );
 }
 
-function Thread({ conversation, bots }: { conversation: Conversation; bots: ReadonlyMap<string, Bot> }) {
+function Thread({ conversation, bots, botsLookup }: { conversation: Conversation; bots: ReadonlyMap<string, Bot>; botsLookup: BotsLookup }) {
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
@@ -105,8 +132,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const personName = (m: ChatMessage) => {
     const id = m.metadata?.userId;
     if (!id || id === me.id) return undefined;
-    // Someone who has left the group is no longer listed by the people route.
-    return names.get(id) ?? directory?.get(id)?.name ?? (names.loaded ? "A former member" : "…");
+    return personLabel(id, names, directory);
   };
 
   const isGroup = conversation.kind === "group";
@@ -115,9 +141,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const directBot = conversation.kind === "direct" ? members[0] : undefined;
   // An archived bot answers nobody: no composer in its direct chat, and no @mention in a group.
   const archivedBot = directBot?.archived ? directBot : undefined;
-  const deletedBot = conversation.kind === "direct" && !directBot;
+  const deletedBot = botsLookup.known && conversation.kind === "direct" && !directBot;
   // A group one of whose bots was deleted is read-only, for the bots left in it too.
-  const closedGroup = groupClosedByDeletion(conversation, bots);
+  const closedGroup = botsLookup.known && groupClosedByDeletion(conversation, bots);
   // In a direct chat, @Name asks this chat's bot to bring in another bot it may message
   // (`mayMessage` is false when either bot is archived).
   const mentionable = useMemo(
@@ -125,7 +151,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
     [isGroup, closedGroup, members, directBot, bots],
   );
   // A group goes on while any of its bots can answer; with all of them archived or deleted, nobody can.
-  const groupArchived = isGroup && !closedGroup && mentionable.length === 0;
+  const groupArchived = isGroup && botsLookup.known && !closedGroup && mentionable.length === 0;
   const knownBots = useMemo(() => [...bots.values()], [bots]);
   const mentionNames = useMemo(() => [...new Set([...members, ...mentionable].map((b) => b.name))], [members, mentionable]);
   const directComputer = directBot ? computers.byBot.get(directBot.id) : undefined;
@@ -133,7 +159,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const panel = directBot ? (
     <DirectPanel bot={directBot} computer={directComputer} computerLoading={computers.isPending} conversationId={conversation.id} />
   ) : isGroup ? (
-    <GroupPanel conversation={conversation} bots={bots} computersByBot={computers.byBot} />
+    <GroupPanel conversation={conversation} bots={bots} botsKnown={botsLookup.known} computersByBot={computers.byBot} />
   ) : null;
 
   const lastLive = chat.messages[chat.messages.length - 1];
@@ -219,6 +245,14 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
           canOpenPanel={!!panel && !wide}
           onOpenPanel={() => setPanelOpen(true)}
         />
+        <LookupNotice
+          failed={[...(botsLookup.failed ? ["bot details"] : []), ...(isGroup && names.failed ? ["people's names"] : [])]}
+          canPost={!readOnly && !archivedBot && !closedGroup && !groupArchived && !deletedBot}
+          onRetry={() => {
+            if (botsLookup.failed) botsLookup.retry();
+            if (names.failed) names.retry();
+          }}
+        />
         {historyQuery.isPending ? (
           <ListSkeleton rows={4} label="Loading messages" />
         ) : (
@@ -245,7 +279,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                   ? inSetup
                     ? `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
                     : directBot.role || "Ask anything. It can use its computer, skills and other bots."
-                  : "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."}
+                  : isGroup
+                  ? "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."
+                  : "There are no messages in this chat yet."}
               </EmptyState>
             )}
             {marker?.atTop && messages.length > 0 && markerView}
