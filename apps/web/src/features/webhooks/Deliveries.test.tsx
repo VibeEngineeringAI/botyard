@@ -1,8 +1,10 @@
-import { screen, within } from "@testing-library/react";
+import { focusManager, QueryClient } from "@tanstack/react-query";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { WebhookDelivery } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
+import { applyEventToCache, restartEventStream, shouldRefetchOnFocus, useWorkspaceEvents } from "../../lib/events.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { fakeApi } from "../computers/testApi.ts";
 import { Deliveries } from "./Deliveries.tsx";
@@ -83,5 +85,139 @@ describe("Deliveries", () => {
     await user.selectOptions(screen.getByLabelText("Filter deliveries"), "duplicates");
     expect(screen.queryByText("key-one")).toBeNull();
     expect(screen.getByText("Duplicate × 1")).toBeTruthy();
+  });
+});
+
+describe("Deliveries under a steady stream of delivery events", () => {
+  afterEach(() => vi.useRealTimers());
+
+  /**
+   * The server takes 300 ms per GET while a delivery arrives every 200 ms. Each
+   * response lists the deliveries received when the GET started.
+   */
+  async function run({ hidden = false } = {}) {
+    vi.useFakeTimers();
+    let received = 1;
+    const gets: number[] = [];
+    setFetch(async () => {
+      const count = received;
+      gets.push(count);
+      await new Promise((r) => setTimeout(r, 300));
+      return Response.json({ items: Array.from({ length: count }, (_, i) => dlv(`n${count - 1 - i}`, { idempotencyKey: `delivery-${count - 1 - i}` })) });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    renderWithProviders(<Deliveries endpointId="hook_1" />, client);
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(screen.getByText("delivery-0")).toBeTruthy();
+    if (hidden) focusManager.setFocused(false);
+    const newestShown: string[] = [];
+    for (let i = 0; i < 50; i++) {
+      received++;
+      applyEventToCache(client, { type: "webhook.delivery", endpointId: "hook_1", deliveryId: `n${received - 1}`, status: "received" });
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      newestShown.push(screen.getAllByText(/^delivery-\d+$/)[0]!.textContent!);
+    }
+    const duringTraffic = new Set(newestShown);
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    focusManager.setFocused(undefined);
+    return { gets, duringTraffic, final: screen.getAllByText(/^delivery-\d+$/)[0]!.textContent };
+  }
+
+  it.each([false, true])("shows progress during traffic with bounded requests and a trailing refresh (hidden: %s)", async (hidden) => {
+    const { gets, duringTraffic, final } = await run({ hidden });
+    // Progress is visible while events keep coming, not only once they stop.
+    expect(duringTraffic.size).toBeGreaterThan(10);
+    expect(duringTraffic.has("delivery-0")).toBe(true);
+    // At most one GET in flight: 10 s of traffic at 300 ms each, plus the first load and one trailing refresh.
+    expect(gets.length).toBeLessThanOrEqual(Math.ceil(10_000 / 300) + 2);
+    // The trailing refresh picks up the last delivery.
+    expect(final).toBe("delivery-50");
+    expect(gets.at(-1)).toBe(51);
+  });
+});
+
+describe("Load older deliveries while the list refreshes", () => {
+  /**
+   * Each GET takes 500 ms. Newer deliveries arrive at the top; the older page
+   * is fixed. Also serves a silent event stream for useWorkspaceEvents.
+   */
+  function server() {
+    let newest = 1;
+    const gets: string[] = [];
+    let streams = 0;
+    setFetch(async (input, init) => {
+      const url = new URL(String(input), "http://test");
+      if (url.pathname === "/api/events") {
+        streams++;
+        const signal = init!.signal!;
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      }
+      const cursor = url.searchParams.get("cursor");
+      gets.push(cursor ?? "first");
+      const top = newest;
+      await new Promise((r) => setTimeout(r, 500));
+      return Response.json(
+        cursor === "older"
+          ? { items: [dlv("old", { idempotencyKey: "delivery-old" })] }
+          : { items: [dlv(`top${top}`, { idempotencyKey: `delivery-new-${top}` })], cursor: "older" },
+      );
+    });
+    return { gets, streams: () => streams, arrive: () => ++newest };
+  }
+
+  const shownKeys = () => screen.queryAllByText(/^delivery-/).map((e) => e.textContent);
+
+  afterEach(() => vi.useRealTimers());
+
+  it("keeps the older page when a delivery event arrives during the read, then refreshes both pages", async () => {
+    vi.useFakeTimers();
+    const s = server();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    renderWithProviders(<Deliveries endpointId="hook_1" />, client);
+    await act(() => vi.advanceTimersByTimeAsync(600));
+    expect(shownKeys()).toEqual(["delivery-new-1"]);
+    act(() => screen.getByRole("button", { name: "Load older deliveries" }).click());
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    s.arrive();
+    applyEventToCache(client, { type: "webhook.delivery", endpointId: "hook_1", deliveryId: "top2", status: "received" });
+    await act(() => vi.advanceTimersByTimeAsync(450));
+    // One click is enough: the older page is shown as soon as its answer arrives, below the current view.
+    expect(shownKeys()).toEqual(["delivery-new-1", "delivery-old"]);
+    await act(() => vi.advanceTimersByTimeAsync(1_100));
+    // Then one trailing refresh of both pages brings in the new delivery and keeps the older page.
+    expect(shownKeys()).toEqual(["delivery-new-2", "delivery-old"]);
+    expect(s.gets).toEqual(["first", "older", "first", "older"]);
+  });
+
+  it("keeps the older page when the event stream reconnects during the read", async () => {
+    const s = server();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 15_000 } } });
+    function Live() {
+      useWorkspaceEvents();
+      return <Deliveries endpointId="hook_1" />;
+    }
+    const { unmount } = renderWithProviders(<Live />, client);
+    try {
+      await screen.findByText("delivery-new-1", {}, { timeout: 2_000 });
+      await vi.waitFor(() => expect(shouldRefetchOnFocus()).toBe(false));
+      act(() => screen.getByRole("button", { name: "Load older deliveries" }).click());
+      await new Promise((r) => setTimeout(r, 100));
+      s.arrive();
+      act(() => restartEventStream(true));
+      await vi.waitFor(() => expect(s.streams()).toBe(2));
+      await screen.findByText("delivery-old", {}, { timeout: 2_000 });
+      expect(shownKeys()).toEqual(["delivery-new-1", "delivery-old"]);
+      // The reconnect's refresh follows the page read and keeps both pages.
+      await screen.findByText("delivery-new-2", {}, { timeout: 2_000 });
+      expect(shownKeys()).toEqual(["delivery-new-2", "delivery-old"]);
+      expect(s.gets).toEqual(["first", "older", "first", "older"]);
+    } finally {
+      unmount();
+    }
   });
 });
