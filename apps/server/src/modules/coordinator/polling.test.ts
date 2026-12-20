@@ -1,14 +1,16 @@
 // Store traffic of the coordinator's background sweep, on SQLite with an injected clock, and the
 // recovery deadlines it must keep while doing less.
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ComputerSpec, CoordinatorPolicy, MemoryObjectStore, keys, newId, type Computer, type DocumentStore } from "@botyard/core";
 import { SqliteDocumentStore } from "@botyard/storage-local";
 import { createTestApp, type BotyardApp } from "../../app.ts";
+import { Coordinator } from "./coordinator.ts";
 import { coordinatorModule } from "./index.ts";
 import { MockProvider } from "./mock.ts";
+import type { ComputerProvider, Guest } from "./provider.ts";
 
 const apps: BotyardApp[] = [];
 const dirs: string[] = [];
@@ -68,9 +70,15 @@ async function fixture() {
     },
   }) as DocumentStore;
   const objects = new MemoryObjectStore({ now: () => now });
-  async function host(hostId: string) {
+  async function app(hostId: string) {
+    const server = await createTestApp({ modules: [], docs, objects, now: () => now,
+      config: { dataDir: dir, hostId, env: { BOTYARD_COMPUTERS: "mock" } } });
+    apps.push(server);
+    return server;
+  }
+  async function host(hostId: string, provider?: ComputerProvider) {
     const mock = new MockProvider();
-    const server = await createTestApp({ modules: [coordinatorModule(mock)], docs, objects, now: () => now,
+    const server = await createTestApp({ modules: [coordinatorModule(provider ?? mock)], docs, objects, now: () => now,
       config: { dataDir: dir, hostId, env: { BOTYARD_COMPUTERS: "mock" } } });
     apps.push(server);
     return { ...server, service: server.ctx.services.coordinator!, mock };
@@ -87,7 +95,7 @@ async function fixture() {
   async function bot(id: string) {
     await sqlite.put(keys.workspace, keys.bot(id), { id, name: id, computer: ComputerSpec.parse({}) });
   }
-  return { docs: sqlite, dir, counts, lostAck, gates, failPuts, duringPut, hooks, lostTransact, host, bot, reset, advance, now: () => now,
+  return { docs: sqlite, dir, counts, lostAck, gates, failPuts, duringPut, hooks, lostTransact, app, host, bot, reset, advance, now: () => now,
     stepClock: (ms: number) => { now += ms; } };
 }
 
@@ -192,8 +200,7 @@ it("empties its host record on shutdown, so the record's version only rises", as
   const left = (await f.docs.get<{ session: string }>(keys.workspace, "host#one"))!;
   expect(left).toMatchObject({ version: running.version + 1, data: { session: "" } });
   await f.host("one");
-  // The next process's claim, then the renewal its start makes before clearing working copies.
-  expect((await f.docs.get(keys.workspace, "host#one"))!.version).toBe(running.version + 3);
+  expect((await f.docs.get(keys.workspace, "host#one"))!.version).toBe(running.version + 2);
 });
 
 it("recovers at once a computer whose host shut down cleanly without stopping it", async () => {
@@ -209,7 +216,7 @@ it("recovers at once a computer whose host shut down cleanly without stopping it
   expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c.id)))?.data.state).toBe("stopped");
 });
 
-it("keeps sweeping when a renewal's answer is lost: staged events and silent hosts are handled that sweep", async () => {
+it("keeps sweeping when a renewal fails: staged events and silent hosts are handled that sweep", async () => {
   const f = await fixture();
   await f.host("one");
   const at = f.now();
@@ -219,9 +226,12 @@ it("keeps sweeping when a renewal's answer is lost: staged events and silent hos
   await f.docs.put(keys.workspace, keys.computer(c.id), c);
   const id = newId("evt", at);
   await f.docs.put(keys.workspace, "coordinator-event#" + id, { id, computerId: "cmp_x", botId: "x", at, type: "stopped" });
-  f.lostAck.add("host#one");
+  f.failPuts.add("host#one");
   await f.advance(5000);
+  // The renewal genuinely failed (host#one was not renewed), yet staged events and silent-host recovery still ran.
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(at);
   expect(await f.docs.get(keys.workspace, "coordinator-event#" + id)).toBeNull();
+  expect((await f.docs.query(keys.computerEvents)).items.map(i => i.sk)).toContain(keys.computerEvent(id));
   expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c.id)))?.data.state).toBe("stopped");
 });
 
@@ -270,16 +280,34 @@ it("handles staged events and silent hosts in a sweep whose renewal is slow", as
   const f = await fixture();
   await f.host("one");
   const at = f.now();
-  const id = newId("evt", at);
-  await f.docs.put(keys.workspace, "coordinator-event#" + id, { id, computerId: "cmp_x", botId: "x", at, type: "stopped" });
+  await f.docs.put(keys.workspace, "host#gone1", { session: "gone1", at: at - 25_000 });
+  await f.docs.put(keys.workspace, "host#gone2", { session: "gone2", at: at - 20_000 });
+  const c1: Computer = { id: "cmp_x1", name: "x1", botId: "x1", hostId: "gone1", state: "ready", provider: "mock", distro: "alpine",
+    memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+  const c2: Computer = { id: "cmp_x2", name: "x2", botId: "x2", hostId: "gone2", state: "ready", provider: "mock", distro: "alpine",
+    memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+  await f.docs.put(keys.workspace, keys.computer(c1.id), c1);
+  await f.docs.put(keys.workspace, keys.computer(c2.id), c2);
+  const id1 = newId("evt", at);
+  await f.docs.put(keys.workspace, "coordinator-event#" + id1, { id: id1, computerId: "cmp_x1", botId: "x1", at, type: "stopped" });
   const slow = latch();
   f.gates.set("host#one", { open: slow.opened, fail: false });
   await f.advance(5000);
-  // The renewal is still waiting on the store; the rest of the sweep went ahead.
-  expect(await f.docs.get(keys.workspace, "coordinator-event#" + id)).toBeNull();
+  // Sweep 1: renewal is still waiting on the store; staged events and silent-host recovery went ahead.
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(at);
+  expect(await f.docs.get(keys.workspace, "coordinator-event#" + id1)).toBeNull();
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c1.id)))?.data.state).toBe("stopped");
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c2.id)))?.data.state).toBe("ready");
+  // Sweep 2: the same renewal is still held; newly staged events and the second silent host are still handled.
+  const id2 = newId("evt", f.now());
+  await f.docs.put(keys.workspace, "coordinator-event#" + id2, { id: id2, computerId: "cmp_x2", botId: "x2", at: f.now(), type: "stopped" });
+  await f.advance(5000);
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(at);
+  expect(await f.docs.get(keys.workspace, "coordinator-event#" + id2)).toBeNull();
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c2.id)))?.data.state).toBe("stopped");
   slow.open();
   await flush();
-  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(f.now());
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBeGreaterThan(at);
 });
 
 it("starts although the answer to its claim was lost, once the store shows the claim landed", async () => {
@@ -343,6 +371,209 @@ it("does not clear working copies after its host was claimed by a newer process 
   expect(await readdir(folder)).toEqual(["mock-disk.json.snap_live"]);
 });
 
+it("keeps working copies newer than its claim while clearing older leftovers at startup", async () => {
+  const f = await fixture();
+  const folder = join(f.dir, "computers", "cmp_a");
+  await mkdir(folder, { recursive: true });
+  const oldCopy = join(folder, "mock-disk.json.snap_old");
+  const liveCopy = join(folder, "mock-disk.json.snap_live");
+  await writeFile(oldCopy, "left over from killed process");
+  await writeFile(liveCopy, "copy started by newer process");
+  const past = new Date(Date.now() - 10_000);
+  const future = new Date(Date.now() + 35_000);
+  await utimes(oldCopy, past, past);
+  await utimes(liveCopy, future, future);
+  await f.host("one");
+  expect(await readdir(folder)).toEqual(["mock-disk.json.snap_live"]);
+});
+
+it("starts even when host record puts fail immediately after the claim", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  f.failPuts.add("host#one");
+  const { service } = await f.host("one");
+  f.failPuts.delete("host#one");
+  await f.advance(5000);
+  expect((await f.docs.get<{ at: number }>(keys.workspace, "host#one"))!.data.at).toBe(f.now());
+  expect(await service.start("a")).toMatchObject({ hostId: "one" });
+});
+
+it("releases its host claim and leaves no timers running when startup fails after claiming", async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  const f = await fixture();
+  const base = await f.app("one");
+  await flush();
+  let failOnce = true;
+  f.hooks.before = (name, args) => {
+    if (failOnce && name === "query" && (args[1] as { prefix?: string } | undefined)?.prefix === "computer#") {
+      failOnce = false;
+      throw new Error("Transient store failure during startup.");
+    }
+  };
+  const beforeTimers = vi.getTimerCount();
+  await expect(new Coordinator(base.ctx, new MockProvider()).initialize()).rejects.toThrow("Transient store failure during startup.");
+  expect(vi.getTimerCount()).toBe(beforeTimers);
+  const left = (await f.docs.get<{ session: string }>(keys.workspace, "host#one"))!;
+  expect(left.data.session).toBe("");
+  expect((await f.docs.query(keys.workspace, { prefix: "coordinator-session#" })).items).toEqual([]);
+  // Immediate retry succeeds without waiting 30 s.
+  await f.host("one");
+  const claimed = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#one"))!;
+  expect(claimed.data.session).not.toBe("");
+  // Advancing 30 s keeps the healthy second host alive with no leftover timer or watchdog from the failed first start.
+  await f.advance(30_000);
+  const after = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#one"))!;
+  expect(after.data.session).toBe(claimed.data.session);
+  expect(after.data.at).toBe(f.now());
+});
+
+it("delivers staged events and recovers silent hosts while computer maintenance is stalled", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  const { service } = await f.host("one");
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600 }));
+  await service.start("a");
+  const at = f.now();
+  await f.docs.put(keys.workspace, "host#gone", { session: "gone", at: at - 25_000 });
+  const c: Computer = { id: "cmp_x", name: "x", botId: "x", hostId: "gone", state: "ready", provider: "mock", distro: "alpine",
+    memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+  await f.docs.put(keys.workspace, keys.computer(c.id), c);
+  const stuck = latch();
+  let botGets = 0;
+  f.hooks.before = async (name, args) => {
+    if (name === "get" && args[1] === keys.bot("a")) {
+      botGets++;
+      await stuck.opened;
+    }
+  };
+  try {
+    const id1 = newId("evt", at);
+    await f.docs.put(keys.workspace, "coordinator-event#" + id1, { id: id1, computerId: "cmp_x", botId: "x", at, type: "stopped" });
+    await f.advance(5000);
+    // Sweep 1 started maintenance (stalled on get bot#a), and still delivered id1 and recovered cmp_x.
+    expect(botGets).toBe(1);
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id1)).toBeNull();
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c.id)))?.data.state).toBe("stopped");
+    // Sweep 2 while get bot#a is STILL held: newly staged event and another silent host are still handled,
+    // without starting a second overlapping maintenance pass.
+    const id2 = newId("evt", f.now());
+    await f.docs.put(keys.workspace, "coordinator-event#" + id2, { id: id2, computerId: "cmp_y", botId: "y", at: f.now(), type: "stopped" });
+    await f.docs.put(keys.workspace, "host#gone2", { session: "gone2", at: f.now() - 25_000 });
+    const c2: Computer = { id: "cmp_y", name: "y", botId: "y", hostId: "gone2", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+    await f.docs.put(keys.workspace, keys.computer(c2.id), c2);
+    await f.advance(5000);
+    expect(botGets).toBe(1);
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id2)).toBeNull();
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(c2.id)))?.data.state).toBe("stopped");
+  } finally {
+    f.hooks.before = undefined;
+    stuck.open();
+    await flush();
+  }
+});
+
+it("delivers staged events while computer recovery query is stalled", async () => {
+  const f = await fixture();
+  await f.host("one");
+  const stuck = latch();
+  let queries = 0;
+  f.hooks.before = async (name, args) => {
+    if (name === "query" && (args[1] as { prefix?: string } | undefined)?.prefix === "computer#") {
+      queries++;
+      await stuck.opened;
+    }
+  };
+  try {
+    const id1 = newId("evt", f.now());
+    await f.docs.put(keys.workspace, "coordinator-event#" + id1, { id: id1, computerId: "cmp_x", botId: "x", at: f.now(), type: "stopped" });
+    await f.advance(5000);
+    expect(queries).toBe(1);
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id1)).toBeNull();
+    const id2 = newId("evt", f.now());
+    await f.docs.put(keys.workspace, "coordinator-event#" + id2, { id: id2, computerId: "cmp_x", botId: "x", at: f.now(), type: "stopped" });
+    await f.advance(5000);
+    expect(queries).toBe(1);
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id2)).toBeNull();
+  } finally {
+    f.hooks.before = undefined;
+    stuck.open();
+    await flush();
+  }
+});
+
+it("refuses to seed a computer record after another process took over its host", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  const one = await f.host("one");
+  // Simulate takeover before one's next renewal: its session key is deleted and another host claims host#one.
+  const record = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#one"))!;
+  await f.docs.transact(keys.workspace, [
+    { type: "put", sk: "host#one", data: { session: "host_newer", at: f.now() }, condition: { version: record.version } },
+    { type: "delete", sk: "coordinator-session#" + record.data.session },
+    { type: "put", sk: "coordinator-session#host_newer", data: {}, condition: "absent" },
+  ]);
+  await expect(one.service.start("a")).rejects.toMatchObject({ code: "not_running" });
+  expect(await f.docs.get(keys.workspace, keys.computer("cmp_a"))).toBeNull();
+});
+
+it("refuses a lease when the guest exits on its own while the lease is being written", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  const mock = new MockProvider();
+  let lastGuest: Guest | undefined;
+  const provider: ComputerProvider = {
+    name: mock.name,
+    currentImage: distro => mock.currentImage(distro),
+    async boot(spec, disk, signal) {
+      lastGuest = await mock.boot(spec, disk, signal);
+      return lastGuest;
+    },
+  };
+  const { service } = await f.host("one", provider);
+  const held = latch(), reached = latch();
+  f.hooks.before = async (name, args) => {
+    const ops = name === "transact" ? args[1] as { sk: string; data?: { state?: string } }[] : [];
+    if (ops.some(op => op.sk === keys.computer("cmp_a") && op.data?.state === "busy")) {
+      f.hooks.before = undefined;
+      reached.open();
+      await held.opened;
+    }
+  };
+  const acquiring = service.acquire("a", { holder: "test" });
+  const outcome = acquiring.then(() => "leased", (error: { code?: string }) => error.code);
+  await reached.opened;
+  // Guest exits on its own (no fence, no shutdown) while the lease write is in flight.
+  await lastGuest!.kill();
+  held.open();
+  expect(await outcome).toBe("not_running");
+});
+
+it("refuses to report a computer as started when fenced while finishing start", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  const { service } = await f.host("one");
+  const held = latch(), reached = latch();
+  f.hooks.before = async (name, args) => {
+    const ops = name === "transact" ? args[1] as { sk: string; data?: { state?: string } }[] : [];
+    if (ops.some(op => op.sk === keys.computer("cmp_a") && op.data?.state === "idle")) {
+      f.hooks.before = undefined;
+      reached.open();
+      await held.opened;
+    }
+  };
+  const starting = service.start("a");
+  const outcome = starting.then(() => "started", (error: { code?: string }) => error.code);
+  await reached.opened;
+  // Another process took over host#one; the next renewal notices and fences while idle() is in flight.
+  const record = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#one"))!;
+  await f.docs.put(keys.workspace, "host#one", { session: "", at: record.data.at }, { condition: { version: record.version } });
+  await f.advance(5000);
+  held.open();
+  expect(await outcome).toBe("not_running");
+});
+
 /** Small seeded generator (mulberry32), so a failing sequence can be replayed from its seed. */
 function rng(seed: number) {
   return () => {
@@ -354,8 +585,9 @@ function rng(seed: number) {
 }
 
 // Random sequences of the faults a reachable store still produces: renewals whose answer is lost,
-// renewals that stay slow across a sweep, and wall-clock steps. Whatever the order, a host whose
-// store answers is never fenced, and every staged event is delivered within one sweep.
+// renewals that fail twice in a row before succeeding, renewals that stay slow across a sweep,
+// held store calls inside a sweep, and wall-clock steps. Whatever the order, a host whose store
+// answers in time is never fenced, and every staged event is delivered within one sweep.
 // BOTYARD_POLL_SEED, BOTYARD_POLL_RUNS and BOTYARD_POLL_STEPS widen or replay it.
 it("keeps a healthy host and delivers staged events under random renewal faults and clock steps", async () => {
   vi.useRealTimers();
@@ -368,27 +600,78 @@ it("keeps a healthy host and delivers staged events under random renewal faults 
     const random = rng(seed);
     const f = await fixture();
     await f.bot("a");
+    await f.bot("b");
     const { service } = await f.host("one");
+    await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 86_400 }));
     const lease = await service.acquire("a", { holder: "test" });
+    await service.start("b");
     let slow: ReturnType<typeof latch> | undefined;
+    let sweepHold: { gate: ReturnType<typeof latch>; kind: string } | undefined;
+    let failLeft = 0;
+    let mustRenew = false;
     const log: string[] = [];
     for (let step = 0; step < steps; step++) {
       const pick = random();
       const id = newId("evt", f.now());
       await f.docs.put(keys.workspace, "coordinator-event#" + id, { id, computerId: "cmp_x", botId: "x", at: f.now(), type: "stopped" });
-      if (pick < 0.25) { f.lostAck.add("host#one"); log.push("lost-answer"); }
-      else if (pick < 0.45 && !slow) { slow = latch(); f.gates.set("host#one", { open: slow.opened, fail: false }); log.push("slow"); }
-      else if (pick < 0.6) { const ms = Math.round((random() - 0.5) * 20_000); f.stepClock(ms); log.push(`clock ${ms}`); }
-      else log.push("plain");
+      if (failLeft > 0) {
+        f.failPuts.add("host#one");
+        failLeft--;
+        if (failLeft === 0) mustRenew = true;
+        log.push("fail-renew");
+      } else if (mustRenew) {
+        mustRenew = false;
+        log.push("recover-renew");
+      } else if (pick < 0.18) {
+        f.lostAck.add("host#one");
+        log.push("lost-answer");
+      } else if (pick < 0.34 && !slow) {
+        slow = latch();
+        f.gates.set("host#one", { open: slow.opened, fail: false });
+        log.push("slow-renew");
+      } else if (pick < 0.50 && !slow) {
+        f.failPuts.add("host#one");
+        failLeft = 1;
+        log.push("fail-renew");
+      } else if (pick < 0.70 && !sweepHold) {
+        const gate = latch();
+        const holdPick = random();
+        const kind = holdPick < 0.34 ? "hold-bot" : holdPick < 0.67 ? "hold-computers" : "hold-policy";
+        sweepHold = { gate, kind };
+        let armed = true;
+        f.hooks.before = async (name, args) => {
+          if (!armed) return;
+          const match = (kind === "hold-bot" && name === "get" && args[1] === keys.bot("b"))
+            || (kind === "hold-computers" && name === "query" && (args[1] as { prefix?: string } | undefined)?.prefix === "computer#")
+            || (kind === "hold-policy" && name === "get" && args[1] === keys.coordinatorPolicy);
+          if (match) {
+            armed = false;
+            f.hooks.before = undefined;
+            await gate.opened;
+          }
+        };
+        log.push(kind);
+      } else if (pick < 0.85) {
+        const ms = Math.round((random() - 0.5) * 20_000);
+        f.stepClock(ms);
+        log.push(`clock ${ms}`);
+      } else {
+        log.push("plain");
+      }
       await f.advance(5000);
-      // A slow renewal answers by the next sweep.
-      if (slow && log.at(-1) !== "slow") { slow.open(); slow = undefined; await flush(); }
+      f.failPuts.delete("host#one");
+      // A slow renewal answers by the next sweep, followed by a clean renewal before any failure burst.
+      if (slow && log.at(-1) !== "slow-renew") { slow.open(); slow = undefined; mustRenew = true; await flush(); }
+      // A held sweep store call answers by the next sweep.
+      if (sweepHold && log.at(-1) !== sweepHold.kind) { sweepHold.gate.open(); sweepHold = undefined; await flush(); }
       const where = `seed ${seed}, step ${step}: ${log.join(", ")}`;
       expect(await f.docs.get(keys.workspace, "coordinator-event#" + id), where).toBeNull();
       expect((await lease.exec("true").then(() => "up", (error: { code?: string }) => error.code)), where).toBe("up");
       await lease.heartbeat();
     }
+    f.hooks.before = undefined;
     slow?.open();
+    sweepHold?.gate.open();
     await flush();
     for (const app of apps.splice(0)) await app.close();
   }
