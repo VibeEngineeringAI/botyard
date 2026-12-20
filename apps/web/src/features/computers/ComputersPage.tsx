@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState, type ReactNode } from "react";
-import type { Bot, Computer, ComputerState } from "@botyard/core";
-import { api, errorMessage } from "../../lib/api.ts";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { Bot, Computer, ComputerState, CoordinatorPolicy } from "@botyard/core";
+import { ApiError, api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { bytes, duration, shortWhen } from "../../lib/format.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -37,7 +37,10 @@ import { ExecDrawer } from "./ExecDrawer.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
 import { canOperate, holderView, humanSpan, isRunning, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
+import { oneShot } from "./oneShot.ts";
+import { START_COMPUTER_KEY, useStartingBots } from "./start.ts";
 import { StopDialog } from "./StopDialog.tsx";
+import { answerLost, policyChangedNotice, stopVerdict } from "./stopOutcome.ts";
 import { useNow } from "./time.ts";
 
 type StateFilter = "all" | "busy" | "ready" | "idle" | "transition" | "stopped" | "failed";
@@ -489,12 +492,16 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
   const client = useQueryClient();
   const toast = useToast();
   const refresh = () => void client.invalidateQueries({ queryKey: qk.computers.all });
+  const startingBots = useStartingBots();
   const start = useMutation({
-    mutationFn: () => api.computers.start(c.botId),
+    ...oneShot,
+    mutationKey: START_COMPUTER_KEY,
+    mutationFn: (botId: string) => api.computers.start(botId),
     onSuccess: () => (refresh(), toast.success(`${c.name} is running.`)),
     onError: (err) => (refresh(), toast.error(errorMessage(err))),
   });
   const snapshot = useMutation({
+    ...oneShot,
     mutationFn: () => api.computers.snapshot(c.id),
     onSuccess: (r) => (refresh(), toast.success(r.lastSnapshot ? `Snapshot saved (${bytes(r.lastSnapshot.storedBytes ?? r.lastSnapshot.bytes)}).` : "Snapshot saved.")),
     onError: (err) => toast.error(errorMessage(err)),
@@ -503,6 +510,9 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
   // An archived bot's computer stays stopped until the bot is restored.
   const archived = !!bot?.archived;
   const unavailable = !bot ? "Bot unavailable" : !bot.computer.enabled ? "Computer disabled for this bot" : undefined;
+  const alreadyStarting = startingBots.has(c.botId);
+  const startingHere = start.isPending && start.variables === c.botId;
+  const startReason = unavailable ?? (alreadyStarting && !startingHere ? `${bot?.name ?? c.name} is already starting` : undefined);
   const commandReason = archived ? "Restore the archived bot first" : c.state === "stopping" ? "Shutdown in progress" : unavailable;
   const runningReason = canOperate(c) ? undefined : `Computer is ${c.state}`;
   const snapshotReason = snapshot.isPending ? "Saving snapshot…" : runningReason;
@@ -516,8 +526,13 @@ function Actions({ c, bot, onStop, onExec }: { c: Computer; bot?: Bot; onStop: (
       {startable && archived ? (
         <span className="px-1 text-[12px] text-subtle">{bot!.name} is archived</span>
       ) : startable ? (
-        <ActionHint reason={unavailable}>
-          <Button size="sm" loading={start.isPending} disabled={!!unavailable} onClick={() => start.mutate()}>
+        <ActionHint reason={startReason}>
+          <Button
+            size="sm"
+            loading={startingHere}
+            disabled={!!unavailable || alreadyStarting}
+            onClick={() => !alreadyStarting && start.mutate(c.botId)}
+          >
             Start
           </Button>
         </ActionHint>
@@ -553,29 +568,43 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
   const startable = bots.filter((b) => !b.archived && b.computer.enabled && !isRunning(byBot.get(b.id) ?? { state: "stopped" }));
   const [botId, setBotId] = useState("");
   const chosen = startable.find((b) => b.id === botId) ?? startable[0];
+  const startingBots = useStartingBots();
   const start = useMutation({
+    ...oneShot,
+    mutationKey: START_COMPUTER_KEY,
     mutationFn: (id: string) => api.computers.start(id),
-    onSuccess: (c) => {
-      void client.invalidateQueries({ queryKey: qk.computers.all });
-      toast.success(`${c.name} is running.`);
-      onClose();
-    },
-    onError: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
+    onSuccess: (c) => toast.success(`${c.name} is running.`),
+    onSettled: () => void client.invalidateQueries({ queryKey: qk.computers.all }),
   });
+  const alreadyStarting = !!chosen && startingBots.has(chosen.id);
+  const startingHint = alreadyStarting && !(start.isPending && start.variables === chosen.id) && `${chosen.name} is already starting`;
+  // reset() detaches a dismissed attempt, so its result cannot close the dialog reopened later.
+  const close = () => {
+    if (start.isPending) toast.show("The start request was already sent, so the computer may still boot.", "info");
+    start.reset();
+    onClose();
+  };
   return (
     <Dialog
       open={open}
-      onClose={() => (start.reset(), onClose())}
+      onClose={close}
       title="Start a computer"
       description="Boots the bot's computer now, restoring its last snapshot, instead of waiting for it to need one."
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button variant="primary" disabled={!chosen} loading={start.isPending} onClick={() => chosen && start.mutate(chosen.id)}>
-            Start
-          </Button>
+          <ActionHint reason={startingHint}>
+            <Button
+              variant="primary"
+              disabled={!chosen || alreadyStarting}
+              loading={start.isPending}
+              onClick={() => chosen && !alreadyStarting && start.mutate(chosen.id, { onSuccess: onClose })}
+            >
+              Start
+            </Button>
+          </ActionHint>
         </>
       }
     >
@@ -605,39 +634,162 @@ function StartDialog({ open, onClose, bots, computers }: { open: boolean; onClos
   );
 }
 
+/** The computers and option the user confirmed in "Stop all idle". */
+interface StopBatch {
+  computers: { id: string; name: string }[];
+  snapshot: boolean;
+  /** This press. Cancel aborts it; `sent` says whether any stop already left. */
+  attempt: StopAttempt;
+}
+interface StopAttempt {
+  controller: AbortController;
+  sent: boolean;
+  settled: boolean;
+}
+/** What "Stop all idle" did, computer by computer, for the summary. */
+interface StopReport {
+  kind: "done";
+  stopped: number;
+  already: string[];
+  skipped: string[];
+  policyChanged: string[];
+  unconfirmed: string[];
+  failed: string[];
+}
+
 function StopIdleDialog({ open, onClose, idle, snapshot }: { open: boolean; onClose: () => void; idle: Computer[]; snapshot: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
+  const attempt = useRef<StopAttempt | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  // What the user confirmed is frozen when Stop is pressed: the ids listed and the
+  // snapshot option. Live updates may change `idle` meanwhile; they never add to it.
   const stopAll = useMutation({
-    mutationFn: async () => {
-      const results = await Promise.allSettled(idle.map((c) => api.computers.stop(c.id, { snapshot })));
-      return results.flatMap((r, i) => (r.status === "rejected" ? [`${idle[i]!.name}: ${errorMessage(r.reason)}`] : []));
+    ...oneShot,
+    mutationFn: async ({ computers, snapshot, attempt }: StopBatch) => {
+      const { signal } = attempt.controller;
+      // Check each confirmed computer is still idle, from the server rather than the
+      // cache. If that check fails or the user cancels during it, nothing is sent.
+      // The snapshot choice here is the policy's, so the policy is read again too: if it
+      // changed elsewhere, nothing is sent and the dialog shows the new choice.
+      const [list, policy] = await Promise.all([api.computers.list({ signal }), api.coordinator.policy({ signal })]);
+      // Refetched rather than written: this answer may be older than one already cached.
+      void client.invalidateQueries({ queryKey: qk.computers.policy });
+      signal.throwIfAborted();
+      if (policy.snapshotOnShutdown !== snapshot) return { kind: "policy-changed" as const, snapshotOnShutdown: policy.snapshotOnShutdown };
+      const now = new Map(list.items.map((c) => [c.id, c]));
+      const targets = computers.filter((c) => now.get(c.id)?.state === "idle");
+      const skipped = computers.filter((c) => !targets.includes(c)).map((c) => c.name);
+      // Sent together; each is checked against Cancel as it goes, so no stop leaves after it.
+      // The coordinator checks the same two things again when it accepts each stop, so a
+      // change after the reads above refuses that stop instead of acting on stale facts.
+      const results = await Promise.allSettled(
+        targets.map((c) => {
+          signal.throwIfAborted();
+          attempt.sent = true;
+          return api.computers.stop(c.id, { snapshot, expect: { state: ["idle"], snapshotOnShutdown: snapshot } });
+        }),
+      );
+      const report: StopReport = { kind: "done", stopped: 0, already: [], skipped, policyChanged: [], unconfirmed: [], failed: [] };
+      results.forEach((r, i) => {
+        const { name, id } = targets[i]!;
+        if (r.status === "fulfilled") {
+          // Only an answer showing this request stopped it (with a snapshot, if asked) counts.
+          const verdict = stopVerdict(r.value, snapshot, now.get(id)?.lastSnapshot?.key);
+          if (verdict.kind === "stopped") report.stopped++;
+          else if (verdict.kind === "already") report.already.push(name);
+          else report.failed.push(verdict.message);
+          return;
+        }
+        const err = r.reason;
+        if (err instanceof ApiError && err.code === "state_changed") report.skipped.push(name);
+        else if (err instanceof ApiError && err.code === "policy_changed") report.policyChanged.push(name);
+        // No answer: the request may have reached the coordinator and stopped it.
+        else if (answerLost(err)) report.unconfirmed.push(name);
+        else report.failed.push(`${name}: ${errorMessage(err)}`);
+      });
+      return report;
     },
-    onSuccess: (failures) => {
+    onSuccess: (r) => {
+      if (r.kind !== "done") return;
+      const { stopped, already, skipped, policyChanged, unconfirmed, failed } = r;
+      const list = (names: string[]) => names.join(", ");
+      const parts = [
+        // A failure can follow a poweroff (its snapshot failed), so "none stopped" is said only when none could have.
+        stopped ? `Stopped ${stopped} idle computer${stopped === 1 ? "" : "s"}.` : unconfirmed.length || failed.length ? "No stop finished as asked." : "No computers stopped.",
+        already.length ? `Already stopped: ${list(already)}.` : "",
+        skipped.length ? `Left alone because no longer idle: ${list(skipped)}.` : "",
+        policyChanged.length ? `Not stopped because the snapshot policy changed: ${list(policyChanged)}.` : "",
+        unconfirmed.length ? `No answer from the server for ${list(unconfirmed)}, so ${unconfirmed.length === 1 ? "it" : "they"} may have stopped.` : "",
+        failed.length ? `Did not stop: ${failed.join(" ")}` : "",
+      ].filter(Boolean);
+      if (failed.length || unconfirmed.length) toast.error(parts.join(" "));
+      else if (parts.length > 1 || !stopped) toast.show(parts.join(" "), "info");
+      else toast.success(parts[0]);
+    },
+    onSettled: (_r, _e, { attempt }) => {
+      attempt.settled = true;
       void client.invalidateQueries({ queryKey: qk.computers.all });
-      if (failures.length) toast.error(`Some computers did not stop. ${failures.join(" ")}`);
-      else toast.success(`Stopped ${idle.length} idle computer${idle.length === 1 ? "" : "s"}.`);
-      onClose();
     },
   });
+  const press = () => {
+    // A second press before the button shows it is busy would start a second attempt
+    // that Cancel could no longer reach.
+    if (attempt.current && !attempt.current.settled) return;
+    const a: StopAttempt = { controller: new AbortController(), sent: false, settled: false };
+    attempt.current = a;
+    setNotice(null);
+    stopAll.mutate(
+      { computers: idle.map(({ id, name }) => ({ id, name })), snapshot, attempt: a },
+      { onSuccess: (r) => (r.kind === "done" ? onClose() : setNotice(policyChangedNotice(r.snapshotOnShutdown))) },
+    );
+  };
+  /** Stops anything not yet sent. Returns whether stops had already left. */
+  const cancel = () => {
+    const a = attempt.current;
+    attempt.current = null;
+    a?.controller.abort();
+    return !!a?.sent;
+  };
+  // Leaving the page cancels the same way.
+  useEffect(() => () => void cancel(), []);
+  // Stops already sent cannot be recalled; their results still arrive as a toast.
+  // reset() detaches the attempt, so it cannot close or change the dialog when reopened.
+  const close = () => {
+    if (stopAll.isPending && cancel()) toast.show("The stop requests were already sent, so those computers may still stop.", "info");
+    else if (stopAll.isPending) toast.show("Cancelled. No computers were stopped.", "info");
+    stopAll.reset();
+    setNotice(null);
+    onClose();
+  };
   return (
     <Dialog
       open={open}
-      onClose={onClose}
+      onClose={close}
       title="Stop all idle computers?"
       description={snapshot ? "Each one saves a snapshot first, as the policy says." : "The policy has snapshots off, so no snapshot is saved."}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button variant="danger" loading={stopAll.isPending} disabled={idle.length === 0} onClick={() => stopAll.mutate()}>
+          <Button variant="danger" loading={stopAll.isPending} disabled={idle.length === 0} onClick={press}>
             Stop {idle.length}
           </Button>
         </>
       }
     >
       {idle.length === 0 && <p className="text-[13px] text-subtle">No idle computers to stop.</p>}
+      {notice && (
+        <p role="alert" className="m-0 mb-2 text-[13px] text-danger">
+          {notice}
+        </p>
+      )}
+      {stopAll.error && (
+        <p role="alert" className="m-0 mb-2 text-[13px] text-danger">
+          Nothing was stopped. {errorMessage(stopAll.error)}
+        </p>
+      )}
       <ul className="m-0 flex list-none flex-col gap-1 p-0 font-mono text-[13px]">
         {idle.map((c) => (
           <li key={c.id}>{c.name}</li>

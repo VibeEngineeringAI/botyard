@@ -25,6 +25,8 @@ import type {
   BotInput,
   BotPatch,
   Computer,
+  ComputerStopResult,
+  StopExpectation,
   ComputerEvent,
   Conversation,
   ConversationListItem,
@@ -265,7 +267,7 @@ function toApiError(status: number, data: unknown): ApiError {
 const get = <T>(path: string, query?: Query, signal?: AbortSignal) => request<T>("GET", path, { query, signal });
 /** Public auth routes: their 401s (a wrong password, a bad code) are answers, not an ended session. */
 const publicPost = <T>(path: string, body: unknown) => request<T>("POST", path, { body, signIn: true });
-const post = <T>(path: string, body?: unknown) => request<T>("POST", path, { body: body ?? {} });
+const post = <T>(path: string, body?: unknown, signal?: AbortSignal) => request<T>("POST", path, { body: body ?? {}, signal });
 const put = <T>(path: string, body: unknown) => request<T>("PUT", path, { body });
 const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, { body });
 const del = (path: string) => request<Ok>("DELETE", path);
@@ -372,15 +374,17 @@ export const api = {
   computers: {
     list: ({ signal }: { signal?: AbortSignal } = {}) => get<List<Computer>>("/api/computers", undefined, signal),
     get: (id: string) => get<Computer>(`/api/computers/${enc(id)}`),
-    start: (botId: string) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`),
-    stop: (id: string, opts: { force?: boolean; snapshot?: boolean } = {}) => post<Computer>(`/api/computers/${enc(id)}/stop`, opts),
-    snapshot: (id: string) => post<Computer>(`/api/computers/${enc(id)}/snapshot`),
-    exec: (id: string, input: { command: string; timeoutMs?: number }) => post<ExecResult>(`/api/computers/${enc(id)}/exec`, input),
+    start: (botId: string, { signal }: { signal?: AbortSignal } = {}) => post<Computer>(`/api/bots/${enc(botId)}/computer/start`, undefined, signal),
+    stop: (id: string, { signal, ...opts }: { force?: boolean; snapshot?: boolean; expect?: StopExpectation; signal?: AbortSignal } = {}) =>
+      post<ComputerStopResult>(`/api/computers/${enc(id)}/stop`, opts, signal),
+    snapshot: (id: string, { signal }: { signal?: AbortSignal } = {}) => post<Computer>(`/api/computers/${enc(id)}/snapshot`, undefined, signal),
+    exec: (id: string, input: { command: string; timeoutMs?: number }, { signal }: { signal?: AbortSignal } = {}) =>
+      post<ExecResult>(`/api/computers/${enc(id)}/exec`, input, signal),
     events: (q?: { limit?: number; computerId?: string }) => get<List<ComputerEvent>>("/api/computers/events", q),
   },
 
   coordinator: {
-    policy: () => get<CoordinatorPolicy>("/api/coordinator/policy"),
+    policy: ({ signal }: { signal?: AbortSignal } = {}) => get<CoordinatorPolicy>("/api/coordinator/policy", undefined, signal),
     setPolicy: (policy: CoordinatorPolicy) => put<CoordinatorPolicy>("/api/coordinator/policy", policy),
   },
 

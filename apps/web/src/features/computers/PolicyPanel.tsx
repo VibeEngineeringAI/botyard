@@ -5,6 +5,7 @@ import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, Field, Input, QueryState, SectionLabel, Switch, useToast } from "../../ui/index.ts";
 import { DurationInput } from "../../ui/DurationInput.tsx";
+import { oneShot } from "./oneShot.ts";
 
 type Errors = Partial<Record<keyof CoordinatorPolicy, string>>;
 
@@ -57,9 +58,13 @@ export function PolicyForm({ saved }: { saved: CoordinatorPolicy }) {
   const invalid = Object.keys(errors).length > 0;
   const dirty = !same(draft, saved);
   const save = useMutation({
+    ...oneShot,
     mutationFn: (p: CoordinatorPolicy) => api.coordinator.setPolicy(p),
+    onMutate: () => setServerError(null),
     onSuccess: (p) => {
+      // Shown at once, then read again: a newer policy saved elsewhere may have landed first.
       client.setQueryData(qk.computers.policy, p);
+      void client.invalidateQueries({ queryKey: qk.computers.policy });
       setDraft(p);
       setBase(p);
       setServerError(null);

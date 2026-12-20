@@ -2,7 +2,7 @@
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Bot, Computer, Conversation, Routine } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { countdown, duration } from "../../lib/format.ts";
@@ -13,6 +13,11 @@ import { conversationPeople, parseEmails, useDirectory, usePeopleNames } from ".
 import { AddressErrors } from "./NewGroupDialog.tsx";
 import { useBotCapabilities, useNow, useRoutines } from "./hooks.ts";
 import { holderView, SHARED_COMPUTER_NOTE } from "../computers/model.ts";
+import { useConversationRefs } from "../computers/hooks.ts";
+import { oneShot } from "../computers/oneShot.ts";
+import { START_COMPUTER_KEY, useStartingBots } from "../computers/start.ts";
+import { StopDialog } from "../computers/StopDialog.tsx";
+import { ActionHint } from "../settings/ActionHint.tsx";
 
 const RUNNING = new Set(["booting", "ready", "busy", "idle"]);
 
@@ -47,13 +52,30 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     void client.invalidateQueries({ queryKey: qk.computers.all });
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
-  const start = useMutation({ mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
-  const stop = useMutation({ mutationFn: (id: string) => api.computers.stop(id), onSuccess: done, onError });
+  const startingBots = useStartingBots();
+  const start = useMutation({
+    ...oneShot,
+    mutationKey: START_COMPUTER_KEY,
+    mutationFn: (botId: string) => api.computers.start(botId),
+    onSuccess: done,
+    onError,
+  });
   const snapshot = useMutation({
+    ...oneShot,
     mutationFn: (id: string) => api.computers.snapshot(id),
     onSuccess: (c) => (done(c), toast.success("Snapshot saved.")),
     onError,
   });
+
+  // Stop goes through the same dialog as the Computers page: confirmation, the
+  // snapshot choice (defaulting to the fleet policy), and a forced stop when leased.
+  // Keeping the target here (outside the `running` branch) keeps the dialog mounted
+  // if a live `stopping` update arrives mid-request.
+  const [stopTarget, setStopTarget] = useState<Computer | null>(null);
+  const { mayManage } = useViewer();
+  const policy = useQuery({ queryKey: qk.computers.policy, queryFn: api.coordinator.policy });
+  const activeStop = stopTarget ? (computer?.id === stopTarget.id ? computer : stopTarget) : null;
+  const conversations = useConversationRefs(computer ? [computer] : activeStop ? [activeStop] : []);
 
   if (!bot.computer.enabled) {
     return (
@@ -80,6 +102,9 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
 
   const state = computer?.state ?? "stopped";
   const running = RUNNING.has(state);
+  const alreadyStarting = startingBots.has(bot.id);
+  const startingHere = start.isPending && start.variables === bot.id;
+  const startReason = !bot.archived && state !== "stopping" && alreadyStarting && !startingHere ? `${bot.name} is already starting` : undefined;
   const lease = computer?.leases[0];
   // Members get every holder as `in-use`; admins see the real holder.
   const leaseLabel = !lease ? "None" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holder;
@@ -113,16 +138,38 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
             <Button className="flex-1" loading={snapshot.isPending} disabled={state === "booting"} onClick={() => snapshot.mutate(computer.id)}>
               Snapshot
             </Button>
-            <Button className="flex-1" variant="danger" loading={stop.isPending} onClick={() => stop.mutate(computer.id)}>
+            {/* Waits for the policy so the snapshot box starts as the policy says. */}
+            <Button className="flex-1" variant="danger" loading={policy.isPending} onClick={() => setStopTarget(computer)}>
               Stop
             </Button>
           </>
         ) : (
-          <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate()}>
-            Start
-          </Button>
+          <div className="flex flex-1 flex-col">
+            <ActionHint reason={startReason}>
+              <Button
+                className="w-full"
+                variant="primary"
+                loading={startingHere}
+                disabled={state === "stopping" || !!bot.archived || alreadyStarting}
+                onClick={() => !alreadyStarting && start.mutate(bot.id)}
+              >
+                Start
+              </Button>
+            </ActionHint>
+          </div>
         )}
       </div>
+      {activeStop && (
+        <StopDialog
+          key={activeStop.id}
+          computer={activeStop}
+          mayForce={mayManage(bot.createdBy)}
+          conversations={conversations}
+          defaultSnapshot={policy.data?.snapshotOnShutdown ?? true}
+          open
+          onClose={() => setStopTarget(null)}
+        />
+      )}
       {bot.archived && !running && <p className="m-0 text-[13px] text-subtle">{bot.name} is archived. Restore it to start its computer.</p>}
       <p className="m-0 text-[12.5px] text-subtle">{SHARED_COMPUTER_NOTE}</p>
       <Link to="/computers" className="text-[13px]">

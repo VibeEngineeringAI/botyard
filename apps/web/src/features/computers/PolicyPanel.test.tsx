@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CoordinatorPolicy } from "@botyard/core";
@@ -64,5 +64,32 @@ describe("PolicyPanel", () => {
     await user.click(await screen.findByRole("switch", { name: "Snapshot disk on shutdown" }));
     await user.click(screen.getByRole("button", { name: "Save policy" }));
     expect(await screen.findByText("Lease length must be at least 5 seconds.")).toBeTruthy();
+  });
+
+  it("clears the previous server error as soon as a new save starts", async () => {
+    let attempt = 0;
+    let finishSecond!: (r: Response) => void;
+    setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://test").pathname;
+      if ((init?.method ?? "GET") === "GET" && path === "/api/coordinator/policy") return Response.json(policy);
+      if (init?.method === "PUT" && path === "/api/coordinator/policy") {
+        attempt++;
+        if (attempt === 1) return apiError(500, "internal", "Could not save policy right now.");
+        return new Promise<Response>((resolve) => (finishSecond = resolve));
+      }
+      return apiError(404, "not_found", `No fake for ${init?.method ?? "GET"} ${path}`);
+    }) as typeof fetch);
+    const user = userEvent.setup();
+    renderWithProviders(<PolicyPanel />);
+    await user.click(await screen.findByRole("switch", { name: "Snapshot disk on shutdown" }));
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    expect(await screen.findByText("Could not save policy right now.")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    expect(await screen.findByText("Saving policy…")).toBeTruthy();
+    expect(screen.queryByText("Could not save policy right now.")).toBeNull();
+
+    await act(async () => finishSecond(Response.json({ ...policy, snapshotOnShutdown: false })));
+    expect(await screen.findByText("Policy saved.")).toBeTruthy();
   });
 });

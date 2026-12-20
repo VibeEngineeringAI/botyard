@@ -44,6 +44,35 @@ describe("applyEventToCache", () => {
     return { client, keys };
   };
 
+  it("coordinator.policy shows the new policy at once and then reads it again", () => {
+    const { client, keys } = setup();
+    const before = { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 };
+    client.setQueryData(qk.computers.policy, before);
+    const policy = { ...before, maxConcurrent: 2, snapshotOnShutdown: false };
+    applyEventToCache(client, { type: "coordinator.policy", policy });
+    expect(client.getQueryData(qk.computers.policy)).toEqual(policy);
+    expect(keys()).toEqual([qk.computers.policy]);
+  });
+
+  it("coordinator.policy settles on the stored policy when events arrive out of order", async () => {
+    const client = new QueryClient();
+    const base = { maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120 };
+    const stored = { ...base, snapshotOnShutdown: true };
+    const queryFn = vi.fn(async () => stored);
+    const observer = new QueryObserver(client, { queryKey: qk.computers.policy, queryFn, initialData: { ...base, snapshotOnShutdown: false }, staleTime: Infinity });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      applyEventToCache(client, { type: "coordinator.policy", policy: stored });
+      // An older change, published by another server process, arrives last.
+      applyEventToCache(client, { type: "coordinator.policy", policy: { ...base, snapshotOnShutdown: false } });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(queryFn).toHaveBeenCalledTimes(1);
+      expect(client.getQueryData(qk.computers.policy)).toEqual(stored);
+    } finally {
+      unsubscribe();
+    }
+  });
+
   it("message.created refetches that conversation's messages", () => {
     const { client, keys } = setup();
     applyEventToCache(client, { type: "message.created", conversationId: "c1", messageId: "m1" });

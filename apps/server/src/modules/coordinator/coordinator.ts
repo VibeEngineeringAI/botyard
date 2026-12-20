@@ -3,9 +3,9 @@ import { basename, dirname, join } from "node:path";
 import {
   ConditionFailedError, CoordinatorError, CoordinatorPolicy, DEFAULT_COMPUTER_DISK_MIB, computerIdForBot, keys, newId,
   type Bot, type Computer, type ComputerCoordinator, type ComputerEvent, type ComputerHandle,
-  type Doc, type Lease, type TransactOp,
+  type ComputerState, type Doc, type Lease, type StopExpectation, type StopOutcome, type TransactOp,
 } from "@botyard/core";
-import type { AppContext } from "../../context.ts";
+import { HttpError, type AppContext } from "../../context.ts";
 import { queryAll, update } from "../../lib/http.ts";
 import { retryEvents, sessionKey, transition } from "./records.ts";
 import { MiB } from "./disk.ts";
@@ -23,8 +23,16 @@ type StoredComputer = Computer & {
 };
 type ComputerDoc = Doc<StoredComputer>;
 type Admission = (doc: ComputerDoc, policy: CoordinatorPolicy) => Promise<void>;
-type StopOptions = Parameters<ComputerCoordinator["stop"]>[1];
+type StopOptions = NonNullable<Parameters<ComputerCoordinator["stop"]>[1]> & {
+  /** Preconditions from the stop route. Internal callers (reaper, eviction, archive, shutdown) pass none. */
+  expect?: StopExpectation;
+};
 const ws = keys.workspace;
+const onOff = (value: boolean) => value ? "on" : "off";
+function expectState(state: ComputerState, expect: StopExpectation | undefined) {
+  if (!expect?.state || expect.state.includes(state)) return;
+  throw new HttpError(409, "state_changed", `The computer is now ${state}, not ${expect.state.join(" or ")}. Nothing was stopped.`);
+}
 const hostTimeout = 30_000;
 /** Longest a single command may run. Longer work runs in the background inside the guest. */
 export const maxExecMs = 10 * 60_000;
@@ -252,6 +260,7 @@ export class Coordinator implements ComputerCoordinator {
   async setPolicy(input: CoordinatorPolicy) {
     const policy = CoordinatorPolicy.parse(input);
     await update(this.ctx.docs, ws, keys.coordinatorPolicy, () => policy);
+    this.ctx.events.publish({ type: "coordinator.policy", policy });
     return policy;
   }
   async events({ limit = 100, computerId }: { limit?: number; computerId?: string } = {}) {
@@ -735,13 +744,26 @@ export class Coordinator implements ComputerCoordinator {
       await rm(this.folder(id), { recursive: true, force: true });
     });
   }
-  stop(id: string, options?: StopOptions) { return this.serial(id, () => this.halt(id, options)); }
-  private async halt(id: string, options: StopOptions = {}) {
+  async stop(id: string, options?: StopOptions) { return (await this.stopReporting(id, options)).computer; }
+  /** Stops like `stop`, and says what this call did: the stop route returns that to whoever asked. */
+  stopReporting(id: string, options?: StopOptions) { return this.serial(id, () => this.halt(id, options)); }
+  private async halt(id: string, options: StopOptions = {}): Promise<{ computer: Computer; outcome: StopOutcome }> {
     let doc = await this.required(id);
-    if (doc.data.state === "stopped" || doc.data.state === "failed") return computerView(doc.data);
+    // Preconditions are checked in this computer's serial section and before any transition, so a refused
+    // request changes nothing. Lease expiry below can only turn busy into idle, so every other state is
+    // checked first, ahead of the "already stopped" answer and of a guest that is not running here.
+    if (doc.data.state !== "busy") expectState(doc.data.state, options.expect);
+    if (doc.data.state === "stopped" || doc.data.state === "failed") {
+      return { computer: computerView(doc.data), outcome: { stopped: false, snapshot: "none" } };
+    }
     const guest = this.local(doc);
     const policy = await this.getPolicy();
     doc = await this.expire(doc, policy);
+    expectState(doc.data.state, options.expect);
+    const saw = options.expect?.snapshotOnShutdown;
+    if (saw !== undefined && saw !== policy.snapshotOnShutdown) {
+      throw new HttpError(409, "policy_changed", `Snapshot on shutdown is now ${onOff(policy.snapshotOnShutdown)}, not ${onOff(saw)}. Nothing was stopped.`);
+    }
     if (doc.data.leases.length && !options.force) throw new CoordinatorError("leased", "The computer has active leases.");
     // The snapshot is taken after a clean poweroff, forced stops included, so it
     // holds an unmounted file system rather than a copy of a live one.
@@ -756,7 +778,9 @@ export class Coordinator implements ComputerCoordinator {
       throw error;
     } finally { this.guests.delete(id); }
     // Nobody leased the computer since its disk was last saved powered off: that snapshot still holds it.
-    if ((options.snapshot ?? policy.snapshotOnShutdown) && !(doc.data.snapshotCurrent && doc.data.lastSnapshot)) {
+    let snapshot: StopOutcome["snapshot"] = "none";
+    if (options.snapshot ?? policy.snapshotOnShutdown) snapshot = doc.data.snapshotCurrent && doc.data.lastSnapshot ? "current" : "saved";
+    if (snapshot === "saved") {
       try { doc = await this.upload(doc); }
       catch (cause) {
         // The local disk is kept and is used again by the next boot on this host.
@@ -766,7 +790,7 @@ export class Coordinator implements ComputerCoordinator {
         throw new Error(error, { cause });
       }
     }
-    return computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data);
+    return { computer: computerView((await this.save(doc, { ...offline, state: "stopped" }, "stopped")).data), outcome: { stopped: true, snapshot } };
   }
   async tick() {
     if (this.closing) return;

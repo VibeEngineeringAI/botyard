@@ -354,6 +354,35 @@ export const Computer = z.object({
 });
 export type Computer = z.infer<typeof Computer>;
 
+/**
+ * What one stop request did, returned beside the computer by `POST /api/computers/:id/stop`.
+ * Never stored: it describes that request only.
+ */
+export const StopOutcome = z.object({
+  /** This request powered the computer off. False when it was already stopped or failed. */
+  stopped: z.boolean(),
+  /**
+   * `saved`: this request uploaded a new snapshot of the powered-off disk.
+   * `current`: a snapshot was wanted, but the existing one already held the disk (nobody leased it since).
+   * `none`: no snapshot was wanted, or nothing was stopped.
+   */
+  snapshot: z.enum(["saved", "current", "none"]),
+});
+export type StopOutcome = z.infer<typeof StopOutcome>;
+
+/**
+ * Optional preconditions on `POST /api/computers/:id/stop`, checked by the coordinator while it holds the
+ * computer, before anything changes. A request whose expectation no longer holds is refused (409) and
+ * nothing is stopped or uploaded, so a confirmation the user gave against an older view cannot act on a newer one.
+ */
+export const StopExpectation = z.object({
+  /** States the computer must be in. Checked on stopped and failed computers too: those answer 409 rather than 200. */
+  state: z.array(ComputerState).min(1).optional(),
+  /** The `snapshotOnShutdown` policy value the user saw. Not checked when the computer is already stopped or failed. */
+  snapshotOnShutdown: z.boolean().optional(),
+});
+export type StopExpectation = z.infer<typeof StopExpectation>;
+
 export const CoordinatorPolicy = z.object({
   /** Most computers running at once on one host. */
   maxConcurrent: z.number().int().min(1).max(64).default(4),
@@ -624,6 +653,8 @@ export type WorkspaceEvent =
   | { type: "bot.working"; conversationId: string; botId: string; active: boolean }
   | { type: "computer.changed"; computerId: string; state: ComputerState }
   | { type: "computer.event"; event: ComputerEvent }
+  /** The coordinator policy was replaced. Every signed-in user may read it, so it goes to everyone. */
+  | { type: "coordinator.policy"; policy: CoordinatorPolicy }
   | { type: "routine.changed"; routineId: string }
   | { type: "routine.run"; routineId: string; runId: string; status: RoutineRun["status"] }
   | { type: "webhook.delivery"; endpointId: string; deliveryId: string; status: WebhookDelivery["status"] | "duplicate" }

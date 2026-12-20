@@ -144,7 +144,13 @@
  *   GET    /api/computers                            -> { items: Computer[] }
  *   GET    /api/computers/:id                        -> Computer
  *   POST   /api/bots/:id/computer/start              -> Computer
- *   POST   /api/computers/:id/stop   { force?: boolean, snapshot?: boolean } -> Computer
+ *   POST   /api/computers/:id/stop   { force?: boolean, snapshot?: boolean, expect?: StopExpectation } -> ComputerStopResult
+ *            (the computer, plus `outcome: StopOutcome` saying what this request did: `stopped` false when it was already
+ *            stopped or failed; `snapshot` "saved" | "current" (the existing snapshot already held the disk) | "none")
+ *            `expect: { state?: ComputerState[], snapshotOnShutdown?: boolean }` are preconditions checked atomically with
+ *            the stop. 409 `state_changed` when the computer is not in one of `state` (checked even when it is already
+ *            stopped or failed); 409 `policy_changed` when the policy's snapshotOnShutdown differs (not checked on a
+ *            stopped or failed computer). A refused request stops and uploads nothing. Omitted: no precondition.
  *   POST   /api/computers/:id/snapshot               -> Computer
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
  *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
@@ -190,7 +196,9 @@ import {
   Provider,
   Routine,
   WebhookEndpoint,
+  type Computer,
   type PublicInstall,
+  type StopOutcome,
 } from "./domain.ts";
 
 export interface ApiError {
@@ -384,3 +392,5 @@ export interface RegistryReport {
 
 export type MarketplaceItemDetail = z.infer<typeof MarketplaceItem> & { install?: PublicInstall };
 
+/** `POST /api/computers/:id/stop`: the computer as after any other route, plus what this request did. */
+export type ComputerStopResult = Computer & { outcome: StopOutcome };

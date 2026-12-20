@@ -6,6 +6,7 @@ import { ComputerSpec, CoordinatorPolicy, MemoryDocumentStore, MemoryObjectStore
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import coordinator, { coordinatorModule } from "./index.ts";
 import { MockProvider } from "./mock.ts";
+import { eventFilter } from "../settings/index.ts";
 
 const apps: BotyardApp[] = [];
 const dirs: string[] = [];
@@ -384,4 +385,126 @@ it("stops an archived bot's computer on its next sweep, even while it is leased,
   const computer = await service.get(lease.computerId);
   expect(computer).toMatchObject({ state: "stopped", lastSnapshot: expect.any(Object) });
   await expect(service.acquire("a", holder)).rejects.toThrow("a is archived, so its computer stays off.");
+});
+
+it("says in the stop answer what that request did: stopped, and which snapshot", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { app, service } = await f.host("one", true);
+  const stop = async (body?: unknown) => {
+    const res = await app.request("/api/computers/cmp_a/stop", { method: "POST",
+      headers: { "content-type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, data: await res.json() as Computer & { outcome: unknown } };
+  };
+  const start = () => app.request("/api/bots/a/computer/start", { method: "POST" });
+
+  // A fresh stop saves a snapshot of the powered-off disk.
+  await service.acquire("a", holder).then(l => l.release());
+  const saved = await stop({ snapshot: true });
+  expect(saved).toMatchObject({ status: 200, data: { id: "cmp_a", state: "stopped", lastSnapshot: expect.any(Object), outcome: { stopped: true, snapshot: "saved" } } });
+  // Stopping again does nothing.
+  expect((await stop({ snapshot: true })).data).toMatchObject({ state: "stopped", outcome: { stopped: false, snapshot: "none" } });
+
+  // Booted but never leased: the saved snapshot still holds the disk, so nothing is uploaded.
+  await start();
+  const put = vi.spyOn(f.objects, "put");
+  const current = await stop({ snapshot: true });
+  expect(current.data).toMatchObject({ state: "stopped", outcome: { stopped: true, snapshot: "current" } });
+  expect(current.data.lastSnapshot).toEqual(saved.data.lastSnapshot);
+  expect(put).not.toHaveBeenCalled();
+
+  // Not asked for a snapshot.
+  await start();
+  expect((await stop({ snapshot: false })).data).toMatchObject({ state: "stopped", outcome: { stopped: true, snapshot: "none" } });
+  // No body: the policy decides (snapshotOnShutdown defaults on); leased since, so a new one is saved.
+  await service.acquire("a", holder).then(l => l.release());
+  expect((await stop()).data).toMatchObject({ state: "stopped", outcome: { stopped: true, snapshot: "saved" } });
+
+  // A snapshot failure leaves it failed; asking again reports nothing done.
+  await service.acquire("a", holder).then(l => l.release());
+  put.mockRejectedValueOnce(new Error("Upload failed."));
+  expect((await stop({ snapshot: true })).status).toBe(500);
+  expect((await stop({ snapshot: true })).data).toMatchObject({ state: "failed", outcome: { stopped: false, snapshot: "none" } });
+
+  // The service interface keeps returning a plain computer.
+  expect(await service.stop("cmp_a")).not.toHaveProperty("outcome");
+  expect(Object.keys((await service.get("cmp_a"))!)).not.toContain("outcome");
+});
+
+it("publishes a replaced policy to every signed-in user", async () => {
+  const f = cluster();
+  const { app, ctx } = await f.host("one", true);
+  const events: WorkspaceEvent[] = [];
+  ctx.events.subscribe(e => events.push(e));
+  const policy = CoordinatorPolicy.parse({ maxConcurrent: 2, snapshotOnShutdown: false });
+  const res = await app.request("/api/coordinator/policy", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(policy) });
+  expect(res.status).toBe(200);
+  expect(events).toEqual([{ type: "coordinator.policy", policy }]);
+  // A refused write publishes nothing.
+  await app.request("/api/coordinator/policy", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ maxConcurrent: 0 }) });
+  expect(events).toHaveLength(1);
+  const member = { userId: "u_m", role: "member", name: "M", email: "m@example.com", via: "session" } as const;
+  expect(await eventFilter(ctx, member)(events[0]!)).toBe(true);
+});
+
+it("refuses a stop whose expected state or policy no longer holds, and changes nothing", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const { app, service } = await f.host("one", true);
+  const stop = async (body: unknown) => {
+    const res = await app.request("/api/computers/cmp_a/stop", { method: "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return { status: res.status, data: await res.json() as Computer & { outcome: unknown; error?: { code: string; message: string } } };
+  };
+  const record = () => f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a"));
+  const put = vi.spyOn(f.objects, "put");
+  const idle = { state: ["idle"] };
+
+  // Idle as the user saw it: stops.
+  expect((await service.start("a")).state).toBe("idle");
+  expect(await stop({ expect: idle })).toMatchObject({ status: 200, data: { state: "stopped", outcome: { stopped: true } } });
+
+  // A lease arrived since: refused, the record and its lease untouched.
+  const lease = await service.acquire("a", holder);
+  const before = await record();
+  expect(await stop({ expect: idle })).toEqual({ status: 409, data: { error: {
+    code: "state_changed", message: "The computer is now busy, not idle. Nothing was stopped." } } });
+  expect(await record()).toEqual(before);
+  // A lease that has run out no longer counts: the computer is idle by the time the precondition is checked.
+  f.advance(10 * 60_000);
+  expect(await stop({ expect: idle })).toMatchObject({ status: 200, data: { state: "stopped" } });
+  await lease.release();
+
+  // Booting (no guest running here yet) answers with the state, not "not running".
+  const stopped = (await record())!;
+  await f.docs.put(keys.workspace, keys.computer("cmp_a"), { ...stopped.data, state: "booting" });
+  expect(await stop({ expect: { state: ["idle", "ready"] } })).toMatchObject({ status: 409, data: { error: {
+    code: "state_changed", message: "The computer is now booting, not idle or ready. Nothing was stopped." } } });
+  expect((await record())!.data.state).toBe("booting");
+  await f.docs.put(keys.workspace, keys.computer("cmp_a"), stopped.data);
+
+  // Already stopped: a state expectation refuses rather than answering "nothing to do"; a policy one is not checked.
+  expect(await stop({ expect: idle })).toMatchObject({ status: 409, data: { error: {
+    code: "state_changed", message: "The computer is now stopped, not idle. Nothing was stopped." } } });
+  expect(await stop({ expect: { snapshotOnShutdown: false } })).toMatchObject({ status: 200, data: { outcome: { stopped: false } } });
+
+  // The policy changed after the user confirmed: refused, nothing uploaded.
+  await service.acquire("a", holder).then(l => l.release());
+  await service.setPolicy(CoordinatorPolicy.parse({ snapshotOnShutdown: true }));
+  put.mockClear();
+  const running = await record();
+  expect(await stop({ expect: { ...idle, snapshotOnShutdown: false }, snapshot: false })).toEqual({ status: 409, data: { error: {
+    code: "policy_changed", message: "Snapshot on shutdown is now on, not off. Nothing was stopped." } } });
+  expect(put).not.toHaveBeenCalled();
+  expect(await record()).toEqual(running);
+  // Matching: proceeds, and the policy decides the snapshot.
+  expect(await stop({ expect: { ...idle, snapshotOnShutdown: true } })).toMatchObject({ status: 200,
+    data: { state: "stopped", outcome: { stopped: true, snapshot: "saved" } } });
+  expect(put).toHaveBeenCalled();
+
+  // No expectation: the old behaviour, a leased computer is refused only for its lease.
+  await service.acquire("a", holder);
+  expect(await stop({})).toMatchObject({ status: 409, data: { error: { code: "leased" } } });
+  expect((await service.stop("cmp_a", { force: true })).state).toBe("stopped");
+  expect((await stop({ expect: { state: [] } })).status).toBe(400);
 });

@@ -161,7 +161,7 @@ describe("ComputersPage", () => {
       await user.click(within(dialog).getByRole("button", { name: "Stop" }));
       expect(await within(dialog).findByText(/Someone is using it right now\. Try again when it's free\. Only the bot's creator or an admin can force it to stop\./)).toBeTruthy();
       expect(within(dialog).queryByRole("button", { name: "Force stop" })).toBeNull();
-      expect(api.calls.filter((c) => c.path.endsWith("/stop")).map((c) => c.body)).toEqual([{ force: false, snapshot: true }]);
+      expect(api.calls.filter((c) => c.path.endsWith("/stop")).map((c) => c.body)).toEqual([{ force: false, snapshot: true, expect: { snapshotOnShutdown: true } }]);
     });
 
     it("offers a forced stop on their own bot's computer", async () => {

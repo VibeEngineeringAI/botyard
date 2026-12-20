@@ -1,5 +1,5 @@
 import { lookup } from "node:dns/promises";
-import { CoordinatorPolicy, forMemberComputer, keys, mayManage, type Bot, type Computer, type Viewer } from "@botyard/core";
+import { CoordinatorPolicy, StopExpectation, forMemberComputer, keys, mayManage, type Bot, type Computer, type ComputerStopResult, type Viewer } from "@botyard/core";
 import type { Context } from "hono";
 import { z } from "zod";
 import { HttpError, notFound, type AppContext, type ServerModule } from "../../context.ts";
@@ -13,7 +13,7 @@ import type { ComputerProvider } from "./provider.ts";
 import { forMemberComputerEvent } from "./records.ts";
 import { shirudoLauncher, UnkernelProvider } from "./unkernel.ts";
 
-const stopBody = z.object({ force: z.boolean().optional(), snapshot: z.boolean().optional() });
+const stopBody = z.object({ force: z.boolean().optional(), snapshot: z.boolean().optional(), expect: StopExpectation.optional() });
 const commandBody = z.object({
   command: z.string().min(1),
   timeoutMs: z.number().int().positive().max(maxExecMs, "A command may run for at most 10 minutes (600000 ms).").optional(),
@@ -89,7 +89,8 @@ export function coordinatorModule(provider?: ComputerProvider): ServerModule {
         if (body.force) {
           await requireManager(c, await computer(c.req.param("id")), "Only the bot's creator or an admin can force a computer to stop.");
         }
-        return shaped(c, await service.stop(c.req.param("id"), body));
+        const { computer: stopped, outcome } = await service.stopReporting(c.req.param("id"), body);
+        return c.json({ ...forViewer(viewerOf(c), stopped), outcome } satisfies ComputerStopResult);
       });
       app.post("/api/computers/:id/snapshot", async c => {
         // A snapshot copies the whole disk while the guest runs.

@@ -12,7 +12,7 @@
  */
 import { useEffect, useSyncExternalStore } from "react";
 import { hashKey, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
-import type { Computer, WorkspaceEvent } from "@botyard/core";
+import type { Computer, CoordinatorPolicy, WorkspaceEvent } from "@botyard/core";
 import { api, authedFetch, type List } from "./api.ts";
 import { apiUrl } from "./connection.ts";
 import { clearInboxUnread, refreshInbox } from "../features/chat/inbox.ts";
@@ -139,6 +139,13 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       return;
     case "computer.event":
       queueInvalidation(client, qk.computers.events);
+      return;
+    case "coordinator.policy":
+      // Shown at once, then read again: events from several server processes, or a GET
+      // already on its way, may arrive out of order and the policy has no version to
+      // order them by. The refetch (which cancels one in flight) settles on what is stored.
+      client.setQueryData<CoordinatorPolicy>(qk.computers.policy, e.policy);
+      queueInvalidation(client, qk.computers.policy);
       return;
     case "routine.changed":
       queueInvalidation(client, qk.routines.list);
