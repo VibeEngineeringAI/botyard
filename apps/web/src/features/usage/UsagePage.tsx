@@ -7,11 +7,10 @@ import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Card, EmptyState, Input, PageHeader, QueryState, Select, Table } from "../../ui/index.ts";
 import { UsageIcon } from "../../ui/modelIcons.tsx";
-import { useProfileMap } from "../models/hooks.ts";
 import { TASKS, tokens } from "../models/logic.ts";
 import { DecisionDrawer } from "../routing/DecisionDrawer.tsx";
 import { DIMENSIONS, RANGES, ZERO, add, assignSlots, count, filterOf, fold, metricValue, money, periodLabel, refOf, sortValue, spanOf, spend, spendNotes, type Group, type Metric, type SortKey, type UsageFilters, type UsageSearch } from "./logic.ts";
-import { useNames, type Named } from "./names.ts";
+import { nameLists, useNames, useProfileMap, type Named } from "./names.ts";
 import { UsageChart, seriesColor, type ChartSeries } from "./UsageChart.tsx";
 import { UsageDrawer } from "./UsageDrawer.tsx";
 import "./usage.css";
@@ -67,7 +66,7 @@ export function UsagePage({ search, onSearch }: { search: UsageSearch; onSearch:
   const each = RANGES.find((r) => r.id === range)!.each;
   const named = useNames();
   const profiles = useProfileMap();
-  const bots = useQuery({ queryKey: qk.bots.list, queryFn: api.bots.list });
+  const bots = useQuery(nameLists.bots);
 
   const query: UsageQuery = { from: span.from, to: span.to, bucket: span.bucket, by: [dimension], ...filters };
   const report = useQuery({ queryKey: qk.usage.report(query), queryFn: () => api.usage.report(query), placeholderData: (previous) => previous });

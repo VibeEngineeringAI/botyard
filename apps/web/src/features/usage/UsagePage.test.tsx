@@ -3,9 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TaskKind, UsageCounters, UsageDimension, UsageReport, UsageRow, UsageSubjectMonth } from "@botyard/core";
+import { getSessionToken, setSessionToken } from "../../lib/connection.ts";
 import { applyEventToCache } from "../../lib/events.ts";
 import { renderWithProviders } from "../../test/render.tsx";
-import { mockApi, resetFetch } from "../../test/mockApi.ts";
+import { apiError, mockApi, resetFetch, type Handler } from "../../test/mockApi.ts";
 import { atlas, decision, haiku, providers } from "../models/testkit.ts";
 import { ZERO, type UsageSearch } from "./logic.ts";
 import { UsagePage } from "./UsagePage.tsx";
@@ -33,7 +34,7 @@ const entries: Entry[] = [
   entry({ userId: null, botId: "bot_juno", task: "unattended", requests: 2, inputTokens: 3_000, outputTokens: 500, costUsd: 0.25 }),
 ];
 
-function server(data: Entry[] = entries) {
+function server(data: Entry[] = entries, overrides: Record<string, Handler> = {}) {
   const reports: URLSearchParams[] = [];
   const callQueries: URLSearchParams[] = [];
   let current = data;
@@ -74,6 +75,7 @@ function server(data: Entry[] = entries) {
     "GET /api/providers": () => ({ items: providers }),
     "GET /api/models/profiles": () => ({ items: [haiku] }),
     "GET /api/models/policies": () => ({ items: [] }),
+    ...overrides,
   });
   return { ...api, reports, callQueries, set: (next: Entry[]) => (current = next), main: () => reports.filter((q) => q.get("bucket") !== "all").at(-1)! };
 }
@@ -246,5 +248,149 @@ describe("UsagePage", () => {
     }
     expect(api.calls.slice(before).map((call) => call.path)).toEqual(["/api/usage", "/api/usage"]);
     expect(await screen.findByRole("table", { name: "Usage by person" })).toBeTruthy();
+  });
+
+  describe("names that are slow or cannot be read", () => {
+    /** A response held back until the test lets it go. */
+    function held<T>(value: T) {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      return { handler: async () => (await gate, value), release };
+    }
+
+    it("shows the id while the names are on their way, then the names, never calling anyone removed", async () => {
+      const users = held({ items: [{ id: "u_admin", name: "Ada Admin" }, { id: "u_member", name: "Mo Member" }] });
+      server(entries, { "GET /api/users": users.handler });
+      renderWithProviders(<Harness />);
+      const table = await screen.findByRole("table", { name: "Usage by person" });
+      expect(rowsOf(table).map((cells) => cells[0])).toEqual(["u_adminLooking up the name…", "No personWork in conversations that belong to nobody", "u_memberLooking up the name…", "Total"]);
+      expect(table.textContent).not.toContain("Removed person");
+
+      // The drawer opened before the names arrive is titled with the id, and takes the name when it comes.
+      await userEvent.click(within(table).getByRole("button", { name: "Details for u_admin" }));
+      expect(await screen.findByRole("dialog", { name: "u_admin" })).toBeTruthy();
+      await act(async () => users.release());
+      expect(await screen.findByRole("dialog", { name: "Ada Admin" })).toBeTruthy();
+      expect(rowsOf(screen.getByRole("table", { name: "Usage by person" })).map((cells) => cells[0])).toEqual(["Ada Admin", "No personWork in conversations that belong to nobody", "Mo Member", "Total"]);
+    });
+
+    it("keeps the ids when the lists cannot be read: not allowed, offline or a server error", async () => {
+      server(entries, {
+        "GET /api/users": () => apiError(403, "forbidden", "Only an admin can see the people here."),
+        "GET /api/bots": () => Promise.reject(new TypeError("Failed to fetch")),
+        "GET /api/providers": () => apiError(500, "internal", "Something went wrong."),
+      });
+      renderWithProviders(<Harness />);
+      const people = await screen.findByRole("table", { name: "Usage by person" });
+      await waitFor(() => expect(rowsOf(people)[0]![0]).toBe("u_adminName not available right now"));
+      expect(within(screen.getByRole("list", { name: "Colours by person" })).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["u_admin", "u_member", "No person"]);
+
+      await userEvent.click(within(people).getByRole("button", { name: "Details for u_admin" }));
+      const drawer = within(await screen.findByRole("dialog", { name: "u_admin" }));
+      const byBot = await drawer.findByRole("region", { name: "By bot" });
+      await waitFor(() => expect(within(byBot).getAllByRole("listitem").map((li) => li.textContent?.split(/\d/)[0])).toEqual(["bot_atlas"]));
+      await userEvent.click(drawer.getByRole("button", { name: "Close" }));
+
+      await userEvent.click(screen.getByRole("radio", { name: "Bot" }));
+      const bots = await screen.findByRole("table", { name: "Usage by bot" });
+      expect(rowsOf(bots).map((cells) => cells[0])).toEqual(["bot_atlasName not available right now", "bot_junoName not available right now", "Total"]);
+      expect(within(screen.getByRole("combobox", { name: "Filter by bot" })).getAllByRole("option").map((o) => o.textContent)).toEqual(expect.arrayContaining(["bot_atlas", "bot_juno"]));
+
+      await userEvent.click(screen.getByRole("radio", { name: "Model" }));
+      const models = await screen.findByRole("table", { name: "Usage by model" });
+      expect(rowsOf(models).map((cells) => cells[0])).toEqual(["Haikuprv_or · anthropic/claude-haiku-5.5", "local/tinyprv_local", "Total"]);
+      expect(document.body.textContent).not.toMatch(/Removed person|Deleted bot|Removed provider/);
+    });
+
+    it("calls someone removed only once a whole list has answered without them", async () => {
+      server(entries, {
+        "GET /api/users": () => ({ items: [{ id: "u_admin", name: "Ada Admin" }] }),
+        // A list that says there is more to read is not proof that a bot is gone.
+        "GET /api/bots": () => ({ items: [atlas], cursor: "next" }),
+      });
+      renderWithProviders(<Harness />);
+      const people = await screen.findByRole("table", { name: "Usage by person" });
+      await waitFor(() => expect(rowsOf(people).map((cells) => cells[0])).toEqual(["Ada Admin", "No personWork in conversations that belong to nobody", "Removed person", "Total"]));
+      await userEvent.click(screen.getByRole("radio", { name: "Bot" }));
+      const bots = await screen.findByRole("table", { name: "Usage by bot" });
+      expect(rowsOf(bots).map((cells) => cells[0])).toEqual(["Atlas", "bot_junoName not available right now", "Total"]);
+    });
+  
+    it("does not call a newcomer removed while the list is fetched again", async () => {
+      let answer: Promise<unknown> = Promise.resolve({ items: [{ id: "u_admin", name: "Ada Admin" }] });
+      server(entries, { "GET /api/users": () => answer });
+      const { client } = renderWithProviders(<Harness />);
+      const people = await screen.findByRole("table", { name: "Usage by person" });
+      await waitFor(() => expect(rowsOf(people)[2]![0]).toBe("Removed person"));
+
+      // Mo has just joined: the older list does not name them, the fresher one will.
+      let release!: () => void;
+      answer = new Promise<void>((resolve) => (release = resolve)).then(() => ({ items: [{ id: "u_admin", name: "Ada Admin" }, { id: "u_member", name: "Mo Member" }] }));
+      // Not awaited: the refetch stays open until the test lets the answer go.
+      act(() => void client.invalidateQueries({ queryKey: ["users"] }));
+      await waitFor(() => expect(rowsOf(people)[2]![0]).toBe("u_memberLooking up the name…"));
+      await act(async () => release());
+      await waitFor(() => expect(rowsOf(people)[2]![0]).toBe("Mo Member"));
+    });
+  });
+
+  describe("leaving the page while a name list is still loading", () => {
+    afterEach(() => setSessionToken(null));
+
+    /** Like `fetch`: an aborted request rejects; otherwise it answers 401 once the test lets it go. */
+    function heldUnauthorized() {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let asked = 0;
+      const handler: Handler = (_body, _url, init) =>
+        new Promise((resolve, reject) => {
+          asked++;
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("The request was aborted.", "AbortError")));
+          void gate.then(() => resolve(apiError(401, "unauthorized", "Sign in again.")));
+        });
+      return { handler, release, asked: () => asked };
+    }
+
+    const lists = [
+      ["people", "GET /api/users"],
+      ["bots", "GET /api/bots"],
+      ["providers", "GET /api/providers"],
+      ["model profiles", "GET /api/models/profiles"],
+    ] as const;
+
+    it.each(lists)("a first fetch of the %s cut short by leaving does not end the next session", async (_name, route) => {
+      setSessionToken("tok_old");
+      const held = heldUnauthorized();
+      server(entries, { [route]: held.handler });
+      const { unmount } = renderWithProviders(<Harness />);
+      await screen.findByRole("table", { name: "Usage by person" });
+      await waitFor(() => expect(held.asked()).toBeGreaterThan(0));
+
+      unmount();
+      setSessionToken("tok_new");
+      held.release();
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      expect(getSessionToken()).toBe("tok_new");
+    });
+
+    it.each(lists)("a refetch of cached %s cut short by leaving does not end the next session", async (_name, route) => {
+      setSessionToken("tok_old");
+      let held: ReturnType<typeof heldUnauthorized> | undefined;
+      const answers = server(entries);
+      const first = await (await answers.fetch(`/api${route.slice("GET /api".length)}`)).json();
+      server(entries, { [route]: (...args) => (held ? held.handler(...args) : first) });
+      const { client, unmount } = renderWithProviders(<Harness />);
+      await screen.findByRole("table", { name: "Usage by person" });
+      await waitFor(() => expect(client.getQueryCache().getAll().every((q) => q.state.fetchStatus === "idle")).toBe(true));
+
+      held = heldUnauthorized();
+      act(() => void client.invalidateQueries());
+      await waitFor(() => expect(held!.asked()).toBeGreaterThan(0));
+      unmount();
+      setSessionToken("tok_new");
+      held.release();
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      expect(getSessionToken()).toBe("tok_new");
+    });
   });
 });

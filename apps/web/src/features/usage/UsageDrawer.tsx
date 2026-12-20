@@ -5,10 +5,9 @@ import { api, errorMessage, type UsageQuery } from "../../lib/api.ts";
 import { useDecisionPages } from "../routing/useDecisionPages.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Button, DefinitionList, Drawer, Icon, QueryState, SectionLabel } from "../../ui/index.ts";
-import { useProfileMap } from "../models/hooks.ts";
 import { tokens } from "../models/logic.ts";
 import { DIMENSIONS, count, filterOf, fold, money, periodLabel, sortValue, spend, type Group, type Span, type UsageFilters } from "./logic.ts";
-import type { Named } from "./names.ts";
+import { nameLists, useProfileMap, type Named } from "./names.ts";
 
 const CALLS_PAGE = 20;
 
@@ -191,7 +190,7 @@ export function priceOfCall(
 }
 
 function usePriceOf(): (d: RoutingDecision) => ListPrice | undefined {
-  const providers = useQuery({ queryKey: qk.providers.all, queryFn: api.providers.list });
+  const providers = useQuery(nameLists.providers);
   const profiles = useProfileMap();
   return (d) => priceOfCall(d, profiles, providers.data?.items);
 }
