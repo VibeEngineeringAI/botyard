@@ -10,7 +10,8 @@ import { cn } from "../../lib/cn.ts";
 import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
-import { useConversations, useNow } from "../chat/hooks.ts";
+import { useNow } from "../chat/hooks.ts";
+import { useArchivedChat } from "./archivedChat.ts";
 import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive } from "./archive.tsx";
 import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
 import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
@@ -512,11 +513,37 @@ function deleteSummary(name: string, computer: Computer | undefined): string {
 
 /** The direct chat with an archived bot, if the viewer has one. Archived bots can't start new chats. */
 function OpenChatLink({ bot }: { bot: Bot }) {
-  const { user } = useViewer();
-  const chats = useConversations();
-  // The viewer's own chat; ownerless ones from before accounts are shared and listed separately.
-  const chat = chats.data?.items.find((c) => c.kind === "direct" && c.botIds[0] === bot.id && c.ownerId === user.id);
-  if (!chat) return null;
+  const chat = useArchivedChat(bot);
+  if (chat.state === "loading") {
+    return (
+      <Button icon={<Icon.Chats size={16} />} loading>
+        Open chat
+      </Button>
+    );
+  }
+  if (chat.state === "error") {
+    return (
+      <span className="inline-flex items-center gap-2">
+        <span role="alert" className="text-[12px] text-danger">
+          {chat.message}
+        </span>
+        <Button icon={<Icon.Chats size={16} />} onClick={chat.retry}>
+          Try again
+        </Button>
+      </span>
+    );
+  }
+  if (chat.state === "more") {
+    return (
+      <span className="inline-flex items-center gap-2">
+        <span className="text-[12px] text-subtle">Not in your latest {chat.searched.toLocaleString("en")} chats.</span>
+        <Button icon={<Icon.Chats size={16} />} onClick={chat.more}>
+          Look further
+        </Button>
+      </span>
+    );
+  }
+  if (chat.state === "none") return <span className="text-[12px] text-subtle">You have no chat with {bot.name}.</span>;
   return (
     <Link
       to="/chats/$conversationId"
