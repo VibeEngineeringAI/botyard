@@ -39,11 +39,11 @@ export function ToolCall({ view, ctx }: { view: ToolView; ctx: ToolContext }) {
     case "setup":
       return <SetupLine view={view} />;
     case "image": {
-      const output = view.output as { imageId?: unknown; alt?: unknown } | null;
+      const output = view.output as { imageId?: unknown; alt?: unknown; width?: unknown; height?: unknown } | null;
       if (toolStatus(view) !== "done" || !ctx.conversationId || typeof output?.imageId !== "string"
         || !/^img_[0-9a-hjkmnp-tv-z]{26}$/.test(output.imageId)) return <GenericBlock view={view} />;
       return <ComputerImage key={`${ctx.conversationId}/${output.imageId}`} conversationId={ctx.conversationId}
-        imageId={output.imageId} alt={str(output.alt) ?? "Computer image"} />;
+        imageId={output.imageId} alt={str(output.alt) ?? "Computer image"} width={num(output.width)} height={num(output.height)} />;
     }
     case "html":
       return <HtmlFrame view={view} />;
