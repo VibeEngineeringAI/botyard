@@ -181,6 +181,54 @@ describe("InstallPanel", () => {
       expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
     });
 
+    describe("bot-created skills", () => {
+      const mine = bots.map((b) => ({ ...b, createdBy: b.id === "bot_juno" ? testMember.id : "u_other" }));
+      const skill = (botIds: "all" | string[], installedBy = "u_other") =>
+        detail({ id: "bot-skill-0abc", name: "Weekly report", source: "workspace:bots", install: install({ itemId: "bot-skill-0abc", botIds, installedBy }) });
+      const asMemberWithOwners = (item: MarketplaceItemDetail) =>
+        renderWithProviders(<InstallPanel item={item} bots={mine} />, undefined, { viewer: testMember });
+
+      it("lets a member opt only their own bots in, without All bots or removal", async () => {
+        const server = fakeServer(okPut());
+        asMemberWithOwners(skill(["bot_atlas"]));
+        expect(await screen.findByText(/You can add this skill to the bots you manage/)).toBeTruthy();
+        expect(screen.queryByRole("radio", { name: "All bots" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Remove from Marketplace" })).toBeNull();
+        const list = screen.getByRole("list", { name: "Choose bots" });
+        expect((within(list).getByLabelText(/^Atlas/) as HTMLInputElement).disabled).toBe(true);
+        expect((within(list).getByLabelText(/^Wren/) as HTMLInputElement).disabled).toBe(true);
+        await userEvent.click(within(list).getByLabelText(/^Juno/));
+        await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+        await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: ["bot_atlas", "bot_juno"] }));
+      });
+
+      it("lets a member take their bot off it, even when that leaves no bots", async () => {
+        const server = fakeServer(okPut());
+        asMemberWithOwners(skill(["bot_juno"], testMember.id));
+        await userEvent.click(await screen.findByLabelText(/^Juno/));
+        await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+        await waitFor(() => expect(server.calls.at(-1)?.body).toEqual({ botIds: [] }));
+        // The publisher may withdraw it.
+        expect(screen.getByRole("button", { name: "Remove from Marketplace" })).toBeTruthy();
+      });
+
+      it("leaves an admin's All bots to admins", async () => {
+        const server = fakeServer(okPut());
+        asMemberWithOwners(skill("all"));
+        expect(await screen.findByText("An admin put this on every bot. Only an admin can change that.")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+        expect(server.calls.filter((c) => c.method !== "GET")).toEqual([]);
+      });
+
+      it("gives an admin every choice", async () => {
+        fakeServer(okPut());
+        renderWithProviders(<InstallPanel item={skill(["bot_atlas"])} bots={mine} />);
+        expect(await screen.findByRole("radio", { name: "All bots" })).toBeTruthy();
+        expect((within(screen.getByRole("list", { name: "Choose bots" })).getByLabelText(/^Atlas/) as HTMLInputElement).disabled).toBe(false);
+        expect(screen.getByRole("button", { name: "Remove from Marketplace" })).toBeTruthy();
+      });
+    });
+
     it("lets an admin install a host item", async () => {
       const hostItem = detail({ id: "fs-mcp", name: "Files", type: "mcp", mcp: { transport: "stdio", command: "fs-mcp", args: [], env: {}, runsOn: "host" } });
       fakeServer(okPut());
