@@ -11,6 +11,7 @@ import { AppRoot } from "../features/auth/AuthGate.tsx";
 import { SignInPage, parseSignInSearch } from "../features/auth/SignInPage.tsx";
 import { ListSkeleton } from "../ui/index.ts";
 import { NotFound } from "./NotFound.tsx";
+import { followDesktopLinks } from "./desktopLinks.ts";
 
 const ChatsLayout = lazyRouteComponent(() => import("../features/chat/ChatsLayout.tsx"), "ChatsLayout");
 const ChatsIndex = lazyRouteComponent(() => import("../features/chat/ChatsLayout.tsx"), "ChatsIndex");
@@ -193,6 +194,8 @@ export const router = createRouter({
   defaultPendingMs: 1000,
   defaultPendingComponent: () => <ListSkeleton rows={3} label="Loading page" />,
 });
+
+followDesktopLinks((href) => router.navigate({ href }));
 
 declare module "@tanstack/react-router" {
   interface Register {

@@ -12,6 +12,9 @@ const web = path.join(import.meta.dirname, "web");
 let win: BrowserWindow | null = null;
 let ready = false;
 let route = process.argv.map(deepLink).find(Boolean);
+// The page that asked to route deep links itself. Routing in the page goes through its unsaved-changes
+// guards; loading a new hash would change the address under an editor the person chose to keep.
+let routing: Electron.WebContents | null = null;
 
 // The standard scheme gives the local bundle an origin and relative URLs.
 // Leaving it outside the secure scheme list permits fetch to HTTP LAN servers.
@@ -24,12 +27,19 @@ function target() {
 function receive(input: string) {
   const next = deepLink(input);
   if (!next) return;
-  route = next;
   if (win) {
-    void win.loadURL(target());
+    // The page owns its address from here, so a later window reopen does not replay this link.
+    if (routing === win.webContents && trustedPage(routing.getURL(), entry)) routing.send("botyard:navigate", next);
+    else {
+      route = next;
+      void win.loadURL(target());
+    }
     if (win.isMinimized()) win.restore();
     win.focus();
-  } else if (ready) void openWindow();
+  } else {
+    route = next;
+    if (ready) void openWindow();
+  }
 }
 
 async function openExternal(input: unknown) {
@@ -47,8 +57,12 @@ async function openWindow() {
   });
   win = window;
   window.on("close", () => saveBounds(boundsFile, window.getNormalBounds()));
-  window.on("closed", () => { win = null; });
+  window.on("closed", () => { win = null; routing = null; });
   const contents = window.webContents;
+  // Cleared on commit, not on start: a blocked or failed navigation leaves the subscribed page in place.
+  // A handshake still in flight from the old document fails the trust check, as its senderFrame is gone.
+  contents.on("did-navigate", () => { if (routing === contents) routing = null; });
+  contents.on("render-process-gone", () => { if (routing === contents) routing = null; });
   contents.setWindowOpenHandler(({ url }) => {
     void openExternal(url);
     return { action: "deny" };
@@ -86,10 +100,14 @@ else {
     }
     session.defaultSession.setPermissionCheckHandler(() => false);
     session.defaultSession.setPermissionRequestHandler((_wc, _permission, done) => done(false));
-    for (const channel of ["botyard:version", "botyard:open-external"]) {
+    for (const channel of ["botyard:version", "botyard:open-external", "botyard:route-links"]) {
       ipcMain.handle(channel, (event, input: unknown) => {
         if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame ||
           !trustedPage(event.senderFrame.url, entry)) throw new Error("Untrusted window.");
+        if (channel === "botyard:route-links") {
+          routing = win.webContents;
+          return;
+        }
         return channel === "botyard:version" ? app.getVersion() : openExternal(input);
       });
     }
