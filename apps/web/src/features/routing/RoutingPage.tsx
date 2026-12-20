@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import type { Bot, ComplexityTier, ModelProfile, RoutingDecision, RoutingSummary, TaskKind } from "@botyard/core";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -15,9 +15,11 @@ import { COMPLEXITY_LABEL, TASKS, TASK_INFO, tokens, usd } from "../models/logic
 import { BackToModels } from "../models/ModelsLayout.tsx";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
 import { DecisionDrawer } from "./DecisionDrawer.tsx";
+import { GapNotice, ScanStatus, searchedText } from "./PagingStatus.tsx";
 
 export const DAY_CHOICES = [1, 7, 30] as const;
 export const PAGE_SIZE = 50;
+const DECISIONS = { one: "decision", many: "decisions" };
 
 export interface DecisionFilters {
   botId?: string;
@@ -221,7 +223,7 @@ function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen 
       </div>
       <QueryState
         query={decisions.query}
-        isEmpty={() => items.length === 0}
+        isEmpty={() => items.length === 0 && !decisions.hasNextPage && decisions.gapAt === undefined}
         empty={
           <Card>
             <EmptyState icon={<RoutingIcon />} title={filtered ? "No decisions match" : "No decisions yet"}>
@@ -230,14 +232,23 @@ function DecisionsSection({ filters, setFilters, bots, botMap, profiles, onOpen 
           </Card>
         }
       >
-        {() => <DecisionsTable items={items} botMap={botMap} profiles={profiles} onOpen={onOpen} />}
+        {() =>
+          items.length === 0 ? (
+            <>
+              {decisions.gapAt !== undefined && <GapNotice pages={decisions} noun={DECISIONS} />}
+              <Card>
+                <EmptyState icon={<RoutingIcon />} title={decisions.hasNextPage ? "No matches found yet" : "No decisions match"}>
+                  {searchedText(decisions, DECISIONS)}
+                </EmptyState>
+              </Card>
+            </>
+          ) : (
+            <DecisionsTable items={items} botMap={botMap} profiles={profiles} onOpen={onOpen} gapAt={decisions.gapAt} gap={<GapNotice pages={decisions} noun={DECISIONS} />} />
+          )
+        }
       </QueryState>
       {decisions.historyError && <p role="alert" className="text-danger">{errorMessage(decisions.historyError)}</p>}
-      {decisions.hasNextPage && (
-        <Button className="self-center" loading={decisions.isFetchingNextPage} onClick={() => void decisions.fetchNextPage()}>
-          Load older decisions
-        </Button>
-      )}
+      {decisions.query.data && <ScanStatus pages={decisions} noun={DECISIONS} hasItems={items.length > 0} />}
     </section>
   );
 }
@@ -248,7 +259,22 @@ function attemptsText(d: RoutingDecision): string | undefined {
   return `${d.attempts.length} tries${failures.length ? ` · ${[...new Set(failures)].join(", ")}` : ""}`;
 }
 
-function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDecision[]; botMap: ReadonlyMap<string, Bot>; profiles: ReadonlyMap<string, ModelProfile>; onOpen: (d: RoutingDecision) => void }) {
+function DecisionsTable({
+  items,
+  botMap,
+  profiles,
+  onOpen,
+  gapAt,
+  gap,
+}: {
+  items: RoutingDecision[];
+  botMap: ReadonlyMap<string, Bot>;
+  profiles: ReadonlyMap<string, ModelProfile>;
+  onOpen: (d: RoutingDecision) => void;
+  /** Index of the first row below a gap of decisions that are not loaded. */
+  gapAt?: number;
+  gap?: ReactNode;
+}) {
   return (
     <>
       <div className="hidden shell:block">
@@ -266,69 +292,85 @@ function DecisionsTable({ items, botMap, profiles, onOpen }: { items: RoutingDec
             </tr>
           </thead>
           <tbody>
-            {items.map((d) => {
+            {items.map((d, i) => {
               const bot = botMap.get(d.botId);
               const tries = attemptsText(d);
               return (
-                <tr key={d.id} className="cursor-pointer hover:bg-sunken" onClick={() => onOpen(d)}>
-                  <td className="whitespace-nowrap">
-                    <button type="button" className="font-mono text-[12.5px] text-ink hover:underline" aria-label={`Open the decision from ${new Date(d.at).toLocaleString()}`} onClick={(e) => (e.stopPropagation(), onOpen(d))}>
-                      {shortWhen(d.at)}
-                    </button>
-                  </td>
-                  <td>
-                    <span className="flex items-center gap-2">
-                      {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
-                      <span className="truncate">{bot?.name ?? "Deleted bot"}</span>
-                    </span>
-                  </td>
-                  <td>{TASK_INFO[d.task]?.label ?? d.task}</td>
-                  <td className="whitespace-nowrap">
-                    <TierCell d={d} />
-                  </td>
-                  <td className="max-w-[240px]">
-                    <div className="flex min-w-0 flex-col">
-                      <span className="truncate">{choiceLabel(d.chosen, profiles)}</span>
-                      <Mono className="truncate text-[12px] text-subtle">{d.chosen.model}</Mono>
-                    </div>
-                  </td>
-                  <td className={cn("text-[12.5px]", tries ? "text-ink" : "text-subtle")}>{tries ?? "1"}</td>
-                  <td className="whitespace-nowrap text-right font-mono text-[12.5px]">
-                    {d.inputTokens !== undefined || d.outputTokens !== undefined ? `${tokens(d.inputTokens ?? 0)} / ${tokens(d.outputTokens ?? 0)}` : "—"}
-                  </td>
-                  <td className="text-right font-mono text-[12.5px]">{usd(d.costUsd)}</td>
-                </tr>
+                <Fragment key={d.id}>
+                  {i === gapAt && (
+                    <tr>
+                      <td colSpan={8}>{gap}</td>
+                    </tr>
+                  )}
+                  <tr className="cursor-pointer hover:bg-sunken" onClick={() => onOpen(d)}>
+                    <td className="whitespace-nowrap">
+                      <button type="button" className="font-mono text-[12.5px] text-ink hover:underline" aria-label={`Open the decision from ${new Date(d.at).toLocaleString()}`} onClick={(e) => (e.stopPropagation(), onOpen(d))}>
+                        {shortWhen(d.at)}
+                      </button>
+                    </td>
+                    <td>
+                      <span className="flex items-center gap-2">
+                        {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
+                        <span className="truncate">{bot?.name ?? "Deleted bot"}</span>
+                      </span>
+                    </td>
+                    <td>{TASK_INFO[d.task]?.label ?? d.task}</td>
+                    <td className="whitespace-nowrap">
+                      <TierCell d={d} />
+                    </td>
+                    <td className="max-w-[240px]">
+                      <div className="flex min-w-0 flex-col">
+                        <span className="truncate">{choiceLabel(d.chosen, profiles)}</span>
+                        <Mono className="truncate text-[12px] text-subtle">{d.chosen.model}</Mono>
+                      </div>
+                    </td>
+                    <td className={cn("text-[12.5px]", tries ? "text-ink" : "text-subtle")}>{tries ?? "1"}</td>
+                    <td className="whitespace-nowrap text-right font-mono text-[12.5px]">
+                      {d.inputTokens !== undefined || d.outputTokens !== undefined ? `${tokens(d.inputTokens ?? 0)} / ${tokens(d.outputTokens ?? 0)}` : "—"}
+                    </td>
+                    <td className="text-right font-mono text-[12.5px]">{usd(d.costUsd)}</td>
+                  </tr>
+                </Fragment>
               );
             })}
+            {gapAt === items.length && (
+              <tr>
+                <td colSpan={8}>{gap}</td>
+              </tr>
+            )}
           </tbody>
         </Table>
       </div>
       <ul aria-label="Routing decisions" className="m-0 flex list-none flex-col gap-2 p-0 shell:hidden">
-        {items.map((d) => {
+        {items.map((d, i) => {
           const bot = botMap.get(d.botId);
           const tries = attemptsText(d);
           return (
-            <li key={d.id}>
-              <button type="button" onClick={() => onOpen(d)} className="flex w-full flex-col gap-1.5 rounded-panel border border-line bg-surface p-3.5 text-left">
-                <span className="flex items-center gap-2">
-                  {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
-                  <span className="min-w-0 flex-1 truncate font-medium">{bot?.name ?? "Deleted bot"}</span>
-                  <span className="font-mono text-[12px] text-subtle">{shortWhen(d.at)}</span>
-                </span>
-                <span className="flex flex-wrap items-center gap-2 text-[12.5px]">
-                  <span className="text-subtle">{TASK_INFO[d.task]?.label ?? d.task}</span>
-                  <TierCell d={d} />
-                  <span className="min-w-0 truncate">{choiceLabel(d.chosen, profiles)}</span>
-                </span>
-                <span className="flex flex-wrap gap-x-3 font-mono text-[12px] text-subtle">
-                  {tries && <span className="text-ink">{tries}</span>}
-                  {(d.inputTokens !== undefined || d.outputTokens !== undefined) && <span>{`${tokens(d.inputTokens ?? 0)} / ${tokens(d.outputTokens ?? 0)} tok`}</span>}
-                  <span>{usd(d.costUsd)}</span>
-                </span>
-              </button>
-            </li>
+            <Fragment key={d.id}>
+              {i === gapAt && <li>{gap}</li>}
+              <li>
+                <button type="button" onClick={() => onOpen(d)} className="flex w-full flex-col gap-1.5 rounded-panel border border-line bg-surface p-3.5 text-left">
+                  <span className="flex items-center gap-2">
+                    {bot && <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" />}
+                    <span className="min-w-0 flex-1 truncate font-medium">{bot?.name ?? "Deleted bot"}</span>
+                    <span className="font-mono text-[12px] text-subtle">{shortWhen(d.at)}</span>
+                  </span>
+                  <span className="flex flex-wrap items-center gap-2 text-[12.5px]">
+                    <span className="text-subtle">{TASK_INFO[d.task]?.label ?? d.task}</span>
+                    <TierCell d={d} />
+                    <span className="min-w-0 truncate">{choiceLabel(d.chosen, profiles)}</span>
+                  </span>
+                  <span className="flex flex-wrap gap-x-3 font-mono text-[12px] text-subtle">
+                    {tries && <span className="text-ink">{tries}</span>}
+                    {(d.inputTokens !== undefined || d.outputTokens !== undefined) && <span>{`${tokens(d.inputTokens ?? 0)} / ${tokens(d.outputTokens ?? 0)} tok`}</span>}
+                    <span>{usd(d.costUsd)}</span>
+                  </span>
+                </button>
+              </li>
+            </Fragment>
           );
         })}
+        {gapAt === items.length && <li>{gap}</li>}
       </ul>
     </>
   );
