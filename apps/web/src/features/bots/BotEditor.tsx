@@ -1,5 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams, useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
@@ -12,7 +12,7 @@ import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useConversations, useNow } from "../chat/hooks.ts";
 import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive } from "./archive.tsx";
-import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
+import { isDirty, newDraft, readQuickDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft, type QuickDraft } from "./botForm.ts";
 import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
 import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection } from "./Sections.tsx";
@@ -41,10 +41,22 @@ export function BotPage() {
 }
 
 export function NewBotPage() {
-  return <EditorLoader key="new" />;
+  const router = useRouter();
+  const state = useRouterState({ select: (s) => s.location.state });
+  // What the New chat dialog carried over via "More options"; a direct visit carries nothing.
+  const incoming = readQuickDraft(state);
+  const entry = state.__TSR_key ?? state.key;
+  const [carried, setCarried] = useState({ entry, seed: incoming });
+  // The dialog stays reachable on this page, so a second "More options" starts the form over with its choices.
+  if (incoming && entry !== carried.entry) setCarried({ entry, seed: incoming });
+  useEffect(() => {
+    // Consume it, so Back/Forward or a reload after cancelling or creating doesn't refill a stale draft.
+    if (incoming) void router.navigate({ to: "/chats/new", replace: true, state: {} });
+  }, [entry]);
+  return <EditorLoader key={`new:${carried.entry ?? ""}`} seed={carried.seed} />;
 }
 
-function EditorLoader({ botId }: { botId?: string }) {
+function EditorLoader({ botId, seed }: { botId?: string; seed?: Partial<QuickDraft> }) {
   const { isAdmin } = useViewer();
   const { bot, providers, bots, computers, policies, required } = useEditorData(botId, isAdmin);
   const failed = required.find((q) => q.error);
@@ -77,6 +89,7 @@ function EditorLoader({ botId }: { botId?: string }) {
       policies={policies.data?.items}
       bots={bots.data!.items}
       computer={computer}
+      seed={seed}
     />
   );
 }
@@ -98,9 +111,11 @@ export interface BotEditorProps {
   policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
+  /** For a new bot: the name, colour and shape already chosen in the New chat dialog. */
+  seed?: Partial<QuickDraft>;
 }
 
-export function BotEditor({ bot, providers, policies, bots, computer }: BotEditorProps) {
+export function BotEditor({ bot, providers, policies, bots, computer, seed }: BotEditorProps) {
   const { isAdmin, mayManage, user } = useViewer();
   // Only admins can list people; members see other people's bots without their creator's name.
   const people = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, retry: false, staleTime: 60_000 });
@@ -125,7 +140,8 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const [baseline, setBaseline] = useState<Bot | undefined>(bot);
   const [initial] = useState<BotDraft>(() => (bot ? toDraft(bot) : newDraft(providers, bots)));
   const baselineDraft = useMemo(() => (baseline ? toDraft(baseline) : initial), [baseline, initial]);
-  const [draft, setDraft] = useState<BotDraft>(baselineDraft);
+  // The seed is a change from the blank form, so leaving with it asks before discarding.
+  const [draft, setDraft] = useState<BotDraft>(() => (!bot && seed ? { ...baselineDraft, ...seed } : baselineDraft));
   const [submitted, setSubmitted] = useState(false);
   const [saveError, setSaveError] = useState<{ message: string; field?: string } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
