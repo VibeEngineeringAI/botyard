@@ -95,7 +95,7 @@ async function fixture() {
   async function bot(id: string) {
     await sqlite.put(keys.workspace, keys.bot(id), { id, name: id, computer: ComputerSpec.parse({}) });
   }
-  return { docs: sqlite, dir, counts, lostAck, gates, failPuts, duringPut, hooks, lostTransact, app, host, bot, reset, advance, now: () => now,
+  return { docs: sqlite, objects, dir, counts, lostAck, gates, failPuts, duringPut, hooks, lostTransact, app, host, bot, reset, advance, now: () => now,
     stepClock: (ms: number) => { now += ms; } };
 }
 
@@ -252,7 +252,7 @@ it("unregisters on shutdown although the renewal under way fails", async () => {
 
 it("still fences 25 s after its last renewal when the wall clock steps back during that renewal", async () => {
   vi.useRealTimers();
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
   const f = await fixture();
   await f.bot("a");
   const { service } = await f.host("one");
@@ -346,7 +346,7 @@ it("refuses a lease whose guest a fence killed while the lease was being written
 
 it("does not clear working copies after its host was claimed by a newer process during a stalled start", async () => {
   vi.useRealTimers();
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
   const f = await fixture();
   const stalled = latch(), reached = latch();
   let holding = true;
@@ -400,7 +400,7 @@ it("starts even when host record puts fail immediately after the claim", async (
 
 it("releases its host claim and leaves no timers running when startup fails after claiming", async () => {
   vi.useRealTimers();
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
   const f = await fixture();
   const base = await f.app("one");
   await flush();
@@ -591,7 +591,7 @@ function rng(seed: number) {
 // BOTYARD_POLL_SEED, BOTYARD_POLL_RUNS and BOTYARD_POLL_STEPS widen or replay it.
 it("keeps a healthy host and delivers staged events under random renewal faults and clock steps", async () => {
   vi.useRealTimers();
-  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout", "performance"] });
   const base = Number(process.env.BOTYARD_POLL_SEED ?? 1);
   const runs = Number(process.env.BOTYARD_POLL_RUNS ?? 12);
   const steps = Number(process.env.BOTYARD_POLL_STEPS ?? 14);
@@ -666,6 +666,7 @@ it("keeps a healthy host and delivers staged events under random renewal faults 
       if (sweepHold && log.at(-1) !== sweepHold.kind) { sweepHold.gate.open(); sweepHold = undefined; await flush(); }
       const where = `seed ${seed}, step ${step}: ${log.join(", ")}`;
       expect(await f.docs.get(keys.workspace, "coordinator-event#" + id), where).toBeNull();
+      expect(await f.docs.get(keys.computerEvents, keys.computerEvent(id)), where).toMatchObject({ data: { id, computerId: "cmp_x", type: "stopped" } });
       expect((await lease.exec("true").then(() => "up", (error: { code?: string }) => error.code)), where).toBe("up");
       await lease.heartbeat();
     }
@@ -676,3 +677,241 @@ it("keeps a healthy host and delivers staged events under random renewal faults 
     for (const app of apps.splice(0)) await app.close();
   }
 }, 60_000);
+
+it("recovers all computers of a silent host in the same sweep", async () => {
+  const f = await fixture();
+  await f.host("one");
+  const at = f.now();
+  await f.docs.put(keys.workspace, "host#gone", { session: "gone", at });
+  await f.docs.put(keys.workspace, "coordinator-session#gone", {});
+  for (const id of ["cmp_a", "cmp_b", "cmp_c"]) {
+    const c: Computer = { id, name: id, botId: id, hostId: "gone", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+    await f.docs.put(keys.workspace, keys.computer(id), c);
+  }
+  await f.advance(25_000);
+  for (const id of ["cmp_a", "cmp_b", "cmp_c"]) {
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(id)))?.data.state).toBe("ready");
+  }
+  await f.advance(5000);
+  for (const id of ["cmp_a", "cmp_b", "cmp_c"]) {
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(id)))?.data).toMatchObject({ state: "stopped" });
+  }
+  expect((await f.docs.get<{ session: string }>(keys.workspace, "host#gone"))?.data.session).toBe("");
+  expect(await f.docs.get(keys.workspace, "coordinator-session#gone")).toBeNull();
+});
+
+it("does not recover a silent host's computers if the host renews before takeover", async () => {
+  const f = await fixture();
+  await f.host("one");
+  const at = f.now();
+  await f.docs.put(keys.workspace, "host#slow", { session: "slow", at: at - 25_000 });
+  await f.docs.put(keys.workspace, "coordinator-session#slow", {});
+  for (const id of ["cmp_a", "cmp_b"]) {
+    const c: Computer = { id, name: id, botId: id, hostId: "slow", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+    await f.docs.put(keys.workspace, keys.computer(id), c);
+  }
+  let renewed = false;
+  f.hooks.before = async (name, args) => {
+    const ops = name === "transact" ? args[1] as { sk: string; type: string }[] : [];
+    if (!renewed && ops.some(op => op.type === "put" && op.sk === "host#slow")) {
+      renewed = true;
+      const cur = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#slow"))!;
+      await f.docs.put(keys.workspace, "host#slow", { session: "slow", at: f.now() }, { condition: { version: cur.version } });
+    }
+  };
+  await f.advance(5000);
+  expect(renewed).toBe(true);
+  for (const id of ["cmp_a", "cmp_b"]) {
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(id)))?.data).toMatchObject({ state: "ready", hostId: "slow" });
+  }
+  expect((await f.docs.get<{ session: string }>(keys.workspace, "host#slow"))?.data.session).toBe("slow");
+  expect(await f.docs.get(keys.workspace, "coordinator-session#slow")).not.toBeNull();
+});
+
+it("recovers another silent host's computer while one host read is stalled", async () => {
+  const f = await fixture();
+  await f.host("one");
+  const at = f.now();
+  await f.docs.put(keys.workspace, "host#slow", { session: "slow", at: at - 25_000 });
+  const cSlow: Computer = { id: "cmp_slow", name: "slow", botId: "slow", hostId: "slow", state: "ready", provider: "mock", distro: "alpine",
+    memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+  await f.docs.put(keys.workspace, keys.computer(cSlow.id), cSlow);
+  const stuck = latch();
+  let slowHostGets = 0;
+  f.hooks.before = async (name, args) => {
+    if (name === "get" && args[1] === "host#slow") {
+      slowHostGets++;
+      await stuck.opened;
+    }
+  };
+  try {
+    await f.advance(5000);
+    expect(slowHostGets).toBe(1);
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(cSlow.id)))?.data.state).toBe("ready");
+    await f.docs.put(keys.workspace, "host#gone", { session: "gone", at: f.now() - 25_000 });
+    const cGone: Computer = { id: "cmp_gone", name: "gone", botId: "gone", hostId: "gone", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at };
+    await f.docs.put(keys.workspace, keys.computer(cGone.id), cGone);
+    await f.advance(5000);
+    expect(slowHostGets).toBe(1);
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(cGone.id)))?.data.state).toBe("stopped");
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer(cSlow.id)))?.data.state).toBe("ready");
+  } finally {
+    f.hooks.before = undefined;
+    stuck.open();
+    await flush();
+  }
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer(cSlow.id)))?.data.state).toBe("stopped");
+});
+
+it("delivers other staged events while the first event's append is stalled", async () => {
+  const f = await fixture();
+  await f.host("one");
+  const at = f.now();
+  const id1 = newId("evt", at);
+  const id2 = newId("evt", at + 1);
+  await f.docs.put(keys.workspace, "coordinator-event#" + id1, { id: id1, computerId: "cmp_x", botId: "x", at, type: "stopped" });
+  await f.docs.put(keys.workspace, "coordinator-event#" + id2, { id: id2, computerId: "cmp_y", botId: "y", at: at + 1, type: "stopped" });
+  const stuck = latch();
+  let id1Puts = 0;
+  f.hooks.before = async (name, args) => {
+    if (name === "put" && args[0] === keys.computerEvents && args[1] === keys.computerEvent(id1)) {
+      id1Puts++;
+      await stuck.opened;
+    }
+  };
+  try {
+    await f.advance(5000);
+    expect(id1Puts).toBe(1);
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id1)).not.toBeNull();
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id2)).toBeNull();
+    expect(await f.docs.get(keys.computerEvents, keys.computerEvent(id2))).toMatchObject({ data: { id: id2, computerId: "cmp_y", type: "stopped" } });
+    const id3 = newId("evt", f.now());
+    await f.docs.put(keys.workspace, "coordinator-event#" + id3, { id: id3, computerId: "cmp_z", botId: "z", at: f.now(), type: "stopped" });
+    await f.advance(5000);
+    expect(id1Puts).toBe(1);
+    expect(await f.docs.get(keys.workspace, "coordinator-event#" + id3)).toBeNull();
+    expect(await f.docs.get(keys.computerEvents, keys.computerEvent(id3))).toMatchObject({ data: { id: id3, computerId: "cmp_z", type: "stopped" } });
+  } finally {
+    f.hooks.before = undefined;
+    stuck.open();
+    await flush();
+  }
+  expect(await f.docs.get(keys.workspace, "coordinator-event#" + id1)).toBeNull();
+  expect(await f.docs.get(keys.computerEvents, keys.computerEvent(id1))).toMatchObject({ data: { id: id1, computerId: "cmp_x", type: "stopped" } });
+});
+
+it("maintains another local computer while one computer's maintenance is stalled", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  await f.bot("b");
+  const { service } = await f.host("one");
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 10, snapshotOnShutdown: false }));
+  await service.start("a");
+  await service.start("b");
+  const stuck = latch();
+  let botAGets = 0;
+  f.hooks.before = async (name, args) => {
+    if (name === "get" && args[1] === keys.bot("a")) {
+      botAGets++;
+      await stuck.opened;
+    }
+  };
+  try {
+    await f.advance(5000);
+    expect(botAGets).toBe(1);
+    await f.advance(5000);
+    expect(botAGets).toBe(1);
+    await vi.waitFor(async () => expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_b")))?.data.state).toBe("stopped"));
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data.state).toBe("idle");
+  } finally {
+    f.hooks.before = undefined;
+    stuck.open();
+    await flush();
+  }
+  await vi.waitFor(async () => expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data.state).toBe("stopped"));
+});
+
+it("recovers a silent host while a local stop is still uploading its snapshot", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  const { service } = await f.host("one");
+  await service.setPolicy(CoordinatorPolicy.parse({ idleTimeoutSeconds: 3600 }));
+  const lease = await service.acquire("a", { holder: "test" });
+  await lease.release();
+  const uploadReached = latch(), uploadStuck = latch();
+  const originalPut = f.objects.put.bind(f.objects);
+  const putSpy = vi.spyOn(f.objects, "put").mockImplementation(async (...args) => {
+    uploadReached.open();
+    await uploadStuck.opened;
+    return originalPut(...args);
+  });
+  const stopping = service.stop("cmp_a", { snapshot: true });
+  try {
+    await uploadReached.opened;
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data).toMatchObject({ state: "stopping", hostId: "one" });
+    const at = f.now();
+    await f.docs.put(keys.workspace, "host#gone1", { session: "gone1", at: at - 25_000 });
+    await f.docs.put(keys.workspace, keys.computer("cmp_gone1"), {
+      id: "cmp_gone1", name: "gone1", botId: "gone1", hostId: "gone1", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at,
+    } satisfies Computer);
+    await f.advance(5000);
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_gone1")))?.data.state).toBe("stopped");
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data).toMatchObject({ state: "stopping", hostId: "one" });
+    await f.docs.put(keys.workspace, "host#gone2", { session: "gone2", at: f.now() - 25_000 });
+    await f.docs.put(keys.workspace, keys.computer("cmp_gone2"), {
+      id: "cmp_gone2", name: "gone2", botId: "gone2", hostId: "gone2", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at,
+    } satisfies Computer);
+    await f.advance(5000);
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_gone2")))?.data.state).toBe("stopped");
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data).toMatchObject({ state: "stopping", hostId: "one" });
+    // A direct tick() must also finish without waiting behind cmp_a's in-flight upload.
+    await f.docs.put(keys.workspace, "host#gone3", { session: "gone3", at: f.now() - 30_000 });
+    await f.docs.put(keys.workspace, keys.computer("cmp_gone3"), {
+      id: "cmp_gone3", name: "gone3", botId: "gone3", hostId: "gone3", state: "ready", provider: "mock", distro: "alpine",
+      memoryMiB: 256, leases: [], createdAt: at, updatedAt: at,
+    } satisfies Computer);
+    const ticked = await Promise.race([service.tick().then(() => "done"), flush().then(() => "blocked")]);
+    expect(ticked).toBe("done");
+    expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_gone3")))?.data.state).toBe("stopped");
+  } finally {
+    uploadStuck.open();
+    await stopping;
+    putSpy.mockRestore();
+  }
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data.state).toBe("stopped");
+});
+
+it("refuses to remove a computer after another process took over its host or while closing", async () => {
+  const f = await fixture();
+  await f.bot("a");
+  await f.bot("b");
+  const one = await f.host("one");
+  const lease = await one.service.acquire("a", { holder: "test" });
+  await lease.release();
+  const stopped = await one.service.stop("cmp_a", { snapshot: true });
+  expect(stopped.state).toBe("stopped");
+  const snapshotKey = stopped.lastSnapshot!.key;
+  // Simulate takeover before one's next renewal: its session key is deleted and another host claims host#one.
+  const record = (await f.docs.get<{ session: string; at: number }>(keys.workspace, "host#one"))!;
+  await f.docs.transact(keys.workspace, [
+    { type: "put", sk: "host#one", data: { session: "host_newer", at: f.now() }, condition: { version: record.version } },
+    { type: "delete", sk: "coordinator-session#" + record.data.session },
+    { type: "put", sk: "coordinator-session#host_newer", data: {}, condition: "absent" },
+  ]);
+  await expect(one.service.remove!("cmp_a")).rejects.toMatchObject({ code: "not_running" });
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_a")))?.data.state).toBe("stopped");
+  expect((await f.objects.head(snapshotKey))?.size).toBeGreaterThan(0);
+  expect(await readdir(join(f.dir, "computers"))).toContain("cmp_a");
+  // Also refuses while closing.
+  const two = await f.host("two");
+  await two.service.start("b");
+  await two.service.stop("cmp_b", { snapshot: false });
+  await two.service.shutdown();
+  await expect(two.service.remove!("cmp_b")).rejects.toMatchObject({ code: "not_running" });
+  expect((await f.docs.get<Computer>(keys.workspace, keys.computer("cmp_b")))?.data.state).toBe("stopped");
+});
