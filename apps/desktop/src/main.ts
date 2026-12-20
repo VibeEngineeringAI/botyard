@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, Menu, protocol, screen, session, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen, session, shell } from "electron";
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 import { restoreBounds, saveBounds } from "./bounds.ts";
 import { serve } from "./protocol.ts";
+import { confirmUnsavedClose } from "./unload.ts";
 import { appUrl, deepLink, devOrigin, externalUrl, trustedPage } from "./urls.ts";
 
 const dev = !app.isPackaged && process.env.BOTYARD_VITE_URL;
@@ -48,6 +49,7 @@ async function openWindow() {
   win = window;
   window.on("close", () => saveBounds(boundsFile, window.getNormalBounds()));
   window.on("closed", () => { win = null; });
+  confirmUnsavedClose(window, app, (parent, options) => dialog.showMessageBox(parent, options));
   const contents = window.webContents;
   contents.setWindowOpenHandler(({ url }) => {
     void openExternal(url);
