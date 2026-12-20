@@ -5,7 +5,7 @@ import type { AuthConfig } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { AUTH_DEEP_LINK, nativeShell, openInSystemBrowser } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { safeRedirect } from "../../lib/session.ts";
+import { safeRedirect, withinSession } from "../../lib/session.ts";
 import { authErrorMessage, beginSsoFlow, clearSsoFlow, parseAuthError } from "../../lib/sso.ts";
 import { Button, ErrorState, Field, Input, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
@@ -84,7 +84,8 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
     setError(authErrorMessage(authError));
   }, [authError]);
   const login = useMutation({
-    mutationFn: api.auth.login,
+    // Kept only while this device still talks to the server it asked (its token would go to the new one).
+    mutationFn: (input: Parameters<typeof api.auth.login>[0]) => withinSession(() => api.auth.login(input)),
     onSuccess: (result) => {
       completeSignIn(client, result);
       router.history.replace(redirect);

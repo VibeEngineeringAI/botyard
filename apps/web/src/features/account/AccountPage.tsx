@@ -3,7 +3,8 @@ import { useRef, useState, type FormEvent } from "react";
 import type { PublicUser } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { beginSignOut, endSession } from "../../lib/session.ts";
+import { assertCurrentSession, beginSignOut, captureSession, endSession, isCurrentSession, isSessionChanged, SessionChangedError, withinSession } from "../../lib/session.ts";
+import { clearDrafts } from "../auth/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, useToast } from "../../ui/index.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";
@@ -45,14 +46,15 @@ export function AccountPage() {
     <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <PageHeader title="Account" subtitle="Only you and admins see this." />
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[880px] flex-col gap-4 p-4 pb-10 shell:p-6">
+        {/* Keyed by person so nothing typed or pending for one account carries over to the next. */}
+        <div key={user.id} className="mx-auto flex w-full max-w-[880px] flex-col gap-4 p-4 pb-10 shell:p-6">
           <ProfileCard user={user} />
           <AccessCard user={user} />
           <div className="grid gap-4 wide:grid-cols-2">
             <NameCard user={user} />
             <PasswordCard user={user} />
           </div>
-          <SignOutCard />
+          <SignOutCard user={user} />
         </div>
       </div>
     </main>
@@ -68,20 +70,26 @@ function ProfileCard({ user }: { user: PublicUser }) {
   const setMe = useSetMe();
   const input = useRef<HTMLInputElement>(null);
   const upload = useMutation({
-    mutationFn: async (file: File) => api.auth.setPicture(await preparePicture(file)),
+    mutationFn: (file: File) =>
+      withinSession(async (session) => {
+        const image = await preparePicture(file, session.signal);
+        // Never upload one person's pick to whoever signed in while it was being prepared.
+        assertCurrentSession(session);
+        return api.auth.setPicture(image);
+      }),
     onSuccess: (u) => {
       setMe(u);
       toast.success("Picture saved.");
     },
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err) => isSessionChanged(err) || toast.error(errorMessage(err)),
   });
   const remove = useMutation({
-    mutationFn: () => api.auth.removePicture(),
+    mutationFn: () => withinSession(() => api.auth.removePicture()),
     onSuccess: (u) => {
       setMe(u);
       toast.success("Picture removed.");
     },
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err) => isSessionChanged(err) || toast.error(errorMessage(err)),
   });
   return (
     <Card className="flex flex-wrap items-center gap-4 p-4 shell:p-5">
@@ -161,9 +169,10 @@ function AccessCard({ user }: { user: PublicUser }) {
   );
 }
 
+/** Stores an answer about the signed-in person, unless someone else is signed in by now. */
 function useSetMe() {
   const client = useQueryClient();
-  return (user: PublicUser) => client.setQueryData(qk.auth.me, user);
+  return (user: PublicUser) => client.setQueryData<PublicUser>(qk.auth.me, (current) => (current && current.id !== user.id ? current : user));
 }
 
 function NameCard({ user }: { user: PublicUser }) {
@@ -171,12 +180,12 @@ function NameCard({ user }: { user: PublicUser }) {
   const setMe = useSetMe();
   const [name, setName] = useState(user.name);
   const save = useMutation({
-    mutationFn: (value: string) => api.auth.updateMe({ name: value }),
+    mutationFn: (value: string) => withinSession(() => api.auth.updateMe({ name: value })),
     onSuccess: (u) => {
       setMe(u);
       toast.success("Name saved.");
     },
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err) => isSessionChanged(err) || toast.error(errorMessage(err)),
   });
   const trimmed = name.trim();
   return (
@@ -210,12 +219,12 @@ function PasswordCard({ user }: { user: PublicUser }) {
   const setMe = useSetMe();
   const [error, setError] = useState<string | null>(null);
   const change = useMutation({
-    mutationFn: (input: { currentPassword?: string; newPassword: string }) => api.auth.updateMe(input),
+    mutationFn: (input: { currentPassword?: string; newPassword: string }) => withinSession(() => api.auth.updateMe(input)),
     onSuccess: (u) => {
       setMe(u);
       toast.success(user.hasPassword ? "Password changed." : "Password set.");
     },
-    onError: (err) => setError(errorMessage(err)),
+    onError: (err) => isSessionChanged(err) || setError(errorMessage(err)),
   });
 
   const onSubmit = (e: FormEvent<HTMLFormElement>) => {
@@ -263,19 +272,27 @@ function PasswordCard({ user }: { user: PublicUser }) {
   );
 }
 
-function SignOutCard() {
+function SignOutCard({ user }: { user: PublicUser }) {
   const toast = useToast();
   const signOut = useMutation({
     mutationFn: async (everywhere: boolean) => {
+      const session = captureSession();
       const done = beginSignOut();
       try {
-        await (everywhere ? api.auth.logoutAll() : api.auth.logout());
-        endSession("signed-out");
+        try {
+          await (everywhere ? api.auth.logoutAll() : api.auth.logout());
+        } catch (err) {
+          throw isCurrentSession(session) ? err : new SessionChangedError();
+        }
+        // This account's drafts on this server, even when the answer comes after someone else signed in.
+        clearDrafts({ server: session.server, userId: user.id });
+        // Ends this session only if it is still the one here (the event stream may have ended it first).
+        endSession("signed-out", session);
       } finally {
         done();
       }
     },
-    onError: (err) => toast.error(`Couldn't sign out: ${errorMessage(err)}`),
+    onError: (err) => isSessionChanged(err) || toast.error(`Couldn't sign out: ${errorMessage(err)}`),
   });
   const pending = signOut.isPending ? signOut.variables : undefined;
   return (

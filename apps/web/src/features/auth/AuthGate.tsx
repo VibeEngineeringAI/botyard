@@ -37,13 +37,15 @@ function useSessionEnd() {
   const router = useRouter();
   useEffect(
     () =>
-      onSignedOut((reason) => {
+      onSignedOut((reason, ended) => {
         const location = router.state.location;
         if (isPublicPath(location.pathname)) return;
-        const hadUser = client.getQueryData<PublicUser>(qk.auth.me) !== undefined;
+        const user = client.getQueryData<PublicUser>(qk.auth.me);
+        const hadUser = user !== undefined;
         const search =
           reason === "signed-out" ? { reason } : { redirect: location.href, reason: hadUser ? ("expired" as const) : undefined };
-        if (reason === "signed-out") clearDrafts();
+        // Only the drafts of the person who signed out, on the server they signed out of.
+        if (reason === "signed-out" && user) clearDrafts({ server: ended.server, userId: user.id });
         // Leave first so nothing still mounted refetches with no session, then drop the session's cached answers.
         void router.navigate({ to: "/sign-in", search, replace: true }).then(() => dropSessionData(client));
       }),

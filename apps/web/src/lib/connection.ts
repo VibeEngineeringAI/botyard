@@ -60,7 +60,10 @@ export function setApiBaseUrl(url: string | null): void {
   const checked = checkApiBaseUrl(url ?? "");
   if ("error" in checked) throw new Error(checked.error);
   const next = checked.url || null;
-  if ((next || "") !== (readLocal(BASE_KEY) || "")) setSessionToken(null);
+  if ((next || "") !== (readLocal(BASE_KEY) || "")) {
+    setSessionToken(null);
+    nextSessionGeneration();
+  }
   writeLocal(BASE_KEY, next);
 }
 
@@ -88,6 +91,51 @@ export function setSessionToken(token: string | null): void {
 /** Keeps the token from a sign-in response when this device authenticates with bearer tokens. */
 export function rememberSession(token: string): void {
   setSessionToken(credentialMode() === "bearer" ? token : null);
+  // A new sign-in is a new session even for the same person or the same cookie.
+  nextSessionGeneration();
+}
+
+/**
+ * The session a piece of work started under: which server, how it
+ * authenticated, and which sign-in. Work that finishes after the session
+ * changed (signed out, someone else signed in, another server) must not act
+ * on the new one: not end it, not write to its cache, not upload to it.
+ */
+export interface SessionTicket {
+  readonly generation: number;
+  readonly server: string;
+  readonly credential: CredentialMode;
+  /** Aborted when this device signs in, signs out or changes server. */
+  readonly signal: AbortSignal;
+}
+
+/** The bearer token each ticket was taken with, to notice another tab replacing it. Off the ticket so it is never printed. */
+const ticketTokens = new WeakMap<SessionTicket, string | null>();
+
+let generation = 0;
+let generationEnded = new AbortController();
+
+/** Marks the end of the current session on this device. Work holding an older ticket is now stale. */
+export function nextSessionGeneration(): void {
+  generation += 1;
+  generationEnded.abort(new DOMException("The session changed.", "AbortError"));
+  generationEnded = new AbortController();
+}
+
+export function captureSession(): SessionTicket {
+  const ticket: SessionTicket = { generation, server: getApiBaseUrl(), credential: credentialMode(), signal: generationEnded.signal };
+  ticketTokens.set(ticket, getSessionToken());
+  return ticket;
+}
+
+/** Whether work started under `ticket` still belongs to the session this device has now. */
+export function isCurrentSession(ticket: SessionTicket): boolean {
+  return (
+    ticket.generation === generation &&
+    ticket.server === getApiBaseUrl() &&
+    ticket.credential === credentialMode() &&
+    ticketTokens.get(ticket) === getSessionToken()
+  );
 }
 
 /** Absolute or same-origin URL for an API path such as `/api/bots`. */

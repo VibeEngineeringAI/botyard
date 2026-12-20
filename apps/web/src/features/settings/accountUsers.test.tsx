@@ -90,7 +90,10 @@ describe("Account", () => {
     // The event stream hears the session end before the response arrives.
     endSession("expired");
     release();
-    await waitFor(() => expect(reasons).toEqual(["signed-out", "signed-out"]));
+    // The late response finds that session already ended and does not end whatever came after it.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sign out everywhere" }).hasAttribute("disabled")).toBe(false));
+    expect(reasons).toEqual(["signed-out"]);
+    expect(screen.queryByText(/Couldn't sign out/)).toBeNull();
     off();
     expect(api.writes()).toEqual([{ method: "POST", path: "/api/auth/logout-all", body: {} }]);
   });
