@@ -5,10 +5,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { PublicWebhookEndpoint } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
 import { renderWithProviders } from "../../test/render.tsx";
-import { fakeApi } from "../computers/testApi.ts";
+import { apiError, fakeApi } from "../computers/testApi.ts";
+import { forgetSecret, stashSecret } from "./model.ts";
+import { resetSecretStatesForTests } from "./secretState.ts";
 import { WebhookEditor } from "./WebhookEditor.tsx";
 
-afterEach(() => setFetch((...a) => globalThis.fetch(...a)));
+afterEach(() => {
+  setFetch((...a) => globalThis.fetch(...a));
+  forgetSecret("hook_1");
+  resetSecretStatesForTests();
+});
 
 const endpoint: PublicWebhookEndpoint = {
   id: "hook_1", name: "GitHub releases", url: "http://localhost:8802/hooks/hook_1", hasSecret: true, enabled: true, maxAttempts: 5, createdAt: 0, updatedAt: 0,
@@ -86,5 +92,127 @@ describe("WebhookEditor", () => {
     await user.click(within(once).getByRole("button", { name: "I've saved it" }));
     expect(screen.queryByRole("region", { name: "New signing secret" })).toBeNull();
     await waitFor(() => expect(curl()).toContain("<secret>"));
+  });
+
+  describe("when rotating fails", () => {
+    // Synthetic secrets only; the "prior" one is what the page showed before the rotate.
+    const PRIOR = "whsec_prior_synthetic";
+    const NEXT = "whsec_next_synthetic";
+    const githubSig = (secret: string) =>
+      createHmac("sha256", secret).update(JSON.stringify({ action: "published", release: { tag_name: "v1.0.0", name: "First release" } })).digest("hex");
+    const curl = () => screen.getByLabelText("Example curl command").textContent!;
+    const testButton = () => screen.getByRole("button", { name: "Send test delivery" }) as HTMLButtonElement;
+
+    async function openWithPriorSecret(rotate: () => unknown) {
+      stashSecret("hook_1", PRIOR);
+      const api = fakeApi({ ...base, "GET /api/webhooks/hook_1": endpoint, "POST /api/webhooks/hook_1/rotate-secret": rotate });
+      const user = userEvent.setup();
+      renderWithProviders(<WebhookEditor endpoint={endpoint} />);
+      await screen.findByRole("region", { name: "New signing secret" });
+      await waitFor(() => expect(curl()).toContain(githubSig(PRIOR)));
+      expect(testButton().disabled).toBe(false);
+      await user.click(screen.getByRole("button", { name: "Rotate secret" }));
+      await user.click(within(screen.getByRole("dialog", { name: "Rotate the signing secret?" })).getByRole("button", { name: "Rotate" }));
+      return { api, user };
+    }
+
+    it("keeps the current secret usable when the server refused the rotation", async () => {
+      await openWithPriorSecret(() => apiError(403, "forbidden", "Only an admin can do this."));
+      const dialog = screen.getByRole("dialog", { name: "Rotate the signing secret?" });
+      expect((await within(dialog).findByRole("alert")).textContent).toBe("Only an admin can do this. The secret was not changed, so the current one keeps working.");
+      expect(within(dialog).getByRole("button", { name: "Rotate" })).toBeTruthy();
+      const once = screen.getByRole("region", { name: "New signing secret" });
+      expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe(PRIOR);
+      expect(screen.queryByRole("region", { name: "Signing secret needs rotating" })).toBeNull();
+      expect(curl()).toContain(githubSig(PRIOR));
+      expect(testButton().disabled).toBe(false);
+    });
+
+    it.each([
+      ["the connection drops", () => { throw new TypeError("synthetic network failure"); }],
+      ["a gateway times out", () => apiError(504, "unavailable", "Gateway timeout")],
+      ["the request times out", () => apiError(408, "timeout", "Request timeout")],
+      ["another write conflicts", () => apiError(409, "conflict", "The endpoint changed meanwhile.")],
+      ["the success answer has no secret", () => ({})],
+      ["the success answer can't be read", () => new Response("not json", { status: 200 })],
+    ])("stops offering the old secret when %s, and recovers by rotating again", async (_, failure) => {
+      let calls = 0;
+      const { user } = await openWithPriorSecret(() => (++calls === 1 ? failure() : { secret: NEXT }));
+      const dialog = screen.getByRole("dialog", { name: "Rotate the signing secret?" });
+      expect((await within(dialog).findByRole("alert")).textContent).toContain("treat the old secret as no longer working. Rotate again");
+      // Nothing on the page may present the earlier secret, or a command signed with it, as current.
+      expect(screen.queryByRole("region", { name: "New signing secret" })).toBeNull();
+      expect(screen.queryByDisplayValue(PRIOR)).toBeNull();
+      await waitFor(() => expect(curl()).toContain("<secret>"));
+      expect(curl()).not.toContain(githubSig(PRIOR));
+      expect(testButton().disabled).toBe(true);
+      expect(testButton().getAttribute("aria-describedby")).toBe("test-delivery-hint");
+      const notice = screen.getByRole("region", { name: "Signing secret needs rotating" });
+      expect(within(notice).getByText("The secret may have changed")).toBeTruthy();
+
+      await user.click(within(dialog).getByRole("button", { name: "Rotate again" }));
+      const once = await screen.findByRole("region", { name: "New signing secret" });
+      expect((within(once).getByLabelText("Signing secret") as HTMLInputElement).value).toBe(NEXT);
+      expect(screen.queryByRole("region", { name: "Signing secret needs rotating" })).toBeNull();
+      await waitFor(() => expect(curl()).toContain(githubSig(NEXT)));
+      expect(testButton().disabled).toBe(false);
+      expect(calls).toBe(2);
+    });
+
+    it("withholds the old secret while the rotation is in flight and guards leaving the page", async () => {
+      let answer: ((r: Response) => void) | undefined;
+      stashSecret("hook_1", PRIOR);
+      const api = fakeApi({ ...base, "GET /api/webhooks/hook_1": endpoint });
+      setFetch(((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith("/rotate-secret") ? new Promise<Response>((resolve) => (answer = resolve)) : api.fetch(input, init)) as typeof fetch);
+      const user = userEvent.setup();
+      const { router } = renderWithProviders(<WebhookEditor endpoint={endpoint} />);
+      await waitFor(() => expect(curl()).toContain(githubSig(PRIOR)));
+      await user.click(screen.getByRole("button", { name: "Rotate secret" }));
+      await user.click(within(screen.getByRole("dialog", { name: "Rotate the signing secret?" })).getByRole("button", { name: "Rotate" }));
+      await waitFor(() => expect(testButton().disabled).toBe(true));
+      expect(screen.getByText("Wait for the secret rotation to finish.")).toBeTruthy();
+      expect(screen.queryByDisplayValue(PRIOR)).toBeNull();
+      await waitFor(() => expect(curl()).not.toContain(githubSig(PRIOR)));
+
+      void router.navigate({ to: "/chats" });
+      expect(await screen.findByText(/The secret is still being rotated/)).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Keep editing" }));
+      expect(router.state.location.pathname).toBe("/");
+
+      await waitFor(() => expect(answer).toBeDefined());
+      answer!(Response.json({ secret: NEXT }));
+      await waitFor(() => expect(curl()).toContain(githubSig(NEXT)));
+      expect(testButton().disabled).toBe(false);
+    });
+
+    it("keeps unsaved edits through a rotation", async () => {
+      const { user } = await openWithPriorSecret(() => ({ secret: NEXT }));
+      await screen.findByDisplayValue(NEXT);
+      await user.clear(screen.getByLabelText("Name"));
+      await user.type(screen.getByLabelText("Name"), "Renamed");
+      await user.click(screen.getByRole("button", { name: "Rotate secret" }));
+      await user.click(within(screen.getByRole("dialog", { name: "Rotate the signing secret?" })).getByRole("button", { name: "Rotate" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Rotate the signing secret?" })).toBeNull());
+      expect(screen.getByDisplayValue("Renamed")).toBeTruthy();
+      expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false);
+    });
+  });
+
+  it("stops offering a secret once a test signed with it is rejected", async () => {
+    stashSecret("hook_1", "whsec_stale_synthetic");
+    const api = fakeApi({ ...base, "POST /hooks/hook_1": apiError(401, "invalid_signature", "The webhook signature is missing or invalid.") });
+    const user = userEvent.setup();
+    renderWithProviders(<WebhookEditor endpoint={endpoint} />);
+    await screen.findByDisplayValue("whsec_stale_synthetic");
+    await user.click(screen.getByRole("button", { name: "Send test delivery" }));
+    const notice = await screen.findByRole("region", { name: "Signing secret needs rotating" });
+    expect(within(notice).getByText("The secret shown here is no longer current")).toBeTruthy();
+    expect(screen.queryByDisplayValue("whsec_stale_synthetic")).toBeNull();
+    await waitFor(() => expect(screen.getByLabelText("Example curl command").textContent).toContain("<secret>"));
+    expect((screen.getByRole("button", { name: "Send test delivery" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(api.calls.filter((c) => c.path === "/hooks/hook_1")).toHaveLength(1);
+    await user.click(within(notice).getByRole("button", { name: "Rotate again" }));
+    expect(screen.getByRole("dialog", { name: "Rotate the signing secret?" })).toBeTruthy();
   });
 });

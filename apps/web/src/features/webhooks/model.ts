@@ -1,4 +1,6 @@
 import type { PublicWebhookEndpoint, WebhookDelivery, WebhookInput, WebhookSignature } from "@botyard/core";
+import { ApiError } from "../../lib/api.ts";
+import { onSignedOut } from "../../lib/session.ts";
 import type { Tone } from "../../ui/index.ts";
 
 export type Scheme = WebhookSignature["scheme"];
@@ -135,3 +137,24 @@ export function peekSecret(endpointId: string): string | undefined {
 export function forgetSecret(endpointId: string): void {
   fresh.delete(endpointId);
 }
+
+/**
+ * Whether a failed "rotate secret" request may still have changed the secret.
+ * A 4xx answer comes from the server before it writes anything, so the old
+ * secret still holds. A lost connection, a gateway timeout, a 5xx or an
+ * unreadable success leave the outcome unknown: the server may have stored a
+ * new secret whose only copy was in the response.
+ */
+export function rotateOutcome(err: unknown): "not-rotated" | "unknown" {
+  // 408: the request may still be processed. 409: another write (perhaps another rotation) changed the endpoint meanwhile.
+  if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 409) return "not-rotated";
+  return "unknown";
+}
+
+/** True when a signed test was refused for its signature, so the secret it was signed with is not the endpoint's current one. */
+export function isSignatureRejected(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+// A secret still waiting to be shown belongs to whoever created the endpoint.
+onSignedOut(() => fresh.clear());
