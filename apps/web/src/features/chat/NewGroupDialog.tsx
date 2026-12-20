@@ -33,7 +33,8 @@ export function NewGroupDialog({ open, onClose }: { open: boolean; onClose: () =
   const [peopleIds, setPeopleIds] = useState<string[]>([]);
   const [peopleEmails, setPeopleEmails] = useState("");
   const { user, isAdmin } = useViewer();
-  const directory = useDirectory();
+  // Only admins pick from the user list, and only once the dialog is open.
+  const directory = useDirectory(open);
   const toast = useToast();
 
   const reset = () => {

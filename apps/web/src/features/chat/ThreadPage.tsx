@@ -1,4 +1,5 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { usePrefetchInfiniteQuery, usePrefetchQuery } from "@tanstack/react-query";
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { mayMessage } from "@botyard/core/rules";
@@ -22,12 +23,12 @@ import {
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
-import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
+import { checkpointsOptions, CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
-import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
+import { conversationPeople, namesMissing, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
 import { Composer } from "./Composer.tsx";
-import { useBots, useComputersByBot, useConversation } from "./hooks.ts";
+import { messageHistoryOptions, useBots, useComputersByBot, useConversation } from "./hooks.ts";
 import { handoffResultOf, MessageView, Thinking } from "./MessageView.tsx";
 import { DirectPanel, GroupPanel } from "./SidePanel.tsx";
 import { pendingLabel, streamingRowId, type PendingMessage } from "./steer.ts";
@@ -41,6 +42,11 @@ export function ThreadPage() {
   const { conversationId } = useParams({ from: "/chats/$conversationId" });
   const conversation = useConversation(conversationId);
   const bots = useBots();
+  // The thread needs the bots and the conversation before it can show anything; ask for its
+  // messages and summaries alongside them rather than after. The server checks each request
+  // the same way, and the thread's own queries pick these up (or retry them) when it mounts.
+  usePrefetchInfiniteQuery(messageHistoryOptions(conversationId));
+  usePrefetchQuery(checkpointsOptions(conversationId));
 
   if (conversation.isPending || bots.isPending) return <ThreadSkeleton />;
   if (conversation.error || !conversation.data) {
@@ -58,7 +64,7 @@ export function ThreadPage() {
       </main>
     );
   }
-  return <Thread key={conversationId} conversation={conversation.data} bots={bots.byId} />;
+  return <Thread key={conversationId} conversation={conversation.data} confirmed={!conversation.isPlaceholderData} bots={bots.byId} />;
 }
 
 function MobileBackBar() {
@@ -89,18 +95,24 @@ function ThreadSkeleton() {
   );
 }
 
-function Thread({ conversation, bots }: { conversation: Conversation; bots: ReadonlyMap<string, Bot> }) {
+/** `confirmed`: false while `conversation` is still its inbox row and the server has not answered for it yet. */
+function Thread({ conversation, confirmed, bots }: { conversation: Conversation; confirmed: boolean; bots: ReadonlyMap<string, Bot> }) {
   const wide = useMediaQuery(BREAKPOINTS.wide);
   const [panelOpen, setPanelOpen] = useState(false);
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
-  useMarkRead(conversation.id, historyQuery.isSuccess);
+  // Not before the server has answered for the conversation: it may since have been closed to this person.
+  // A failed older page leaves the newest messages on screen: they still count as read.
+  useMarkRead(conversation.id, confirmed && (historyQuery.isSuccess || historyQuery.isFetchNextPageError));
   const checkpoints = useCheckpoints(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
   const { user: me, mayManage } = useViewer();
-  const directory = useDirectory();
   const names = usePeopleNames(conversation);
+  // The user list only names people the people route does not: authors in old shared direct chats, and former members.
+  const directory = useDirectory(
+    namesMissing([...messages, ...pending.map((p) => p.message)].map((m) => m.metadata?.userId), me.id, names, conversation.kind === "group"),
+  );
   /** Another person's name for their messages in a group; undefined for yours. */
   const personName = (m: ChatMessage) => {
     const id = m.metadata?.userId;
@@ -465,8 +477,8 @@ function ThreadHeader({
   const isGroup = conversation.kind === "group";
   const state = computer?.state ?? "stopped";
   const { user } = useViewer();
-  const directory = useDirectory();
   const names = usePeopleNames(conversation);
+  const directory = useDirectory(isGroup && namesMissing([conversation.ownerId, ...(conversation.memberIds ?? [])], user.id, names, true));
   const compact = useCompactNow(conversation.id);
   const navigate = useNavigate();
   const people = peopleLabel(conversationPeople(conversation, user.id, directory, names));

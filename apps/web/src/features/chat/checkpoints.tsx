@@ -4,7 +4,7 @@
  * visible. The newest checkpoint gets a thin marker after the last message it
  * covers, with a viewer for its summary and the chain before it.
  */
-import { useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { queryOptions, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useState } from "react";
 import type { Checkpoint, MemberCheckpoint, Message } from "@botyard/core";
 
@@ -16,8 +16,8 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Drawer, Icon, useToast } from "../../ui/index.ts";
 
 /** Newest first. A server without compaction (404) simply has none. */
-export function useCheckpoints(conversationId: string) {
-  return useQuery({
+export const checkpointsOptions = (conversationId: string) =>
+  queryOptions({
     queryKey: qk.conversations.checkpoints(conversationId),
     queryFn: async (): Promise<ViewCheckpoint[]> => {
       try {
@@ -29,6 +29,9 @@ export function useCheckpoints(conversationId: string) {
     },
     retry: false,
   });
+
+export function useCheckpoints(conversationId: string) {
+  return useQuery(checkpointsOptions(conversationId));
 }
 
 /** "Summarise older messages now". A 409 means there is nothing old enough yet. */

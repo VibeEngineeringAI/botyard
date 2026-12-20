@@ -20,11 +20,25 @@ export interface Person {
   isOwner: boolean;
 }
 
-/** Everyone in the workspace, for admins only (members get undefined and no request is made). */
-export function useDirectory(): ReadonlyMap<string, PublicUser> | undefined {
+/**
+ * Everyone in the workspace, for admins only (members get undefined and no request is made).
+ * `needed`: false until something on screen would show it, so nothing is asked for before then;
+ * a list already loaded is still returned.
+ */
+export function useDirectory(needed = true): ReadonlyMap<string, PublicUser> | undefined {
   const { isAdmin } = useViewer();
-  const q = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin, staleTime: 60_000, retry: false });
+  const q = useQuery({ queryKey: qk.users.list, queryFn: api.users.list, enabled: isAdmin && needed, staleTime: 60_000, retry: false });
   return useMemo(() => (isAdmin && q.data ? new Map(q.data.items.map((u) => [u.id, u])) : undefined), [isAdmin, q.data]);
+}
+
+/**
+ * Whether the admin directory is needed to name the people with these ids: someone other than
+ * the viewer whom the conversation's own people route did not name, once that route has answered.
+ */
+export function namesMissing(ids: Iterable<string | undefined>, viewerId: string, names: ReadonlyMap<string, string> & { loaded: boolean }, isGroup: boolean): boolean {
+  if (isGroup && !names.loaded) return false;
+  for (const id of ids) if (id && id !== viewerId && !names.has(id)) return true;
+  return false;
 }
 
 /**

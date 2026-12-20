@@ -1,10 +1,10 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { infiniteQueryOptions, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
-import type { Bot, Computer } from "@botyard/core";
+import type { Bot, Computer, Conversation } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { fetchInboxPage } from "./inbox.ts";
+import { fetchInboxPage, type Inbox } from "./inbox.ts";
 import { toChatMessage, type ChatMessage } from "./types.ts";
 
 export function useBots() {
@@ -37,8 +37,31 @@ export function useBotToBotChats() {
   return useConversations("bot-dm");
 }
 
+/**
+ * One conversation. While it loads, its row from an inbox page already in the
+ * cache stands in, so a chat opened from the list shows at once; the server's
+ * answer still replaces it, and a 404 still ends on "Chat not found".
+ */
 export function useConversation(id: string) {
-  return useQuery({ queryKey: qk.conversations.detail(id), queryFn: () => api.conversations.get(id) });
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: qk.conversations.detail(id),
+    queryFn: () => api.conversations.get(id),
+    placeholderData: () => listedConversation(client.getQueriesData<Inbox>({ queryKey: qk.conversations.inboxPages }), id),
+  });
+}
+
+function listedConversation(pages: [unknown, Inbox | undefined][], id: string): Conversation | undefined {
+  for (const [, data] of pages) {
+    for (const page of data?.pages ?? []) {
+      const row = page.items.find((item) => item.id === id);
+      if (row) {
+        const { unread: _unread, ...conversation } = row;
+        return conversation;
+      }
+    }
+  }
+  return undefined;
 }
 
 /** Computers keyed by bot id (each bot has at most one). */
@@ -72,13 +95,16 @@ export { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
  * Stored messages, newest page first in `pages`; `history` is oldest-first.
  * `fetchNextPage()` loads older messages.
  */
-export function useMessageHistory(conversationId: string) {
-  const query = useInfiniteQuery({
+export const messageHistoryOptions = (conversationId: string) =>
+  infiniteQueryOptions({
     queryKey: qk.conversations.messages(conversationId),
     queryFn: ({ pageParam, signal }) => api.conversations.messages(conversationId, { latest: true, limit: MESSAGE_PAGE_SIZE, cursor: pageParam }, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
   });
+
+export function useMessageHistory(conversationId: string) {
+  const query = useInfiniteQuery(messageHistoryOptions(conversationId));
   const history = useMemo<ChatMessage[]>(() => {
     const pages = query.data?.pages ?? [];
     const seen = new Set<string>();
