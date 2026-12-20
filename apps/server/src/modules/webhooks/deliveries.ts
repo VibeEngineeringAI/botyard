@@ -8,6 +8,8 @@ export type Delivery = WebhookDelivery & {
   jobId: string;
   jobAttempt: number;
   botStarted?: boolean;
+  /** Failure tags (see retry.ts) a manual retry started from, newest last. */
+  retriedFrom?: string[];
 };
 export type Reference = { endpointId: string; deliveryId: string };
 export const retention = 30 * 86_400_000;
@@ -90,12 +92,28 @@ export class BodyUnavailableError extends Error {
  * a crash between acknowledging a delivery and enqueuing its job is found by
  * `sweepPending` without scanning deliveries.
  */
-export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number) {
-  return { type: "put" as const, sk: keys.deliveryPending(d.id), data: { deliveryId: d.id, at }, expiresAt: d.receivedAt + retention };
+export function pendingMarker(d: Pick<Delivery, "id" | "receivedAt">, at: number, jobId?: string) {
+  return {
+    type: "put" as const,
+    sk: keys.deliveryPending(d.id),
+    data: { deliveryId: d.id, at, ...(jobId && { jobId }) } satisfies PendingMarker,
+    expiresAt: d.receivedAt + retention,
+  };
 }
+type PendingMarker = { deliveryId: string; at: number; jobId?: string };
 
+/**
+ * Removes the marker once `d.jobId` is queued. A marker written for a newer
+ * retry's job is left for that retry (or the sweep): a slow repeat of an older
+ * retry must not erase it.
+ */
 async function clearPending(ctx: AppContext, d: Delivery) {
-  await ctx.docs.delete(keys.hookPartition(d.endpointId), keys.deliveryPending(d.id));
+  const pk = keys.hookPartition(d.endpointId);
+  const marker = await ctx.docs.get<PendingMarker>(pk, keys.deliveryPending(d.id));
+  if (!marker || (marker.data.jobId !== undefined && marker.data.jobId !== d.jobId)) return;
+  await ctx.docs.delete(pk, marker.sk, { condition: { version: marker.version } }).catch((error) => {
+    if (!(error instanceof ConditionFailedError)) throw error;
+  });
 }
 
 export async function enqueueDelivery(ctx: AppContext, d: Delivery, replay?: { body: Buffer; digest: string }) {

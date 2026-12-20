@@ -1,4 +1,4 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { WebhookDelivery } from "@botyard/core";
@@ -83,5 +83,37 @@ describe("Deliveries", () => {
     await user.selectOptions(screen.getByLabelText("Filter deliveries"), "duplicates");
     expect(screen.queryByText("key-one")).toBeNull();
     expect(screen.getByText("Duplicate × 1")).toBeTruthy();
+  });
+
+  it("repeats a retry whose answer was lost for the same failure, and names a newly shown failure in the next one", async () => {
+    let failure = { attempts: 5, processedAt: 100 };
+    let posts = 0;
+    const api = fakeApi({
+      "GET /api/webhooks/hook_1/deliveries": () => ({ items: [dlv("bad", { status: "failed", error: "Down", ...failure })] }),
+      "POST /api/webhooks/hook_1/deliveries/bad/retry": () => {
+        posts++;
+        if (posts === 1) throw new TypeError("Failed to fetch");
+        if (posts === 2) {
+          // The first request did reach the server; its run already failed again.
+          failure = { attempts: 6, processedAt: 200 };
+          return dlv("bad", { status: "failed", error: "Down", ...failure });
+        }
+        return dlv("bad", { status: "received", attempts: 6 });
+      },
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<Deliveries endpointId="hook_1" />);
+    const table = await screen.findByRole("table", { name: "Deliveries" });
+    await user.click(within(within(table).getByText("key-bad").closest("tr")!).getByRole("button", { name: "Details" }));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("This failure was retried already, and that attempt failed too.", {}, { timeout: 3000 })).toBeTruthy();
+    const retries = () => api.calls.filter((c) => c.method === "POST").map((c) => c.headers["If-Match"]);
+    expect(retries()).toEqual(['"5-100"', '"5-100"']);
+
+    // The settled retry refreshed the list, so the newly failed state is what is shown.
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "GET").length).toBeGreaterThan(1));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Delivery queued again.")).toBeTruthy();
+    expect(retries()).toEqual(['"5-100"', '"5-100"', '"6-200"']);
   });
 });

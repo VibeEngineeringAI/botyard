@@ -11,6 +11,7 @@ import { humanSpan } from "../computers/model.ts";
 import { useNow } from "../computers/time.ts";
 import { RunConversationLink } from "../routines/RunHistory.tsx";
 import { deliveryStatusView, prettyBody } from "./model.ts";
+import { failureTag, replayLostRetry, retryDelivery, retryOutcomeUnknown } from "./retry.ts";
 
 export const DELIVERY_PAGE_SIZE = 25;
 
@@ -178,14 +179,27 @@ export function DeliveryRow({ endpointId, d, othersItem = false }: { endpointId:
 export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpointId: string; d: WebhookDelivery; othersItem?: boolean }) {
   const client = useQueryClient();
   const toast = useToast();
+  // The tag is taken at the click, so a repeat of a lost request names the same failure.
   const retry = useMutation({
-    mutationFn: () => api.webhooks.retryDelivery(endpointId, d.id),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(endpointId) });
-      toast.success("Delivery queued again.");
+    mutationFn: (tag: string) => retryDelivery(endpointId, d.id, tag),
+    retry: replayLostRetry,
+    retryDelay: 1000,
+    onSuccess: (next) => {
+      if (next.status === "failed") toast.success("This failure was retried already, and that attempt failed too.");
+      else if (next.status === "processed") toast.success("This failure was retried already, and that attempt succeeded.");
+      else toast.success("Delivery queued again.");
     },
     onError: (e) => toast.error(errorMessage(e)),
+    // Whatever the answer (or none), show where the delivery now stands. Returned so Retry
+    // stays busy until the refreshed delivery is in, and cannot be clicked on the old failure.
+    onSettled: () => {
+      setConfirming(false);
+      return client.invalidateQueries({ queryKey: qk.webhooks.deliveries(endpointId) });
+    },
   });
+  // Bearer mode only: an earlier retry from this tab got no answer, so the server may have run it.
+  const unknownOutcome = retryOutcomeUnknown(endpointId, d.id);
+  const [confirming, setConfirming] = useState(false);
   const headers = Object.entries(d.request.headers)
     .map(([k, v]) => `${k}: ${v}`)
     .join("\n");
@@ -239,8 +253,32 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
               {d.lastDuplicateAt ? `, the last at ${when(d.lastDuplicateAt)},` : ""} got this delivery's status back and did not run anything again.
             </p>
           )}
-          {d.status === "failed" && (
-            <Button size="sm" className="self-start" loading={retry.isPending} onClick={() => retry.mutate()}>
+          {d.status === "failed" && confirming && (
+            <div role="alert" className="flex flex-col gap-2">
+              <p className="m-0 text-[13px]">
+                An earlier retry of this delivery got no answer, so it may already have run. The latest state is shown above. Retry anyway?
+              </p>
+              <span className="flex gap-2">
+                <Button size="sm" loading={retry.isPending} onClick={() => retry.mutate(failureTag(d))}>
+                  Retry anyway
+                </Button>
+                <Button size="sm" disabled={retry.isPending} onClick={() => setConfirming(false)}>
+                  Cancel
+                </Button>
+              </span>
+            </div>
+          )}
+          {d.status === "failed" && !confirming && (
+            <Button
+              size="sm"
+              className="self-start"
+              loading={retry.isPending}
+              onClick={() => {
+                if (!unknownOutcome) return retry.mutate(failureTag(d));
+                // Ask only once the list shows where the delivery stands now.
+                void client.invalidateQueries({ queryKey: qk.webhooks.deliveries(endpointId) }).then(() => setConfirming(true));
+              }}
+            >
               Retry
             </Button>
           )}
