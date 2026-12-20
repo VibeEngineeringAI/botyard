@@ -138,7 +138,10 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
+  // Sent at once, also offline: a save, run or delete held back until the
+  // connection returns would happen later than the person thinks it did.
   const save = useMutation({
+    networkMode: "always",
     mutationFn: (input: RoutineInput) => {
       if (!routine) return api.routines.create(input);
       const { prompt, ...rest } = input;
@@ -161,6 +164,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     },
   });
   const run = useMutation({
+    networkMode: "always",
     mutationFn: () => api.routines.run(routine!.id),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: qk.routines.runs(routine!.id) });
@@ -169,6 +173,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
     onError: (e) => toast.error(errorMessage(e)),
   });
   const remove = useMutation({
+    networkMode: "always",
     mutationFn: () => api.routines.remove(routine!.id),
     onSuccess: () => {
       client.removeQueries({ queryKey: qk.routines.detail(routine!.id) });
@@ -343,7 +348,7 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         {routine && (
           <>
             <div className="min-[1100px]:col-span-2">
-              <RunHistory routineId={routine.id} othersItem={owner.othersItem} />
+              <RunHistory routineId={routine.id} othersItem={owner.othersItem} scheduleTimeZone={routine.trigger.type === "schedule" ? routine.trigger.timezone : undefined} />
             </div>
             <div className="flex justify-end min-[1100px]:col-span-2">
               <Button variant="danger" onClick={() => setConfirmDelete(true)}>
