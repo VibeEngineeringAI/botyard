@@ -1,12 +1,13 @@
-// One inline kernel per child. Synchronous disk copying here also pauses guest execution.
-import { createKernel, fetchDistro, openDisk, type KernelHandle, type Subprocess } from "unkernel/node";
+// One inline kernel per child. Its main thread services host block I/O for every guest CPU.
+import { createKernel, fetchDistro, type KernelHandle, type Subprocess } from "unkernel/node";
 import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
+import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
 import { guestFileLimit, outputLimit, truncated } from "./provider.ts";
 
 export type Request =
-  | { op: "boot"; spec: ComputerSpec; disk: string; net: NetPolicySpec }
+  | { op: "boot"; alpineImage?: string; spec: ComputerSpec; disk: string; net: NetPolicySpec; cpus: 1 | 2 }
   | { op: "exec"; command: string; options: ExecOptions }
   | { op: "read"; path: string }
   | { op: "write"; path: string; content: Uint8Array | string }
@@ -91,29 +92,36 @@ async function readGuestFile(path: string): Promise<Buffer> {
   }
 }
 
-async function handle(request: Request) {
+async function handle(request: Request & { id: number }) {
   switch (request.op) {
     case "boot": {
       disk = request.disk;
       const prepared = await prepareDisk(disk, request.spec.diskMiB);
       const { distro, network, memoryMiB } = request.spec;
-      vm = await createKernel({
-        distro: distro === "none" ? undefined : await fetchDistro(distro),
-        disks: [await openDisk(disk)], memoryMiB, net: network ? filteredBackend(createNetPolicy(request.net)) : undefined,
-      });
+      const image = distro === "none" ? undefined : request.alpineImage ?? await fetchDistro(distro);
+      const boot = async (path: string, staged = false) => {
+        const kernel = await createKernel({
+          worker: staged, distro: image, cpus: request.cpus, disks: [{ kind: "file", path }],
+          memoryMiB, net: network && !staged ? filteredBackend(createNetPolicy(request.net)) : undefined,
+        });
+        const mounts = await kernel.exec("cat", ["/proc/mounts"]);
+        if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
+        return kernel;
+      };
+      // The staged installer has a dedicated thread and no network. Its synchronous
+      // APK writes and disk flushes leave the lease watchdog responsive.
+      const result = request.alpineImage
+        ? await upgradeAlpineDisk(disk, boot, () => process.send?.({ id: request.id, phase: "upgrading" }))
+        : { kernel: await boot(disk) };
+      vm = result.kernel;
       void vm.exited.then(exit => process.exit(exit.code));
-      const mounts = await vm.exec("cat", ["/proc/mounts"]);
-      if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
-      return prepared;
+      return { ...prepared, warning: result.warning };
     }
     case "sync":
-      // The kernel runs on this thread, so the synchronous copy right after the
-      // flush is one point in the guest's time: a crash-consistent image.
+      // This thread serves all host block writes, including for SMP guests.
+      // A synchronous copy after the flush excludes other host writes throughout the copy.
       if (!await vm.sync()) throw new Error("The guest disk did not flush.");
       copyImageSync(disk, request.path);
-      // Without copy-on-write the copy takes as long as the disk's data. The parent kept renewing
-      // meanwhile, but an overdue watchdog would fire before those renewals are read: let them in first.
-      if (watchdogAt - Date.now() < watchdogGraceMs) armWatchdog(watchdogGraceMs);
       return;
     case "stop": vm.write("poweroff\n"); return;
     case "exec": return run(request.command, request.options);
@@ -127,19 +135,22 @@ async function handle(request: Request) {
 }
 // The parent can be suspended independently of its children. Let the guest
 // exit before another host can reclaim its disk after a missed heartbeat.
-const watchdogGraceMs = 2000;
 let watchdog: NodeJS.Timeout | undefined;
-let watchdogAt = 0;
-function armWatchdog(remainingMs: number) {
+let pendingExit: NodeJS.Immediate | undefined;
+function armWatchdog(expiresAt: number) {
   clearTimeout(watchdog);
-  watchdogAt = Date.now() + remainingMs;
-  watchdog = setTimeout(() => process.exit(1), remainingMs);
+  clearImmediate(pendingExit);
+  watchdog = setTimeout(() => {
+    // Process a renewal already queued in IPC before acting on an overdue timer.
+    pendingExit = setImmediate(() => process.exit(72));
+  }, Math.max(1, expiresAt - Date.now()));
 }
-armWatchdog(25_000);
-process.on("disconnect", () => process.exit(1));
-process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; remainingMs: number }) => {
+armWatchdog(Date.now() + 25_000);
+process.on("disconnect", () => process.exit(73));
+process.on("message", async (message: (Request & { id: number }) | { op: "watchdog"; expiresAt: number }) => {
   if (message.op === "watchdog") {
-    armWatchdog(message.remainingMs);
+    // An old renewal received after a blocking disk operation cannot extend the lease.
+    if (message.expiresAt > Date.now()) armWatchdog(message.expiresAt);
     return;
   }
   try {
