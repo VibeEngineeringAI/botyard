@@ -1,5 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Bot, BotPatch, Computer, ModelPolicy, PublicProvider } from "@botyard/core";
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
@@ -118,6 +118,8 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
   const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
+  // The chat list's "N requests" links here with #connections; that opens nothing else and writes nothing.
+  const focusRequests = useLocation({ select: (l) => l.hash === "connections" });
   const toast = useToast();
   const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
@@ -407,8 +409,10 @@ export function BotEditor({ bot, providers, policies, bots, computer }: BotEdito
                     errors={errors}
                     others={others}
                     botName={draft.name.trim() || "this bot"}
-                    self={baseline ? { id: baseline.id, createdBy: baseline.createdBy } : { createdBy: user.id }}
+                    self={baseline ? { id: baseline.id, createdBy: baseline.createdBy, archived: baseline.archived } : { createdBy: user.id }}
                     creatorOf={creatorOf}
+                    managesPeer={(b) => mayManage(b.createdBy)}
+                    focusRequests={!!baseline && focusRequests}
                   />
                 </div>
                 {baseline && !readOnly && (

@@ -370,9 +370,12 @@ function SectionTitle({ children, first }: { children: React.ReactNode; first?: 
   return <p className={cn("m-0 px-2.5 pb-1 label-caps max-shell:px-4", first ? "pt-2" : "pt-4")}>{children}</p>;
 }
 
-const rowClass =
-  "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:bg-sunken hover:no-underline " +
-  "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:border-b max-shell:border-line max-shell:px-4";
+/** A row's layout; `rowFrame` adds its hover and phone divider, which a row with a side link gets from its wrapper. */
+const rowLayout =
+  "flex w-full items-center gap-2.5 rounded-control px-2.5 py-2 text-left text-ink hover:no-underline " +
+  "max-shell:min-h-[68px] max-shell:gap-3 max-shell:rounded-none max-shell:px-4";
+const rowFrame = "hover:bg-sunken max-shell:border-b max-shell:border-line";
+const rowClass = `${rowLayout} ${rowFrame}`;
 
 function Badges({ chat }: { chat?: RowConversation }) {
   return <>
@@ -406,33 +409,55 @@ function BotRow({ row: { bot, conversation, requests }, computer, pathname }: { 
         </span>
         <span className="flex items-baseline justify-between gap-2">
           <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? bot?.role}</span>
-          {requests && (
-            <span className="shrink-0 text-[12px] font-medium text-accent" title="Other people's bots want to talk with it. Answer in its details.">
-              {requests === 1 ? "1 request" : `${requests} requests`}
-            </span>
-          )}
           {view && <span role="img" title={`Computer: ${view.label}`} aria-label={`Computer: ${view.label}`} className={toneText[view.tone]}><Icon.Computers size={13} /></span>}
           {conversation?.lastMessageAt && <time className="shrink-0 font-mono text-[12px] text-subtle">{shortWhen(conversation.lastMessageAt)}</time>}
         </span>
       </span>
     </>
   );
-  if (conversation) {
-    return (
-      <Link
-        to="/chats/$conversationId"
-        params={{ conversationId: conversation.id }}
-        className={cn(rowClass, active && "bg-sunken")}
-        aria-current={active ? "page" : undefined}
-      >
-        {body}
-      </Link>
-    );
-  }
-  return <StartChatRow bot={bot!} active={active}>{body}</StartChatRow>;
+  const framed = !!bot && !!requests;
+  const className = framed ? rowLayout : cn(rowClass, active && "bg-sunken");
+  const row = conversation ? (
+    <Link
+      to="/chats/$conversationId"
+      params={{ conversationId: conversation.id }}
+      className={className}
+      aria-current={active ? "page" : undefined}
+    >
+      {body}
+    </Link>
+  ) : (
+    <StartChatRow bot={bot!} active={active} className={className}>{body}</StartChatRow>
+  );
+  if (!framed) return row;
+  // A sibling of the row, not inside it: choosing the row opens (or starts) the chat,
+  // while the requests go straight to where they are answered, without starting one.
+  // The wrapper carries the row's divider and highlight so both read as one row.
+  return (
+    <div className={cn("flex min-w-0 items-center rounded-control max-shell:rounded-none", rowFrame, active && "bg-sunken")}>
+      <div className="min-w-0 flex-1">{row}</div>
+      <RequestsLink bot={bot} count={requests} />
+    </div>
+  );
 }
 
-function StartChatRow({ bot, active, children }: { bot: Bot; active: boolean; children: React.ReactNode }) {
+function RequestsLink({ bot, count }: { bot: Bot; count: number }) {
+  const label = count === 1 ? "1 request" : `${count} requests`;
+  return (
+    <Link
+      to="/chats/bots/$botId"
+      params={{ botId: bot.id }}
+      hash="connections"
+      aria-label={`${label} to talk with ${bot.name}. Answer in its details.`}
+      title="Other people's bots want to talk with it. Answer in its details."
+      className="flex min-h-11 shrink-0 items-center rounded-control px-2 text-[12px] font-medium text-accent hover:bg-sunken hover:underline"
+    >
+      {label}
+    </Link>
+  );
+}
+
+function StartChatRow({ bot, active, className, children }: { bot: Bot; active: boolean; className: string; children: React.ReactNode }) {
   const navigate = useNavigate();
   const client = useQueryClient();
   const toast = useToast();
@@ -448,7 +473,7 @@ function StartChatRow({ bot, active, children }: { bot: Bot; active: boolean; ch
   return (
     <button
       type="button"
-      className={cn(rowClass, "cursor-pointer border-0 bg-transparent font-[inherit]", active && "bg-sunken")}
+      className={cn(className, "cursor-pointer border-0 bg-transparent font-[inherit]")}
       aria-current={active ? "page" : undefined}
       aria-busy={open.isPending || undefined}
       disabled={open.isPending}
