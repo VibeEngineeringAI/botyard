@@ -123,6 +123,42 @@ export function prettyBody(preview: string, contentType?: string): string {
   }
 }
 
+/** The server keeps the first 2000 UTF-16 characters of the decoded body (apps/server/src/modules/webhooks/ingest.ts). */
+export const BODY_PREVIEW_CHARS = 2000;
+
+export type BodyPreviewView =
+  | { kind: "withheld" }
+  | { kind: "empty" }
+  /** `cut`: "maybe" when bytes that were not UTF-8 make the preview's size unknowable. */
+  | { kind: "shown"; text: string; cut: "no" | "yes" | "maybe" };
+
+/**
+ * How to show a delivery's stored body. Someone else's delivery reaches an
+ * admin with `bodyPreview: ""` but its real `bodyBytes`, and the creator never
+ * gets "" for a non-empty body, so "" (or no preview) with bytes means withheld.
+ *
+ * The preview is cut in UTF-16 characters and `bodyBytes` counts raw bytes. A
+ * preview shorter than the cut is the whole body. One at the cut is whole only
+ * if it came from exactly `bodyBytes` bytes, but each U+FFFD stands for 1 to 3
+ * raw bytes the server could not decode, so with those the answer can be
+ * unknowable.
+ */
+export function bodyPreviewView(request: Pick<WebhookDelivery["request"], "bodyPreview" | "bodyBytes">): BodyPreviewView {
+  const { bodyPreview: text, bodyBytes } = request;
+  if (bodyBytes === 0) return { kind: "empty" };
+  // Older servers left the field out instead of blanking it.
+  if (typeof text !== "string" || text === "") return { kind: "withheld" };
+  if (text.length < BODY_PREVIEW_CHARS) return { kind: "shown", text, cut: "no" };
+  // Decoding never yields a lone high surrogate, so one at the end is half of a character the cut split.
+  const last = text.charCodeAt(text.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) return { kind: "shown", text, cut: "yes" };
+  const most = new TextEncoder().encode(text).length;
+  const replaced = text.split("\uFFFD").length - 1;
+  const least = most - 2 * replaced;
+  // The preview is a prefix, so its raw size lies between `least` and `bodyBytes`.
+  return { kind: "shown", text, cut: bodyBytes > most ? "yes" : bodyBytes === least ? "no" : "maybe" };
+}
+
 /** Secrets returned by create, handed from the "new" page to the detail page once and then forgotten. */
 const fresh = new Map<string, string>();
 export function stashSecret(endpointId: string, secret: string): void {

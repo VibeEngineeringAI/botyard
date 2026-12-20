@@ -10,7 +10,7 @@ import { CopyButton } from "../../ui/CopyButton.tsx";
 import { humanSpan } from "../computers/model.ts";
 import { useNow } from "../computers/time.ts";
 import { RunConversationLink } from "../routines/RunHistory.tsx";
-import { deliveryStatusView, prettyBody } from "./model.ts";
+import { BODY_PREVIEW_CHARS, bodyPreviewView, deliveryStatusView, prettyBody } from "./model.ts";
 
 export const DELIVERY_PAGE_SIZE = 25;
 
@@ -189,10 +189,8 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
   const headers = Object.entries(d.request.headers)
     .map(([k, v]) => `${k}: ${v}`)
     .join("\n");
-  // Someone else's delivery reaches an admin without its body.
-  const preview = typeof d.request.bodyPreview === "string" ? d.request.bodyPreview : null;
-  const body = preview === null ? null : prettyBody(preview, d.request.contentType);
-  const truncated = preview !== null && d.request.bodyBytes > preview.length;
+  const preview = bodyPreviewView(d.request);
+  const withheld = preview.kind === "withheld" || othersItem;
   return (
     <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
       <div className="flex min-w-0 flex-col gap-1.5">
@@ -200,10 +198,24 @@ export function DeliveryDetails({ endpointId, d, othersItem = false }: { endpoin
           <span className="text-[12px] font-medium text-subtle">Request · {bytes(d.request.bodyBytes)}</span>
         </span>
         <CodeBlock label="Request headers and body" className="max-h-[320px] overflow-y-auto rounded-control border border-line !bg-surface">
-          {headers}
-          {"\n\n"}
-          {body ?? <span className="text-subtle">The body is visible only to the person who created this endpoint.</span>}
-          {truncated && <span className="text-subtle">{"\n"}… first {preview!.length} characters shown</span>}
+          {headers ? `${headers}\n\n` : null}
+          {preview.kind === "shown" ? (
+            <>
+              {prettyBody(preview.text, d.request.contentType)}
+              {preview.cut !== "no" && (
+                <span className="text-subtle">
+                  {"\n"}… first {BODY_PREVIEW_CHARS.toLocaleString("en-GB")} characters
+                  {preview.cut === "yes" ? ` of ${bytes(d.request.bodyBytes)} shown` : " shown; the body has bytes that are not text, so it may continue"}
+                </span>
+              )}
+            </>
+          ) : preview.kind === "empty" ? (
+            <span className="text-subtle">{withheld && !headers ? "Headers are visible only to the person who created this endpoint.\n\n" : ""}The request had an empty body.</span>
+          ) : (
+            <span className="text-subtle">
+              {headers ? "The body is" : "Headers and body are"} visible only to the person who created this endpoint.
+            </span>
+          )}
         </CodeBlock>
         <span className="text-[12px] text-subtle">Signature, authorization and cookie headers are redacted before storage.</span>
       </div>
