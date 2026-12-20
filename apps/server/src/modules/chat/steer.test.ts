@@ -105,6 +105,7 @@ describe("steering a direct chat", () => {
     expect(steered).toMatchObject({ author: { type: "user" }, userId: "service", createdAt: T0 + 60_000 });
     expect(steered!.parts).toEqual([{ type: "text", text: "I meant Paris, Texas" }, { type: "data-botyard-client-id", data: "client-2" }]);
     expect(answer).toMatchObject({ author: { type: "bot", botId: bot.id }, createdAt: T0 + 70_000 });
+    expect(answer!.parts).toContainEqual({ type: "data-botyard-stream-row", data: `${before!.id}:1` });
     // Stored once, as a message: no copy inside the bot's own.
     expect(JSON.stringify(stored).match(/I meant Paris, Texas/g)).toHaveLength(1);
     expect(JSON.stringify(stored)).not.toContain("steering-message");

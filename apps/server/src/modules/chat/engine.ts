@@ -921,6 +921,7 @@ export class ChatEngine {
         let from: Tally | undefined;
         let startedAt = createdAt;
         // The id the stream announced was taken before the turn; it cannot follow a message stored during it.
+        const continuedRow = continued?.parts.find((part) => part.type === "data-botyard-stream-row")?.data;
         let idFree = true;
         try {
           for (const [index, piece] of pieces.entries()) {
@@ -936,10 +937,17 @@ export class ChatEngine {
             const before = first ? continued?.meta : undefined;
             const cacheRead = until.cacheReadTokens - (from?.cacheReadTokens ?? 0) + (before?.cacheReadTokens ?? 0);
             const decision = until.routingId !== from?.routingId ? until.routingId : undefined;
+            const id = first && (idFree || continued) ? messageId : await nextMessageId(ctx, request.lock);
+            // The thread showed this stretch under the streamed id before its ordered store id existed.
+            const streamRowId = first ? (typeof continuedRow === "string" ? continuedRow : messageId) : `${messageId}:${stored.length}`;
+            const savedParts = shorten(piece.parts);
+            if (streamRowId !== id && !savedParts.some((part) => part.type === "data-botyard-stream-row")) {
+              savedParts.push({ type: "data-botyard-stream-row", data: streamRowId });
+            }
             const message: Message = {
               ...base,
-              id: first && (idFree || continued) ? messageId : await nextMessageId(ctx, request.lock),
-              parts: shorten(piece.parts),
+              id,
+              parts: savedParts,
               meta: {
                 provider: until.provider,
                 model: until.model,
