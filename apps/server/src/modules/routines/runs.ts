@@ -71,7 +71,13 @@ export function createRuns(ctx: AppContext) {
     return queue;
   }
 
-  async function submit(routine: Routine, request: RoutineTriggerRequest) {
+  /**
+   * `ifUpdatedAt`: the routine version the caller saw. A repeat of a dedupe key
+   * still returns its run, but a new run of a routine that changed since then is
+   * refused, so nobody runs a version they were not shown. The run copies its
+   * settings from `routine`, the same read this compares.
+   */
+  async function submit(routine: Routine, request: RoutineTriggerRequest, opts: { ifUpdatedAt?: number } = {}) {
     const queue = startWorker();
     const routineId = routine.id;
     const pk = keys.routineRuns(routineId);
@@ -84,6 +90,22 @@ export function createRuns(ctx: AppContext) {
     }
     const prior = await existing();
     if (prior) return { run: prior, created: false };
+    if (opts.ifUpdatedAt !== undefined && opts.ifUpdatedAt !== routine.updatedAt) {
+      // A reservation is an earlier request for this key that did not finish: completing it, with the
+      // settings it was reserved with, is a retry. Nothing below may reserve this changed version for it.
+      const pending = await ctx.docs.get<StoredRun>(pk, reservationId);
+      // One about to expire could vanish before admission, leaving a job without a run: treat it as gone.
+      if (pending && (pending.expiresAt === undefined || pending.expiresAt - ctx.now() > 60_000)) {
+        const job = { routineId, runId: pending.data.id, reservationId };
+        await queue.enqueue("routines", job, { id: job.runId, maxAttempts: 2 });
+        return { run: RoutineRun.parse((await admit(ctx, job)).data), created: false };
+      }
+      // Admission deletes the reservation in the transaction that writes the marker, so reading
+      // the reservation and then the marker again sees a press admitted meanwhile.
+      const admitted = await existing();
+      if (admitted) return { run: admitted, created: false };
+      throw new HttpError(409, "routine_changed", "The routine changed after this page loaded it, so the run was not started. Check the current version and press Run now again.");
+    }
 
     const queuedAt = ctx.now();
     const id = newId("run", queuedAt);
