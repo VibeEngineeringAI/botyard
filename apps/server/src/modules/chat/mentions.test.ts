@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { Bot, keys, type Conversation, type Message, type ModelRef } from "@botyard/core";
 import { mentionedBots } from "./group.ts";
-import { owedHandoffs } from "./handoff.ts";
+import { handoffRequest, owedHandoffs } from "./handoff.ts";
 import { systemPrompt } from "./prompt.ts";
 import type { LanguageModelV4 } from "./router.ts";
 import { messagesSinceAnswer, putMessage } from "./store.ts";
@@ -58,6 +58,42 @@ describe("a bot picked with @ in a direct chat", () => {
     expect(h.events).toContainEqual({ type: "bot.working", conversationId: id, botId: juno.id, active: false });
     // The person's chat list still has one chat with Atlas.
     expect((await h.call("GET", "conversations")).items.map((c: { id: string }) => c.id)).toEqual([id]);
+  });
+
+  it("reuses this turn's picked reply for either wording and still delivers follow-ups", async () => {
+    const original = "@Juno check staging";
+    const ask = (message: string) => ({ tool: "message_bot", input: { bot: "Juno", message } });
+    const atlasModel = scripted([
+      ask("  @Juno  check\nstaging  "), ask(handoffRequest(original).replaceAll("\n", " ")),
+      ask("Which build?"), { text: "Done." }, ask(original), { text: "Done again." },
+    ]);
+    const junoModel = scripted([{ text: "Green." }, { text: "Build 7." }, { text: "Still green." }]);
+    h = await startHarness({ resolveModel: byModel({ scripted: atlasModel, juno: junoModel }) });
+    const atlas = await h.addBot("Atlas", SCRIPTED);
+    const juno = await h.addBot("Juno", { routing: { primary: { provider: "prv_demo", model: "juno" }, fallbacks: [] } });
+    const id = await direct(h, atlas.id);
+    const first = await readChunks(await h.send(id, original, { mentions: [juno.id] }));
+    const replies = (chunks: typeof first) => chunks.filter(c => c.type === "tool-output-available").map(c => c.output.reply);
+    expect(replies(first)).toEqual(["Juno's earlier reply:\n\nGreen.", "Juno's earlier reply:\n\nGreen.", "Build 7."]);
+    const dm = (await dms(h))[0]!;
+    expect((await h.messages(dm.id)).filter(m => m.role === "user").map(text)).toEqual([handoffRequest(original), "Which build?"]);
+    expect(replies(await readChunks(await h.send(id, "Check again")))).toEqual(["Still green."]);
+  });
+
+  it("remembers a picked reply when the same turn resumes after tool approval", async () => {
+    const atlasModel = scripted([{ tool: "message_bot", input: { bot: "Juno", message: "Status?" } }, { text: "Done." }]);
+    h = await startHarness({ resolveModel: byModel({ scripted: atlasModel }) });
+    const atlas = await h.addBot("Atlas", { ...SCRIPTED, requireApprovalFor: ["message_bot"] });
+    const juno = await h.addBot("Juno");
+    const id = await direct(h, atlas.id);
+    await readChunks(await h.send(id, "Status?", { mentions: [juno.id] }));
+    const pending = (await h.messages(id)).at(-1)!.parts.find(p => p.state === "approval-requested")!;
+    await h.call("POST", `conversations/${id}/approvals`, { toolCallId: pending.toolCallId, approved: true });
+    await h.idle();
+    const dm = (await dms(h))[0]!;
+    expect((await h.messages(dm.id)).filter(m => m.role === "user")).toHaveLength(1);
+    const tool = (await h.messages(id)).at(-1)!.parts.find(p => p.type === "tool-message_bot");
+    expect(tool?.output).toMatchObject({ reply: expect.stringContaining("Juno's earlier reply:") });
   });
 
   it("asks each picked bot once, in order, whatever the names look like", async () => {
@@ -243,6 +279,39 @@ describe("stopping and revoking before a message reaches a bot", () => {
     await h.idle();
     expect(await notes()).toHaveLength(1);
     expect(await dms(h)).toHaveLength(0);
+  });
+
+  it("keeps a durably stored prompt private if the recipient disconnects before publication", async () => {
+    const harness = h = await startHarness();
+    const ada = await h.addUser("u_ada");
+    const atlas = await h.addBot("Atlas", { createdBy: ada.userId, connectedBots: ["bot_juno"] });
+    const juno = await h.addBot("Juno", { createdBy: "u_mo", connectedBots: [atlas.id] });
+    const { id } = await h.call("POST", "conversations", { kind: "direct", botIds: [atlas.id] }, 201, ada);
+    const memberDm = async () => (await harness.call("GET", "conversations?kind=bot-dm", undefined, 200, ada)).items[0] as Conversation;
+    const objects = h.ctx.objects;
+    const put = objects.put.bind(objects);
+    let staged = "";
+    objects.put = async (key, bytes, options) => {
+      const stored = await put(key, bytes, options);
+      const dm = await memberDm();
+      expect(dm).toBeDefined();
+      staged = key;
+      const parts = await objects.get(key);
+      expect(new TextDecoder().decode(await parts!.bytes())).toContain("@Juno private request");
+      expect(await harness.messages(dm.id, ada)).toEqual([]);
+      expect(await harness.call("GET", `conversations/${dm.id}`, undefined, 200, ada)).not.toHaveProperty("lastMessagePreview");
+      expect(harness.events).not.toContainEqual(expect.objectContaining({ type: "message.created", conversationId: dm.id }));
+      await harness.ctx.docs.put(keys.workspace, keys.bot(juno.id), { ...juno, connectedBots: [] });
+      return stored;
+    };
+    await readChunks(await h.send(id, "@Juno private request", { mentions: [juno.id] }, ada));
+    const dm = await memberDm();
+    expect(staged).toBeTruthy();
+    expect(await objects.get(staged)).toBeNull();
+    expect(await h.messages(dm.id, ada)).toEqual([]);
+    expect(h.events.filter(e => (e.type === "message.created" || e.type === "bot.working") && e.conversationId === dm.id)).toEqual([]);
+    const note = (await h.messages(id, ada)).find(m => m.role === "system")!;
+    expect(text(note)).toBe("Juno was not asked. Juno has a different creator, who has not agreed to it talking with Atlas (or has stopped it).");
   });
 
   it("checks the connection again when the bot calls message_bot, not only when its turn started", async () => {

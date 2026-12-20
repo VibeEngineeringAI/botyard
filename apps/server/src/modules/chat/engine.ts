@@ -20,6 +20,7 @@ import {
 } from "ai";
 import {
   CompactionSettings,
+  ConditionFailedError,
   keys,
   mayManage,
   mayMessage,
@@ -194,6 +195,14 @@ export interface Turn {
 }
 
 type Part = Record<string, unknown>;
+
+interface AnsweredPick {
+  original: string;
+  forwarded: string;
+  result: MessageBotResult;
+}
+
+const normalizeRequest = (text: string) => text.trim().replace(/\s+/g, " ");
 
 function isAbortError(error: unknown): boolean {
   return (error as { name?: string })?.name === "AbortError";
@@ -550,9 +559,12 @@ export class ChatEngine {
     const compaction = policy?.compaction ?? CompactionSettings.parse({});
     const compactor = compaction.enabled ? ctx.services.compactor : undefined;
     let source = await this.loadHistory(conversation.id, compactor);
+    let answeredPicks: AnsweredPick[] = [];
     // Bots the person picked with @ get the message before this bot answers; their replies are notes it reads.
     if (conversation.kind === "direct" && !request.continueMessageId) {
-      const notes = await this.passOnHandoffs(bot, conversation, allBots, source.messages, request, signal);
+      const handoffs = await this.passOnHandoffs(bot, conversation, allBots, source.messages, request, signal);
+      const { notes } = handoffs;
+      answeredPicks = handoffs.answeredPicks;
       if (notes.length) {
         // A settled note replaces its earlier version where it stood; new notes follow.
         const byId = new Map(notes.map((n) => [n.id, n]));
@@ -566,6 +578,11 @@ export class ChatEngine {
       continued = (await getMessage(ctx, conversation.id, request.continueMessageId))?.message;
       if (!continued) throw notFound("Message");
       source = { ...source, messages: [...source.messages, continued] };
+    }
+
+    if (continued) {
+      const continuation = continued.parts.find(p => p.type === "data-botyard-continuation")?.data as { answeredPicks?: AnsweredPick[] } | undefined;
+      answeredPicks = continuation?.answeredPicks ?? [];
     }
 
     const notes: string[] = [];
@@ -597,7 +614,15 @@ export class ChatEngine {
     if (messageable.length) {
       Object.assign(
         tools,
-        withPlainErrors(messageBotTool({ bot, allBots, chain: request.chain, send: (target, text, signal) => this.messageBot(bot, target, text, request.chain, signal, request.conversation) })),
+        withPlainErrors(messageBotTool({
+          bot, allBots, chain: request.chain,
+          send: async (target, text, signal) => {
+            const words = normalizeRequest(text);
+            const pick = answeredPicks.findLast(p => p.result.botId === target.id && (p.original === words || p.forwarded === words));
+            if (pick) return { ...pick.result, reply: `${pick.result.botName}'s earlier reply:\n\n${pick.result.reply}` };
+            return this.messageBot(bot, target, text, request.chain, signal, conversation);
+          },
+        })),
       );
     }
     if (skills.length) Object.assign(tools, withPlainErrors(skillTools(skills)));
@@ -940,7 +965,10 @@ export class ChatEngine {
             const binding = name && mcp.bindings.get(name);
             return binding && part.state === "approval-requested" ? { ...part, botyardMcpBinding: binding } : part;
           });
-          parts.push({ type: "data-botyard-continuation", data: { useComputer: request.useComputer, group: request.group ?? null } });
+          parts.push({
+            type: "data-botyard-continuation",
+            data: { useComputer: request.useComputer, group: request.group ?? null, ...(answeredPicks.length ? { answeredPicks } : {}) },
+          });
         }
         // One stored message per stretch of the bot's work, with the person's messages between them.
         const pieces = splitAtSteering(parts);
@@ -1175,7 +1203,7 @@ export class ChatEngine {
         parts: [{ type: "text", text: request.prompt }, ...(internal.files ?? [])],
         meta: { trigger },
         createdAt: ctx.now(),
-      }, { lock });
+      }, { lock, confirmDelivery: internal.beforeDelivery });
       const turn = await this.startTurn({
         conversation,
         bot,
@@ -1199,9 +1227,9 @@ export class ChatEngine {
   /**
    * Passes the person's message to each bot they picked with @ and not yet answered for
    * (handoff.ts), one after another, and stores one Botyard note per pick: the reply, or why
-   * there is none. Returns the notes, which are part of this turn's history.
+   * there is none. The turn reads the notes and can reuse the replies in message_bot.
    */
-  private async passOnHandoffs(bot: Bot, conversation: Conversation, allBots: Bot[], messages: Message[], request: TurnRequest, signal: AbortSignal): Promise<Message[]> {
+  private async passOnHandoffs(bot: Bot, conversation: Conversation, allBots: Bot[], messages: Message[], request: TurnRequest, signal: AbortSignal): Promise<{ notes: Message[]; answeredPicks: AnsweredPick[] }> {
     const { ctx } = this;
     // Picks come from every message since the last answer, which a long queue can push out of `messages`
     // (the model's history). A note left "asking" by a stopped server may sit there or before a partial answer.
@@ -1209,7 +1237,9 @@ export class ChatEngine {
     const owed = owedHandoffs(sinceAnswer);
     const seen = new Set<string>();
     const unsettled = unsettledHandoffs([...messages, ...sinceAnswer]).filter(({ note }) => !seen.has(note.id) && !!seen.add(note.id));
-    if (!owed.length && !unsettled.length) return [];
+    const answeredPicks: AnsweredPick[] = [];
+    const notes: Message[] = [];
+    if (!owed.length && !unsettled.length) return { notes, answeredPicks };
     const names = new Map(allBots.map((b) => [b.id, b.name]));
     const nameOf = (id: string) => names.get(id) ?? "That bot";
     const note = (id: string, createdAt: number, text: string, result: HandoffResult) => handoffNote(conversation.id, id, createdAt, text, result);
@@ -1217,12 +1247,11 @@ export class ChatEngine {
     const write = (message: Message, updated = false) => recordMessage(ctx, message, { lock: request.lock, ...(updated ? { updated } : {}) });
     // The person pressed Stop (or the lock was lost), as opposed to the turn running out of time or the server stopping.
     const personStopped = () => request.lock.signal.aborted;
-    const out: Message[] = [];
 
     // A server stopped mid hand-off: the bot may have answered. Never ask it twice; say where its answer is.
     for (const { note: left, result } of unsettled) {
       const text = `${nameOf(result.botId)} was asked, but Botyard stopped before it could pass on the reply. Any answer is in the bots' conversation.`;
-      out.push(await write(note(left.id, left.createdAt, text, { ...result, state: "done", ok: false }), true));
+      notes.push(await write(note(left.id, left.createdAt, text, { ...result, state: "done", ok: false }), true));
     }
 
     for (const handoff of owed) {
@@ -1230,7 +1259,7 @@ export class ChatEngine {
       if (signal.aborted) {
         // The turn's (partial) answer will follow, so a pick left without a note would never be asked.
         const why = personStopped() ? `the person stopped ${bot.name} first.` : `${bot.name}'s turn ended (it ran too long, or the server restarted) first. Send the message again to ask it.`;
-        out.push(await write(note(newId("msg", ctx.now()), ctx.now(), `${nameOf(handoff.botId)} was not asked: ${why}`, { ...base, state: "done", ok: false })));
+        notes.push(await write(note(newId("msg", ctx.now()), ctx.now(), `${nameOf(handoff.botId)} was not asked: ${why}`, { ...base, state: "done", ok: false })));
         continue;
       }
       // Who this bot may message now, not when the message was sent: it may have changed meanwhile.
@@ -1240,7 +1269,7 @@ export class ChatEngine {
       if (!target) {
         const still = current.find((b) => b.id === handoff.botId);
         const text = still ? `${still.name} was not asked. ${notAllowedToMessage(self, still)}` : `${nameOf(handoff.botId)} was not asked: it was deleted.`;
-        out.push(await write(note(newId("msg", ctx.now()), ctx.now(), text, { ...base, state: "done", ok: false })));
+        notes.push(await write(note(newId("msg", ctx.now()), ctx.now(), text, { ...base, state: "done", ok: false })));
         continue;
       }
       // The bots' conversation first, so even a note settled after a crash can link to it.
@@ -1250,7 +1279,9 @@ export class ChatEngine {
       let text: string;
       let result: HandoffResult = { ...base, state: "done", ok: false, conversationId: dm.id };
       try {
-        const reply = await this.messageBot(self, target, handoffRequest(handoff.text, handoff.files.length), request.chain, signal, conversation, handoff.files);
+        const forwarded = handoffRequest(handoff.text, handoff.files.length);
+        const reply = await this.messageBot(self, target, forwarded, request.chain, signal, conversation, handoff.files);
+        answeredPicks.push({ original: normalizeRequest(handoff.text), forwarded: normalizeRequest(forwarded), result: reply });
         result = { ...result, ok: true };
         text = `The person picked ${target.name} for their message above, so Botyard passed it on. ${target.name} replied:\n\n${reply.reply}`;
       } catch (error) {
@@ -1268,9 +1299,9 @@ export class ChatEngine {
       } finally {
         ctx.events.publish({ type: "bot.working", conversationId: conversation.id, botId: target.id, active: false });
       }
-      out.push(await write(note(asking.id, asking.createdAt, text, result), true));
+      notes.push(await write(note(asking.id, asking.createdAt, text, result), true));
     }
-    return out;
+    return { notes, answeredPicks };
   }
 
   /**
@@ -1291,9 +1322,24 @@ export class ChatEngine {
   private async messageBot(from: Bot, to: Bot, text: string, chain: string[], signal: AbortSignal | undefined, source: Conversation, files: readonly Message["parts"][number][] = []): Promise<MessageBotResult> {
     // The callers' bot records are from the start of the turn; a creator may have disconnected the bots since.
     const allowed = async () => {
-      const [sender, target] = await Promise.all([getBot(this.ctx, from.id), getBot(this.ctx, to.id)]);
-      if (!sender || !target) throw new NotDeliveredError(`${to.name} or ${from.name} no longer exists.`);
-      if (!mayMessage(sender, target)) throw new NotDeliveredError(notAllowedToMessage(sender, target));
+      const docs = this.ctx.docs;
+      const senderKey = keys.bot(from.id);
+      const targetKey = keys.bot(to.id);
+      for (let attempt = 0; ; attempt++) {
+        const [sender, target] = await Promise.all([docs.get<Bot>(keys.workspace, senderKey), docs.get<Bot>(keys.workspace, targetKey)]);
+        if (!sender || !target) throw new NotDeliveredError(`${to.name} or ${from.name} no longer exists.`);
+        if (!mayMessage(sender.data, target.data)) throw new NotDeliveredError(notAllowedToMessage(sender.data, target.data));
+        // Both grants must coexist at the delivery check, even if both creators are editing.
+        try {
+          await docs.transact(keys.workspace, [
+            { type: "check", sk: senderKey, condition: { version: sender.version } },
+            { type: "check", sk: targetKey, condition: { version: target.version } },
+          ]);
+          return;
+        } catch (error) {
+          if (!(error instanceof ConditionFailedError) || attempt >= 7) throw error;
+        }
+      }
     };
     await allowed();
     const { conversation } = await findOrCreateBotDm(this.ctx, from, to, source);

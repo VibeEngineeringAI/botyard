@@ -9,7 +9,7 @@
  *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, botId? }   one running turn per conversation (expires)
  *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
- *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
+ *   keys.messageParts(conv, id)      (object store)          oversized parts and consent-checked bot prompts
  */
 import {
   ConditionFailedError,
@@ -272,11 +272,24 @@ export async function deleteConversation(ctx: AppContext, conversation: Conversa
 
 type StoredMessage = Message & { partsObject?: string };
 
-export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[] } = {}): Promise<void> {
+export async function putMessage(ctx: AppContext, message: Message, options: { lock?: TurnLock; version?: number; with?: TransactOp[]; confirmDelivery?: () => Promise<void> } = {}): Promise<void> {
   let stored: StoredMessage = message;
-  if (Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
+  if (options.confirmDelivery || Buffer.byteLength(JSON.stringify(message)) > MAX_DOC_BYTES) {
     const partsObject = keys.messageParts(message.conversationId, newId("parts", ctx.now()));
     await ctx.objects.put(partsObject, Buffer.from(JSON.stringify(message.parts)), { contentType: "application/json" });
+    // Consent is decided with the bytes durable. Only the lock holder can publish their
+    // reference, so a crash before that write leaves nothing for history, previews or events.
+    try {
+      await options.confirmDelivery?.();
+    } catch (error) {
+      try {
+        await ctx.objects.delete(partsObject);
+      } catch {
+        // Still private. Conversation deletion sweeps unreferenced parts as well.
+        ctx.log("chat", "could not remove undelivered message parts", { conversationId: message.conversationId });
+      }
+      throw error;
+    }
     stored = { ...message, parts: [], partsObject };
   }
   const pk = keys.messages(message.conversationId);
@@ -380,7 +393,7 @@ export async function nextMessageId(ctx: AppContext, lock: TurnLock, proposed = 
  * Stores a message, moves the conversation's activity marker, and publishes the events:
  * `message.created` for a new message, `message.updated` when `updated` says it replaces a stored one.
  */
-export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; with?: TransactOp[] } = {}): Promise<Message> {
+export async function recordMessage(ctx: AppContext, message: Message, options: { touch?: boolean; lock?: TurnLock; updated?: boolean; with?: TransactOp[]; confirmDelivery?: () => Promise<void> } = {}): Promise<Message> {
   // Assistant IDs are allocated before streaming so the client sees the same ID.
   if (options.lock && !options.updated && message.role !== "assistant") {
     message = { ...message, id: await nextMessageId(ctx, options.lock, message.id) };
