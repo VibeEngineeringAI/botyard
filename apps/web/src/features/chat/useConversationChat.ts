@@ -14,7 +14,7 @@ import type { ComposerSend } from "./Composer.tsx";
 import { useMessageHistory, useTurnState } from "./hooks.ts";
 import { acceptedAsEmptyStream, clientIdOf, pendingMessages, pruneOutbox, sendWhileBusy, sentById, splitSteered, waitingIn, type Outgoing } from "./steer.ts";
 import { idleWatch, STREAM_SILENCE_MS, watchFetch, type StreamWatch } from "./streamWatch.ts";
-import type { ToolView } from "./tools.ts";
+import { isAlreadyAnswered, type ToolView } from "./tools.ts";
 import { mergeMessages, type ChatMessage } from "./types.ts";
 import { refreshInbox } from "./inbox.ts";
 
@@ -308,7 +308,14 @@ export function useConversationChat(conversationId: string) {
     async (view: ToolView, approved: boolean) => {
       const decision = approvalDecision(view, approved);
       const approvalId = decision.approvalId;
-      await api.conversations.answerApproval(conversationId, decision);
+      try {
+        await api.conversations.answerApproval(conversationId, decision);
+      } catch (error) {
+        // Another tab or person answered first. Fetch the recorded decision so the card shows it, not this tab's guess;
+        // the card reads the code and says so instead of showing a failure.
+        if (isAlreadyAnswered(error)) await refreshHistory(queryClient, conversationId);
+        throw error;
+      }
       const latest = chatRef.current;
       if (approvalId && latest.messages.some((m) => m.parts.some((p) => (p as { toolCallId?: string }).toolCallId === view.toolCallId))) {
         void latest.addToolApprovalResponse({ id: approvalId, approved });

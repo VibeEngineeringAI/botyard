@@ -432,8 +432,12 @@ function PartView({
     default: {
       const view = toToolView(part);
       if (!view) return null; // data-* and future part types are not shown.
-      if (view.approval && (view.state === "approval-requested" || view.state === "approval-responded")) {
-        return (
+      if (!view.approval) return <ToolCall view={view} ctx={ctx} />;
+      // One element around the call for its whole life (request, decision, result), so keyboard focus placed on it
+      // while the decision is sent stays put when the card is replaced by the finished call.
+      return (
+        <div data-approval-anchor tabIndex={-1} role="group" aria-label={`Approval for ${view.title ?? view.name}`} className="rounded-panel outline-none focus-visible:outline-2 focus-visible:outline-accent">
+          {view.state === "approval-requested" || view.state === "approval-responded" ? (
           <ApprovalCard
             view={view}
             botName={botName}
@@ -441,9 +445,11 @@ function PartView({
             blockedReason={ctx.bot?.archived ? `Restore ${ctx.bot.name} to answer this.` : ctx.approvalsBlocked}
             onRespond={(ok) => (onApproval ? onApproval(view, ok) : Promise.reject(new Error("Approvals aren't available here.")))}
           />
-        );
-      }
-      return <ToolCall view={view} ctx={ctx} />;
+          ) : (
+            <ToolCall view={view} ctx={ctx} />
+          )}
+        </div>
+      );
     }
   }
 }
