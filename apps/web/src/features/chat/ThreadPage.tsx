@@ -22,7 +22,7 @@ import {
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
-import { CheckpointMarker, markerPlacement, useCheckpoints, useCompactNow, usePinMessage } from "./checkpoints.tsx";
+import { CheckpointMarker, markerPlacement, UnavailableCheckpointMarker, useCompactNow, useLatestCheckpoint, usePinMessage } from "./checkpoints.tsx";
 import { botSubtitle } from "./modelInfo.ts";
 import { conversationPeople, peopleLabel, useDirectory, usePeopleNames } from "./people.ts";
 import { ChoiceContext, choiceAnswers, choicesIn, type ChoiceState } from "./choices.tsx";
@@ -95,7 +95,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   useMarkRead(conversation.id, historyQuery.isSuccess);
-  const checkpoints = useCheckpoints(conversation.id);
+  const latestCheckpoint = useLatestCheckpoint(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
   const { user: me, mayManage } = useViewer();
@@ -148,9 +148,15 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   );
 
   const rows = buildRows(messages, conversation, bots, directBot?.id);
-  const checkpointList = checkpoints.data ?? [];
-  const marker = markerPlacement(checkpointList[0], messages.map((m) => m.id));
-  const markerView = <CheckpointMarker checkpoints={checkpointList} />;
+  const checkpoint = latestCheckpoint.data ?? undefined;
+  // A failed read is not "never summarised" when the conversation points at a checkpoint.
+  const checkpointUnavailable = !checkpoint && latestCheckpoint.isError && !!conversation.latestCheckpointId;
+  const marker = checkpointUnavailable ? { atTop: true } : markerPlacement(checkpoint, messages.map((m) => m.id));
+  const markerView = checkpoint ? (
+    <CheckpointMarker conversationId={conversation.id} checkpoint={checkpoint} />
+  ) : checkpointUnavailable ? (
+    <UnavailableCheckpointMarker onRetry={() => void latestCheckpoint.refetch()} retrying={latestCheckpoint.isFetching} />
+  ) : null;
   // Outstanding handoffs already explain what the running turn is waiting for.
   const handoffs = new Map<string, string>();
   if (answering) {

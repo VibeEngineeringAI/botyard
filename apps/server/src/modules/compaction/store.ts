@@ -17,16 +17,48 @@ export async function checkpoint(ctx: AppContext, id: string, pointer?: string) 
   return (await ctx.docs.get<Checkpoint>(keys.messages(id), keys.checkpoint(pointer)))?.data;
 }
 
-export async function chain(ctx: AppContext, conversation: Conversation) {
+const invalidChain = () => new HttpError(409, "invalid_chain", "The checkpoint chain is incomplete.");
+
+/** Up to this many links are followed one read at a time; longer walks page through the partition's checkpoints. */
+const POINTER_WALK = 3;
+
+/**
+ * The checkpoints from the newest back, at most `limit` of them. A short walk
+ * follows the pointers; a long one (the whole chain) reads the partition's
+ * checkpoints with paged queries instead of one serial read per link.
+ */
+export async function chain(ctx: AppContext, conversation: Conversation, limit = Infinity) {
   const items: Checkpoint[] = [];
   const seen = new Set<string>();
   let pointer = conversation.latestCheckpointId;
-  while (pointer) {
-    const item = await checkpoint(ctx, conversation.id, pointer);
-    if (!item || seen.has(pointer)) throw new HttpError(409, "invalid_chain", "The checkpoint chain is incomplete.");
-    seen.add(pointer);
-    items.push(item);
-    pointer = item.previousId;
+  if (limit <= POINTER_WALK) {
+    while (pointer && items.length < limit) {
+      const item = await checkpoint(ctx, conversation.id, pointer);
+      if (!item || seen.has(pointer)) throw invalidChain();
+      seen.add(pointer);
+      items.push(item);
+      pointer = item.previousId;
+    }
+    return items;
+  }
+  // Checkpoints that lost the pointer race may sit beside the chain; they are never reached.
+  const loaded = new Map<string, Checkpoint>();
+  let cursor: string | undefined;
+  let exhausted = !pointer;
+  while (pointer && items.length < limit) {
+    const item = loaded.get(pointer);
+    if (item) {
+      if (seen.has(pointer)) throw invalidChain();
+      seen.add(pointer);
+      items.push(item);
+      pointer = item.previousId;
+      continue;
+    }
+    if (exhausted) throw invalidChain();
+    const page = await ctx.docs.query<Checkpoint>(keys.messages(conversation.id), { prefix: keys.checkpoint(""), reverse: true, limit: 100, cursor });
+    for (const { data } of page.items) loaded.set(data.id, data);
+    cursor = page.cursor;
+    exhausted = !cursor;
   }
   return items;
 }
