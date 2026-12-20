@@ -325,3 +325,45 @@ it("removes a profile's own price with price: null and keeps it when the patch s
   expect((await a.request("POST", "profiles", { label: "x", provider: "p", model: "m", tier: "small", price: null })).status).toBe(400);
 });
 
+
+it("refuses a policy edit made against an older version when ifUpdatedAt is sent", async () => {
+  let clock = 1000;
+  const a = await setup({ now: () => clock });
+  await provider(a.ctx.docs);
+  const p = await a.profile("p");
+  const q = await a.profile("q");
+  const base = await a.policy("Shared", { chat: { simple: [p.id], standard: [p.id], complex: [p.id] } });
+  const patch = (body: object, version?: string | number) =>
+    a.request("PATCH", "policies/" + base.id + (version === undefined ? "" : "?ifUpdatedAt=" + version), body);
+  clock = 2000;
+  const first = await patch({ tasks: { chat: { simple: [q.id], standard: [p.id], complex: [p.id] } } }, base.updatedAt);
+  expect(first.status).toBe(200);
+  const saved = ModelPolicy.parse(await first.json());
+  clock = 3000;
+  // A second admin still holding the original version is refused rather than overwriting the first one's cell.
+  const stale = await patch({ tasks: { chat: { simple: [p.id], standard: [p.id], complex: [q.id] } } }, base.updatedAt);
+  expect(stale.status).toBe(412);
+  expect(await stale.json()).toMatchObject({ error: { code: "precondition_failed" } });
+  expect((await (await a.request("GET", "policies/" + base.id)).json()).tasks.chat.simple).toEqual([q.id]);
+  expect((await patch({ description: "x" }, saved.updatedAt)).status).toBe(200);
+  expect((await patch({ description: "y" }, "soon")).status).toBe(400);
+  // Without it the old last-write-wins behaviour stays.
+  expect((await patch({ description: "z" })).status).toBe(200);
+});
+
+it("gives every policy write a new version, even in the same millisecond", async () => {
+  const a = await setup({ now: () => 5000 });
+  await provider(a.ctx.docs);
+  const p = await a.profile("p");
+  const q = await a.profile("q");
+  const base = await a.policy("Same ms", { chat: { simple: [p.id] } });
+  const body = (simple: string[]) => ({ tasks: { chat: { simple, standard: [], complex: [] } } });
+  const [x, y] = await Promise.all([
+    a.request("PATCH", `policies/${base.id}?ifUpdatedAt=${base.updatedAt}`, body([p.id, q.id])),
+    a.request("PATCH", `policies/${base.id}?ifUpdatedAt=${base.updatedAt}`, body([q.id])),
+  ]);
+  // Both were made against the same version: exactly one may win.
+  expect([x.status, y.status].sort()).toEqual([200, 412]);
+  const won = ModelPolicy.parse(await (x.status === 200 ? x : y).json());
+  expect(won.updatedAt).toBeGreaterThan(base.updatedAt);
+});

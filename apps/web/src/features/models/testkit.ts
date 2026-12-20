@@ -99,3 +99,78 @@ export function decision(id: string, over: Partial<RoutingDecision> = {}): Routi
     ...over,
   };
 }
+
+/**
+ * A stand-in for the policy endpoints with the server's real concurrency rule:
+ * PATCH with `?ifUpdatedAt=` is refused with 412 once someone else has saved.
+ * `hold(method)` delays the next response of that method until released: the
+ * server has already acted (a PATCH is stored, a GET has read), only the answer
+ * is slow, so a test can act while it is in flight. Every editor rendered in the test
+ * talks to this one server, like two admins in two browsers.
+ */
+export function policyServer(initial: ModelPolicy, profiles: ModelProfile[], extra: Record<string, (body: unknown) => Response | unknown> = {}) {
+  let current = initial;
+  let clock = initial.updatedAt;
+  const requests: { method: string; path: string; query: Record<string, string>; body: unknown }[] = [];
+  const holds = new Map<string, { released: Promise<void>; release: () => void }>();
+  const failing = new Set<string>();
+  const base = `/api/models/policies/${initial.id}`;
+  const json = (data: unknown, status = 200) => Response.json(data, { status });
+
+  const f = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://test");
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    requests.push({ method, path: url.pathname, query: Object.fromEntries(url.searchParams), body });
+    const hold = holds.get(method);
+    holds.delete(method);
+    const response = respond(url, method, body);
+    if (hold) await hold.released;
+    return response;
+  };
+
+  const respond = (url: URL, method: string, body: unknown): Response => {
+    if (method === "GET" && failing.has(url.pathname)) return json({ error: { code: "unavailable", message: "The server is busy." } }, 503);
+    if (url.pathname === "/api/models/profiles") return json({ items: profiles });
+    if (url.pathname === base && method === "GET") return json(current);
+    if (url.pathname === base && method === "PATCH") {
+      const expected = url.searchParams.get("ifUpdatedAt");
+      if (expected !== null && Number(expected) !== current.updatedAt) {
+        return json({ error: { code: "precondition_failed", message: "Someone else changed this policy since you opened it." } }, 412);
+      }
+      current = { ...current, ...(body as object), updatedAt: ++clock };
+      return json(current);
+    }
+    const route = extra[`${method} ${url.pathname}`];
+    if (route) {
+      const out = route(body);
+      return out instanceof Response ? out : json(out);
+    }
+    return json({ error: { code: "not_found", message: `No mock for ${method} ${url.pathname}` } }, 404);
+  };
+
+  return {
+    fetch: f as typeof fetch,
+    requests,
+    writes: () => requests.filter((r) => r.method !== "GET"),
+    get current() {
+      return current;
+    },
+    /** Another admin's save, straight to the store. */
+    saveElsewhere(change: Partial<ModelPolicy>) {
+      current = { ...current, ...change, updatedAt: ++clock };
+      return current;
+    },
+    hold(method: string) {
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      holds.set(method, { released, release });
+      return release;
+    },
+    /** Makes reads of `path` fail with 503 until called again with `false`. */
+    failReads(path: string, fail = true) {
+      if (fail) failing.add(path);
+      else failing.delete(path);
+    },
+  };
+}
