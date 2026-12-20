@@ -148,7 +148,7 @@ export interface FakeComputer extends ComputerCoordinator {
   heartbeats: number;
   leasesHeld: number;
   exec: (command: string) => Promise<ExecResult> | ExecResult;
-  files: Map<string, string>;
+  files: Map<string, Uint8Array>;
   acquireDelayMs: number;
 }
 
@@ -158,7 +158,7 @@ export function fakeCoordinator(): FakeComputer {
     heartbeats: 0,
     leasesHeld: 0,
     acquireDelayMs: 0,
-    files: new Map<string, string>(),
+    files: new Map<string, Uint8Array>(),
     exec: (command: string): ExecResult => ({ stdout: `ran: ${command}\n`, stderr: "", exitCode: 0, timedOut: false }),
     async acquire(botId: string, options: { holder: string }): Promise<ComputerHandle> {
       fake.log.push(`acquire ${botId} ${options.holder}`);
@@ -173,12 +173,12 @@ export function fakeCoordinator(): FakeComputer {
           return fake.exec(command);
         },
         writeFile: async (path, content) => {
-          fake.files.set(path, typeof content === "string" ? content : new TextDecoder().decode(content));
+          fake.files.set(path, Buffer.from(content));
         },
         readFile: async (path) => {
           const value = fake.files.get(path);
           if (value === undefined) throw new Error("The file does not exist.");
-          return new TextEncoder().encode(value);
+          return value;
         },
         heartbeat: async () => {
           fake.heartbeats++;

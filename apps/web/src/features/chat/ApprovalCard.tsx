@@ -14,6 +14,7 @@ const bodyKeys = ["body", "text", "message", "content", "prompt"];
 const hiddenKeys = new Set([...bodyKeys, "command"]);
 
 function describe(view: ToolView, botName: string, computerName?: string): { icon: ReactNode; title: string } {
+  if (view.kind === "image") return { icon: <Icon.File size={18} />, title: `${botName} wants to show an image in this chat` };
   if (view.kind === "command") return { icon: <Icon.Terminal size={18} />, title: `${botName} wants to run a command${computerName ? ` on ${computerName}` : ""}` };
   if (view.kind === "message-bot") return { icon: <Icon.Handoff size={18} />, title: `${botName} wants to message another bot` };
   if (/mail|email/i.test(view.name)) return { icon: <Icon.Mail size={18} />, title: `${botName} wants to send an email` };

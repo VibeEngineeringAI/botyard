@@ -210,6 +210,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {rows.map(({ message, author, turnLabel }) => (
               <Fragment key={message.id}>
               <MessageView
+                conversationId={conversation.id}
                 message={message}
                 author={author}
                 bots={bots}

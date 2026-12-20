@@ -13,6 +13,7 @@ import { botyardDataPart, isToolPart, toToolView, type ToolView } from "./tools.
 import type { ChatMessage, ChatPart, ResolvedAuthor } from "./types.ts";
 
 export interface MessageViewProps {
+  conversationId?: string;
   message: ChatMessage;
   author: ResolvedAuthor;
   bots: ReadonlyMap<string, Bot>;
@@ -145,13 +146,13 @@ export function SystemNote({ text, at }: { text: string; at?: number }) {
   );
 }
 
-function BotMessage({ message, bot, bots, computerName, streaming, turnLabel, showRole, onApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
+function BotMessage({ message, bot, bots, conversationId, computerName, streaming, turnLabel, showRole, onApproval, onTogglePin }: MessageViewProps & { bot: Bot | undefined }) {
   const name = bot?.name ?? "Bot";
   const model = answerModel(message.metadata, bot);
   const at = message.metadata?.createdAt;
   const origin = message.parts.find((part) => part.type === "data-botyard-stream-row");
   const detailRow = origin && "data" in origin && typeof origin.data === "string" ? origin.data : message.id;
-  const ctx: ToolContext = { bot, computerName, bots };
+  const ctx: ToolContext = { bot, computerName, bots, conversationId };
   const lastIndex = message.parts.length - 1;
   const lastPart = message.parts[lastIndex];
   let reasoningIndex = 0;

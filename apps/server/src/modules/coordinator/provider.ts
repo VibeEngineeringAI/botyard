@@ -20,6 +20,8 @@ export interface ComputerProvider {
   boot(spec: ComputerSpec, disk: string, signal: AbortSignal): Promise<Guest>;
 }
 
+/** Maximum bytes returned by one guest file read, including binary chat images. */
+export const guestFileLimit = 5 * 1024 * 1024;
 export const outputLimit = 256 * 1024;
 export const truncated = "\n[output truncated]";
 export async function deadline<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
