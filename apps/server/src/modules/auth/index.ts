@@ -89,6 +89,32 @@ function setupCode(): string {
 }
 const normalizeCode = (code: string) => code.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
+/**
+ * Browser single sign-on always ends on BOTYARD_PUBLIC_URL: the provider calls
+ * back there, the session cookie is set there, and the visitor lands on a page
+ * there. A web client served from any other address (a separate web host, or
+ * the Vite dev server while the public URL names the API) never gets that
+ * session, so say so at startup instead of letting the first sign-in find out.
+ */
+function warnAboutBrowserReturn(ctx: AppContext, settings: AuthSettings): void {
+  if (ctx.config.env.BOTYARD_PUBLIC_URL === undefined) {
+    ctx.log(
+      "auth",
+      `BOTYARD_PUBLIC_URL is not set, so single sign-on in a browser returns to ${settings.publicOrigin}. ` +
+        "Set it to the address people open Botyard at, and register <that address>/api/auth/oidc/callback at the provider.",
+    );
+  }
+  const others = [...settings.trustedOrigins].filter((origin) => origin !== settings.publicOrigin);
+  if (others.length) {
+    ctx.log(
+      "auth",
+      `Single sign-on in a browser returns only to ${settings.publicOrigin}. Pages opened from ${others.join(", ")} ` +
+        (settings.localLogin ? "can sign in with a password, or " : "cannot sign in, because passwords are off; ") +
+        "open Botyard at the public address to use single sign-on. The desktop and mobile apps are not affected.",
+    );
+  }
+}
+
 export function createAuthModule(options: AuthOptions = {}): ServerModule {
   return {
     name: "auth",
@@ -106,6 +132,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
       if (ctx.config.env.BOTYARD_LOCAL_LOGIN === "0" && !settings.oidc) {
         ctx.log("auth", "BOTYARD_LOCAL_LOGIN=0 is ignored because single sign-on is not configured.");
       }
+      if (settings.oidc) warnAboutBrowserReturn(ctx, settings);
       await ensureFirstAdmin(ctx, cost, options.onSetupCode);
 
       async function signIn(c: Context, user: User, method: Session["method"]): Promise<LoginResult> {

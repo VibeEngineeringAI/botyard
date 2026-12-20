@@ -6,11 +6,13 @@ import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { onDeepLink, parseAuthDeepLink } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { onSignedOut } from "../../lib/session.ts";
+import { clearSsoFlow } from "../../lib/sso.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { ErrorState, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout } from "./AuthLayout.tsx";
 import { ServerAddress } from "./ServerAddress.tsx";
 import { clearDrafts, dropSessionData } from "./session.ts";
+import { ssoFailureSearch } from "./ssoReturn.ts";
 
 /** Screens that work without a session. Everything else is behind the gate. */
 export function isPublicPath(pathname: string): boolean {
@@ -43,7 +45,11 @@ function useSessionEnd() {
         const hadUser = client.getQueryData<PublicUser>(qk.auth.me) !== undefined;
         const search =
           reason === "signed-out" ? { reason } : { redirect: location.href, reason: hadUser ? ("expired" as const) : undefined };
-        if (reason === "signed-out") clearDrafts();
+        if (reason === "signed-out") {
+          clearDrafts();
+          // A sign-on started before signing out must not finish, or return to its page, afterwards.
+          clearSsoFlow();
+        }
         // Leave first so nothing still mounted refetches with no session, then drop the session's cached answers.
         void router.navigate({ to: "/sign-in", search, replace: true }).then(() => dropSessionData(client));
       }),
@@ -64,7 +70,11 @@ function useAuthDeepLinks() {
         const link = parseAuthDeepLink(url);
         if (!link) return;
         if ("code" in link) void router.navigate({ to: "/auth", search: { code: link.code }, replace: true });
-        else void router.navigate({ to: "/sign-in", search: { authError: link.authError }, replace: true });
+        else {
+          const search = ssoFailureSearch(link.authError, router.state.location);
+          clearSsoFlow();
+          void router.navigate({ to: "/sign-in", search, replace: true });
+        }
       }),
     [router],
   );

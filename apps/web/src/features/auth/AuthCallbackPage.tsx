@@ -9,6 +9,7 @@ import { clearSsoFlow, hasPendingSsoFlow, parseAuthError, takeSsoFlow } from "..
 import { Button, ListSkeleton } from "../../ui/index.ts";
 import { AuthLayout, FormNotice } from "./AuthLayout.tsx";
 import { clearDrafts, completeSignIn, dropSessionData, signInError } from "./session.ts";
+import { ssoFailureSearch } from "./ssoReturn.ts";
 
 export const NOT_STARTED_HERE = "This sign-in link was not started from this device.";
 
@@ -60,6 +61,8 @@ export function AuthCallbackPage() {
   const authError = parseAuthError(search.authError);
   const client = useQueryClient();
   const router = useRouter();
+  // Read once, before the effect below forgets the flow (it can run twice).
+  const [failure] = useState(() => (authError ? ssoFailureSearch(authError) : undefined));
   const [step, setStep] = useState<Step>(() => {
     if (authError) return { kind: "checking" };
     if (!code) return { kind: "error", message: "This sign-in link is missing its code. Sign in again." };
@@ -67,12 +70,12 @@ export function AuthCallbackPage() {
     return { kind: "checking" };
   });
 
-  // A failed sign-in is shown on the sign-in screen.
+  // A failed sign-in is shown on the sign-in screen, which keeps the page the flow was started for.
   useEffect(() => {
-    if (!authError) return;
+    if (!failure) return;
     clearSsoFlow();
-    void router.navigate({ to: "/sign-in", search: { authError }, replace: true });
-  }, [authError, router]);
+    void router.navigate({ to: "/sign-in", search: failure, replace: true });
+  }, [failure, router]);
 
   // A link that was not started here: drop the code from the address so it is not traded on a reload either.
   useEffect(() => {

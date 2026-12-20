@@ -3,6 +3,7 @@ import { Navigate, useRouter, useSearch } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import type { AuthConfig } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
+import { credentialMode } from "../../lib/connection.ts";
 import { AUTH_DEEP_LINK, nativeShell, openInSystemBrowser } from "../../lib/native.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { safeRedirect } from "../../lib/session.ts";
@@ -40,6 +41,17 @@ export function parseSignInSearch(search: Record<string, unknown>): SignInSearch
   if (search.reason === "expired" || search.reason === "signed-out") out.reason = search.reason;
   if (authError) out.authError = authError;
   return out;
+}
+
+/**
+ * How this device can use single sign-on. The apps hand it to the system
+ * browser and trade a one-time code. A browser can only use the session cookie
+ * the server sets on its own address, so a page that talks to an API on another
+ * origin (bearer mode) would end up on the API's address, still signed out here.
+ */
+export function ssoRoute(): "app" | "browser" | "unavailable" {
+  if (nativeShell()) return "app";
+  return credentialMode() === "cookie" ? "browser" : "unavailable";
 }
 
 export function useAuthConfig() {
@@ -104,10 +116,11 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
     login.mutate({ email, password }, { onSettled: () => passwordInput && (passwordInput.value = "") });
   };
 
+  const route = ssoRoute();
   const startSso = async () => {
     setError(null);
-    const shell = nativeShell();
-    if (shell) {
+    if (route === "unavailable") return;
+    if (route === "app") {
       // Leave the WebView: the identity provider runs in the system browser and returns with botyard://auth?code=…
       // The code can only be traded with the verifier kept here (lib/sso.ts).
       try {
@@ -126,6 +139,9 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
     setWaitingForBrowser(false);
   };
 
+  const ssoHere = config.oidc.enabled && route !== "unavailable";
+  const ssoElsewhere = config.oidc.enabled && route === "unavailable";
+  const ssoName = config.oidc.name || "single sign-on";
   const nothingEnabled = !config.local.enabled && !config.oidc.enabled;
   return (
     <AuthLayout
@@ -137,11 +153,18 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
       {reason === "signed-out" && <FormNotice tone="info">You're signed out.</FormNotice>}
       {error && <FormNotice tone="error">{error}</FormNotice>}
       {nothingEnabled && <FormNotice tone="error">This server has no way to sign in turned on. Ask whoever runs it to enable passwords or single sign-on.</FormNotice>}
+      {ssoElsewhere && (
+        <FormNotice tone={config.local.enabled ? "info" : "error"}>
+          {config.local.enabled
+            ? `Signing in with ${ssoName} only works when Botyard is opened from the server's own address. Here, sign in with your email and password.`
+            : `Signing in with ${ssoName} only works when Botyard is opened from the server's own address, and this server has passwords turned off. Open Botyard from the server's address, or use the desktop or mobile app.`}
+        </FormNotice>
+      )}
 
-      {config.oidc.enabled && (
+      {ssoHere && (
         <div className="flex flex-col gap-2">
           <Button variant={config.local.enabled ? "secondary" : "primary"} className="w-full" onClick={() => void startSso()} disabled={waitingForBrowser}>
-            Continue with {config.oidc.name || "single sign-on"}
+            Continue with {ssoName}
           </Button>
           {waitingForBrowser && (
             <p role="status" className="m-0 text-center text-[13px] text-subtle">
@@ -154,7 +177,7 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
         </div>
       )}
 
-      {config.oidc.enabled && config.local.enabled && (
+      {ssoHere && config.local.enabled && (
         <div className="flex items-center gap-3 text-[12px] text-subtle" aria-hidden="true">
           <span className="h-px flex-1 bg-line" />
           or
