@@ -6,6 +6,7 @@ import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
 import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
 import { checkFrequency, describeCron, MIN_INTERVAL_MS, nextTime, schedule } from "./cron.ts";
+import { fingerprint, IDEMPOTENCY_TTL_MS, IdempotencyKey, idempotencyKeyOf, idempotencySk } from "./idempotency.ts";
 import { createRuns, getRoutine } from "./runs.ts";
 
 /**
@@ -195,6 +196,17 @@ function routineLimit(env: Record<string, string | undefined>): number {
  */
 const quotaKey = (userId: string) => `routinequota#${userId}`;
 
+/**
+ * Remembers which routine a create with an idempotency key made, written in
+ * the same transaction as the routine. Not under `routine#`, so listings of
+ * routines never see it.
+ */
+type CreateRecord = { routineId: string; requestSha256: string };
+const createRecordKey = (userId: string, key: string) => idempotencySk("routinecreate", userId, key);
+
+/** The create body: a routine, and optionally the idempotency key for browsers that cannot send the header. */
+const CreateBody = RoutineInput.extend({ idempotencyKey: IdempotencyKey.optional() });
+
 const routines: ServerModule = {
   name: "routines",
   setup(app, ctx) {
@@ -219,11 +231,31 @@ const routines: ServerModule = {
       return c.json(describeCron(input.cron, input.timezone, ctx.now()));
     });
     app.post("/api/routines", async (c) => {
-      const input = await readJson(c, RoutineInput);
+      const { idempotencyKey: bodyKey, ...input } = await readJson(c, CreateBody);
       const userId = viewerOf(c).userId;
+      const enabled = input.enabled ?? true;
+      // A retry after a lost response, sent with the same key, gets the routine the first request made.
+      // Without a key every request is a new routine, so two identical routines can still be made on purpose.
+      const key = idempotencyKeyOf(c, bodyKey);
+      const record = key === undefined ? undefined : { sk: createRecordKey(userId, key), requestSha256: fingerprint({ ...input, enabled }) };
+      /** The answer to a retry: the routine this key already made, or undefined if it made none. */
+      const replay = async () => {
+        if (!record) return undefined;
+        const earlier = await ctx.docs.get<CreateRecord>(keys.workspace, record.sk);
+        if (!earlier) return undefined;
+        if (earlier.data.requestSha256 !== record.requestSha256) {
+          throw new HttpError(409, "idempotency_key_conflict", "This idempotency key was already used to create a different routine.");
+        }
+        const created = await ctx.docs.get<Routine>(keys.workspace, keys.routine(earlier.data.routineId));
+        if (!created) throw new HttpError(409, "idempotency_key_used", "The routine this request created has since been deleted.");
+        c.header("Idempotent-Replayed", "true");
+        return c.json(created.data, 201);
+      };
       for (let attempt = 0; ; attempt++) {
+        const replayed = await replay();
+        if (replayed) return replayed;
         const now = ctx.now();
-        const { routine, botCheck } = await validate(ctx, { ...input, enabled: input.enabled ?? true, id: newId("rtn", now), createdBy: userId, createdAt: now, updatedAt: now });
+        const { routine, botCheck } = await validate(ctx, { ...input, enabled, id: newId("rtn", now), createdBy: userId, createdAt: now, updatedAt: now });
         const quota = await ctx.docs.get(keys.workspace, quotaKey(userId));
         const owned = (await list(ctx)).filter((doc) => doc.data.createdBy === userId).length;
         if (owned >= maxPerPerson) {
@@ -234,10 +266,22 @@ const routines: ServerModule = {
             botCheck,
             { type: "put", sk: keys.routine(routine.id), data: routine, condition: "absent" },
             { type: "put", sk: quotaKey(userId), data: { at: now }, condition: quota ? { version: quota.version } : "absent", expiresAt: now + 3_600_000 },
+            ...(record
+              ? [{
+                type: "put" as const, sk: record.sk, condition: "absent" as const, expiresAt: now + IDEMPOTENCY_TTL_MS,
+                data: { routineId: routine.id, requestSha256: record.requestSha256 } satisfies CreateRecord,
+              }]
+              : []),
           ]);
         } catch (error) {
-          // Another create by the same person (or a change to the bot) got in first: count again.
+          // Another create by the same person (perhaps this very request, sent twice at once), or
+          // a change to the bot, got in first: look for the key's record and count again.
           if (error instanceof ConditionFailedError && attempt < 5) continue;
+          // Out of attempts, but the request that beat this one may have been this very one.
+          if (error instanceof ConditionFailedError) {
+            const replayed = await replay();
+            if (replayed) return replayed;
+          }
           throw error;
         }
         changed(routine.id);

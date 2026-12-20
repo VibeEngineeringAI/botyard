@@ -11,6 +11,7 @@ import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
 import { CronField, type CronValidity } from "./CronField.tsx";
+import { createKeys, createRoutine } from "./createRoutine.ts";
 import { browserTimeZone } from "./model.ts";
 import { OthersItemNote, useOwnership } from "./ownership.tsx";
 import { RunHistory } from "./RunHistory.tsx";
@@ -138,9 +139,16 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
 
+  // One idempotency key per new-routine form, so a retry after a lost answer cannot make a second routine.
+  // It lives and dies with this form: discarding the draft and leaving drops it with the draft.
+  const [createKey] = useState(createKeys);
   const save = useMutation({
-    mutationFn: (input: RoutineInput) => {
-      if (!routine) return api.routines.create(input);
+    // Sent now or failed now, never queued: a save paused while offline would replay on reconnect over
+    // edits made since, or after the author discarded the draft and left.
+    networkMode: "always",
+    mutationFn: (sent: RoutineDraft) => {
+      const input = toInput(sent);
+      if (!routine) return createRoutine(input, createKey.keyFor(input));
       const { prompt, ...rest } = input;
       return api.routines.update(routine.id, promptHidden ? rest : { ...rest, prompt });
     },
@@ -152,13 +160,9 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
         const d = draftFrom(saved);
         setBase(d);
         setDraft(d);
-        toast.success("Routine saved.");
-      } else {
-        toast.success("Routine created.");
-        leaving.current = true;
-        void navigate({ to: "/routines/$routineId", params: { routineId: saved.id } });
       }
     },
+    onError: (error, sent) => createKey.failed(error, toInput(sent)),
   });
   const run = useMutation({
     mutationFn: () => api.routines.run(routine!.id),
@@ -182,7 +186,21 @@ export function RoutineEditor({ routine }: { routine?: Routine }) {
 
   const submit = () => {
     setShowErrors(true);
-    if (Object.keys(errors).length === 0) save.mutate(toInput(draft));
+    if (Object.keys(errors).length === 0) {
+      // Per-call callbacks: TanStack drops them once this editor has unmounted, so a save that answers after
+      // the author left neither toasts nor pulls them back to the routine.
+      save.mutate(draft, {
+        onSuccess: (saved) => {
+          if (routine) {
+            toast.success("Routine saved.");
+            return;
+          }
+          toast.success("Routine created.");
+          leaving.current = true;
+          void navigate({ to: "/routines/$routineId", params: { routineId: saved.id } });
+        },
+      });
+    }
   };
   const bot = byId.get(draft.botId);
   const endpoints = webhooks.data?.items ?? [];
