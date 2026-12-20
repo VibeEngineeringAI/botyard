@@ -6,14 +6,14 @@
  * Routes: see `[marketplace]` in packages/core/src/api.ts, plus
  *   POST /api/marketplace/refresh -> { registries: RegistryReport[] }   (re-fetches BOTYARD_REGISTRIES)
  */
-import { InstallInput, MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary } from "@botyard/core";
+import { MarketplaceItemType, keys, type Bot, type Install, type MarketplaceItem, type MarketplaceItemDetail, type MarketplaceItemSummary } from "@botyard/core";
 import { HttpError, notFound, type ServerModule } from "../../context.ts";
 import { viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { CapabilityCache } from "./capabilities.ts";
 import { Catalog, DEFAULT_CATALOG_DIR, loadBuiltinCatalog } from "./catalog.ts";
 import { AuthoredAssignments, isAuthored, readAuthored, type AuthoredInstall } from "./authored.ts";
-import { effectiveBots, InstallService, toPublic } from "./installs.ts";
+import { effectiveBots, InstallRequest, InstallService, toPublic } from "./installs.ts";
 import { parseRegistryList, refreshRegistries, type RegistryReport } from "./registries.ts";
 import { ToolServerGuard, type Resolve } from "./toolservers.ts";
 
@@ -37,6 +37,9 @@ export interface MarketplaceOptions {
   /** Resolves a registry tool server's host name. Default: the system resolver. */
   resolve?: Resolve;
 }
+
+/** The parts of an installed snapshot the install form needs. */
+export type InstalledManifest = Pick<MarketplaceItem, "version" | "secrets" | "bundle" | "mcp">;
 
 function summarize(item: MarketplaceItem, installedOn: MarketplaceItemSummary["installedOn"]): MarketplaceItemSummary {
   const { id, type, name, publisher, description, version, categories, icon, source } = item;
@@ -145,8 +148,18 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       app.get("/api/marketplace/items/:id", async (c) => {
         const item = await catalog.get(c.req.param("id"));
         if (!item) throw notFound("Marketplace item");
-        const install = (await ctx.docs.get<Install>(keys.workspace, keys.install(item.id)))?.data;
-        const detail: MarketplaceItemDetail = install ? { ...item, install: await publicInstall(install) } : item;
+        const install = (await ctx.docs.get<AuthoredInstall>(keys.workspace, keys.install(item.id)))?.data;
+        if (!install) return c.json(item satisfies MarketplaceItemDetail);
+        // What the install was made from: saving keeps it until the person asks for the catalog's version.
+        // Not in the core MarketplaceItemDetail yet (contract request). Omitted when the snapshot cannot be read.
+        const manifest = isAuthored(install) ? null : await installs.installedManifest(install);
+        const installed = manifest && {
+          version: manifest.version,
+          secrets: manifest.secrets,
+          ...(manifest.bundle ? { bundle: manifest.bundle } : {}),
+          ...(manifest.mcp ? { mcp: manifest.mcp } : {}),
+        };
+        const detail: MarketplaceItemDetail & { installed?: InstalledManifest } = { ...item, install: await publicInstall(install), ...(installed ? { installed } : {}) };
         return c.json(detail);
       });
 
@@ -164,7 +177,7 @@ export function createMarketplaceModule(options: MarketplaceOptions = {}): Serve
       });
 
       app.put("/api/installs/:itemId", async (c) => {
-        const input = await readJson(c, InstallInput);
+        const input = await readJson(c, InstallRequest);
         const install = await installs.put(c.req.param("itemId"), input, viewerOf(c));
         return c.json(await publicInstall(install));
       });

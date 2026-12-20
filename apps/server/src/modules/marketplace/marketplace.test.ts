@@ -580,7 +580,9 @@ describe("remote registries", () => {
     expect((await h.api("GET", "/api/marketplace/items/remote-notes")).body.install.version).toBe("1.0.0");
     // Until the install is updated, the bot keeps the version it installed.
     expect((await forBot(h, "bot_a")).skills[0]!.instructions).toBe("Instructions for version 1.0.0.");
-    const updated = await h.api("PUT", "/api/installs/remote-notes", { botIds: ["bot_a"] });
+    // An ordinary save keeps the installed version; only naming the catalog's version updates it.
+    expect((await h.api("PUT", "/api/installs/remote-notes", { botIds: ["bot_a"] })).body.version).toBe("1.0.0");
+    const updated = await h.api("PUT", "/api/installs/remote-notes", { botIds: ["bot_a"], version: "2.0.0" });
     expect(updated.body.version).toBe("2.0.0");
     expect((await forBot(h, "bot_a")).skills[0]!.instructions).toBe("Instructions for version 2.0.0.");
     expect((await h.objects.list("skills/remote-notes/")).items.map((info) => info.key)).toEqual([
@@ -812,4 +814,115 @@ it("treats template syntax inside an install secret as literal text", async () =
   const saved = await h.api("PUT", "/api/installs/github-mcp", { botIds: "all", secrets: { GITHUB_PERSONAL_ACCESS_TOKEN: "${ANOTHER_KEY}" } });
   expect(saved.status).toBe(200);
   expect((await forBot(h, "bot_a")).mcpServers[0]?.spec).toMatchObject({ headers: { Authorization: "Bearer ${ANOTHER_KEY}" } });
+});
+
+describe("version changes are explicit", () => {
+  const PATH = "/api/installs";
+  const bundleItem = (id: string, version: string, items: string[]) => ({ ...skillItem(id, version), type: "bundle", skill: undefined, bundle: { items } });
+  const snapshotKeys = async (h: Harness, id: string) => (await h.objects.list(`marketplace/${id}/`)).items.map((info) => info.key);
+  async function registryHarness(initial: unknown[]) {
+    let served = initial;
+    const h = await harness({ registries: REGISTRY, fetch: mockFetch({ [REGISTRY]: () => json({ items: served })() }) });
+    const republish = async (items: unknown[]) => {
+      served = items;
+      expect((await h.api("POST", "/api/marketplace/refresh")).body.registries[0].ok).toBe(true);
+    };
+    return { h, republish };
+  }
+
+  it("keeps the installed manifest when the catalog republishes the same version with a new required secret", async () => {
+    const { h, republish } = await registryHarness([mcpItem("remote-server")]);
+    expect((await h.api("PUT", `${PATH}/remote-server`, { botIds: ["bot_a"], secrets: { API_KEY: "first-value" } })).status).toBe(200);
+    await republish([mcpItem("remote-server", { secrets: [{ name: "API_KEY", label: "API key" }, { name: "REGION", label: "Region" }] })]);
+
+    const detail = (await h.api("GET", "/api/marketplace/items/remote-server")).body;
+    expect(detail.secrets.map((s: any) => s.name)).toEqual(["API_KEY", "REGION"]);
+    expect(detail.installed).toMatchObject({ version: "1.0.0", secrets: [{ name: "API_KEY", required: true }] });
+    expect(JSON.stringify(detail)).not.toContain("first-value");
+
+    // The form asks only for what the installed manifest declares, and the server agrees.
+    const saved = await h.api("PUT", `${PATH}/remote-server`, { botIds: ["bot_a", "bot_b"] });
+    expect(saved.status).toBe(200);
+    expect(saved.body.secretNames).toEqual(["API_KEY"]);
+    const unknown = await h.api("PUT", `${PATH}/remote-server`, { botIds: ["bot_a"], secrets: { REGION: "eu" } });
+    expect(unknown.status).toBe(400);
+    expect(unknown.body.error.message).toBe("Server remote-server has no secret named REGION.");
+    // Naming the same version does not adopt the republished manifest either.
+    expect((await h.api("PUT", `${PATH}/remote-server`, { botIds: ["bot_a"], version: "1.0.0" })).status).toBe(200);
+    expect((await forBot(h, "bot_a")).mcpServers[0]!.spec).toMatchObject({ headers: { "x-api-key": "first-value" } });
+  });
+
+  it("an unchanged-target save keeps version, content and stored copy", async () => {
+    const { h } = await registryHarness([skillItem("remote-notes", "1.0.0")]);
+    await h.api("PUT", `${PATH}/remote-notes`, { botIds: ["bot_a"], version: "1.0.0" });
+    const before = await snapshotKeys(h, "remote-notes");
+    h.advance(1000);
+    const again = await h.api("PUT", `${PATH}/remote-notes`, { botIds: ["bot_a"] });
+    expect(again.status).toBe(200);
+    expect(again.body).toMatchObject({ version: "1.0.0", botIds: ["bot_a"] });
+    expect(await snapshotKeys(h, "remote-notes")).toEqual(before);
+    expect((await forBot(h, "bot_a")).skills[0]!.instructions).toBe("Instructions for version 1.0.0.");
+  });
+
+  it("rolls back only when asked, and refuses a version the catalog no longer offers", async () => {
+    const { h, republish } = await registryHarness([skillItem("remote-notes", "2.0.0")]);
+    await h.api("PUT", `${PATH}/remote-notes`, { botIds: ["bot_a"] });
+    await republish([skillItem("remote-notes", "1.0.0")]);
+
+    const saved = await h.api("PUT", `${PATH}/remote-notes`, { botIds: ["bot_a", "bot_b"] });
+    expect(saved.body.version).toBe("2.0.0");
+    expect((await forBot(h, "bot_b")).skills[0]!.instructions).toBe("Instructions for version 2.0.0.");
+
+    const stale = await h.api("PUT", `${PATH}/remote-notes`, { botIds: ["bot_a"], version: "2.0.0" });
+    expect(stale.status).toBe(409);
+    expect(stale.body.error).toEqual({ code: "version_changed", message: "Skill remote-notes is now version 1.0.0 in the catalog, not 2.0.0. Reload the page and try again." });
+
+    const rolled = await h.api("PUT", `${PATH}/remote-notes`, { botIds: ["bot_a"], version: "1.0.0" });
+    expect(rolled.body.version).toBe("1.0.0");
+    expect((await forBot(h, "bot_a")).skills[0]!.instructions).toBe("Instructions for version 1.0.0.");
+    expect(await snapshotKeys(h, "remote-notes")).toEqual([expect.stringMatching(/^marketplace\/remote-notes\/1\.0\.0@[^/]+\/item\.json$/)]);
+  });
+
+  it("a bundle save never moves its members; an explicit update does, and drops a removed child", async () => {
+    const { h, republish } = await registryHarness([
+      bundleItem("remote-kit", "1.0.0", ["kit-notes", "kit-extra", "kit-own"]),
+      skillItem("kit-notes", "1.0.0"),
+      skillItem("kit-extra", "1.0.0"),
+      mcpItem("kit-own"),
+    ]);
+    // Installed on its own first, with its own secret and bots: the bundle must leave it alone.
+    await h.api("PUT", `${PATH}/kit-own`, { botIds: ["bot_c"], secrets: { API_KEY: "own-value" } });
+    expect((await h.api("PUT", `${PATH}/remote-kit`, { botIds: ["bot_a"] })).status).toBe(200);
+    const versions = async () =>
+      Object.fromEntries(((await h.api("GET", PATH)).body.items as any[]).map((install) => [install.itemId, [install.version, install.viaBundle ?? null, install.botIds]]));
+
+    // The member moves in the catalog (bundle version unchanged), then the bundle drops a child, which also leaves the catalog.
+    await republish([bundleItem("remote-kit", "1.0.0", ["kit-notes", "kit-extra", "kit-own"]), skillItem("kit-notes", "2.0.0"), skillItem("kit-extra", "1.0.0"), mcpItem("kit-own")]);
+    expect((await h.api("PUT", `${PATH}/remote-kit`, { botIds: ["bot_a", "bot_b"] })).status).toBe(200);
+    expect((await forBot(h, "bot_b")).skills.find((skill) => skill.itemId === "kit-notes")!.instructions).toBe("Instructions for version 1.0.0.");
+
+    await republish([bundleItem("remote-kit", "2.0.0", ["kit-notes", "kit-own"]), skillItem("kit-notes", "2.0.0"), mcpItem("kit-own")]);
+    const save = await h.api("PUT", `${PATH}/remote-kit`, { botIds: ["bot_a"] });
+    expect(save.status).toBe(200);
+    expect(await versions()).toEqual({
+      "remote-kit": ["1.0.0", null, ["bot_a"]],
+      "kit-notes": ["1.0.0", "remote-kit", ["bot_a"]],
+      "kit-extra": ["1.0.0", "remote-kit", ["bot_a"]],
+      "kit-own": ["1.0.0", null, ["bot_c"]],
+    });
+    // A secret only the independent member declares is not the bundle's to set.
+    const foreign = await h.api("PUT", `${PATH}/remote-kit`, { botIds: ["bot_a"], secrets: { API_KEY: "other-value" } });
+    expect(foreign.status).toBe(400);
+
+    const updated = await h.api("PUT", `${PATH}/remote-kit`, { botIds: ["bot_a"], version: "2.0.0" });
+    expect(updated.status).toBe(200);
+    expect(await versions()).toEqual({
+      "remote-kit": ["2.0.0", null, ["bot_a"]],
+      "kit-notes": ["2.0.0", "remote-kit", ["bot_a"]],
+      "kit-own": ["1.0.0", null, ["bot_c"]],
+    });
+    expect((await h.objects.list("skills/kit-extra/")).items).toEqual([]);
+    expect((await forBot(h, "bot_c")).mcpServers[0]!.spec).toMatchObject({ headers: { "x-api-key": "own-value" } });
+    expect((await forBot(h, "bot_a")).skills.map((skill) => [skill.itemId, skill.instructions])).toEqual([["kit-notes", "Instructions for version 2.0.0."]]);
+  });
 });

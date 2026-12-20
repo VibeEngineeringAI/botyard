@@ -44,6 +44,34 @@ function renderBrowse(search: BrowseSearch = {}) {
 }
 
 describe("BrowsePage", () => {
+  it("lists a newer numeric pre-release under Updates, but not an older one or the same stable", async () => {
+    fakeServer(
+      on("GET", "/api/marketplace/items", () => ({
+        body: {
+          items: [
+            summary({ id: "beta", name: "Beta thing", version: "2.0.0-beta.10", installedOn: "all" }),
+            summary({ id: "older", name: "Older thing", version: "2.0.0-beta.1", installedOn: "all" }),
+            summary({ id: "stable", name: "Stable thing", version: "1.2.0", installedOn: "all" }),
+          ],
+        },
+      })),
+      on("GET", "/api/installs", () => ({
+        body: {
+          items: [
+            install({ itemId: "beta", version: "2.0.0-beta.2" }),
+            install({ itemId: "older", version: "2.0.0-beta.2" }),
+            install({ itemId: "stable", version: "1.2" }),
+          ],
+        },
+      })),
+    );
+    renderBrowse({ tab: "updates" });
+    const grid = await screen.findByRole("list", { name: "Marketplace items" });
+    await waitFor(() => expect(within(grid).getAllByRole("article")).toHaveLength(1));
+    expect(within(grid).getByText("Beta thing")).toBeTruthy();
+    expect(within(grid).getByText("Update available")).toBeTruthy();
+  });
+
   it("shows cards with install state, type, and a marker on third-party items", async () => {
     const server = serve();
     renderBrowse();

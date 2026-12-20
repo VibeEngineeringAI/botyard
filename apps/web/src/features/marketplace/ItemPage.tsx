@@ -1,12 +1,12 @@
 import { Link } from "@tanstack/react-router";
 import { useState, type ReactNode } from "react";
-import type { MarketplaceItemDetail, McpSpec } from "@botyard/core";
+import type { McpSpec } from "@botyard/core";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { Button, Card, CodeBlock, Drawer, EmptyState, ErrorState, Icon, SectionLabel, Skeleton } from "../../ui/index.ts";
-import { useBotList, useMarketplaceItem, useMarketplaceItemsById, useMediaQuery } from "./hooks.ts";
+import { useBotList, useBundleMembers, useMarketplaceItem, useMarketplaceItemsById, useMediaQuery } from "./hooks.ts";
 import { InstallPanel } from "./InstallPanel.tsx";
-import { BOT_SOURCE, hasUpdate, installedLabel, isRemote, typeLabel } from "./logic.ts";
+import { BOT_SOURCE, installedLabel, isRemote, typeLabel, versionChange, type ItemDetail, type MemberState } from "./logic.ts";
 import { InstalledLine, ItemIcon, SourceMarker, TypeBadge } from "./parts.tsx";
 import { Readme } from "./Readme.tsx";
 
@@ -21,9 +21,9 @@ const plural = { skill: "Skills", mcp: "MCP servers", bundle: "Bundles" } as con
 export function ItemPage({ itemId, openInstall = false }: { itemId: string; openInstall?: boolean }) {
   const query = useMarketplaceItem(itemId);
   const item = query.data;
-  const memberIds = item?.type === "bundle" ? (item.bundle?.items ?? []) : [];
-  const memberQueries = useMarketplaceItemsById(memberIds);
-  const members = memberQueries.every((q) => q.data) ? memberQueries.map((q) => q.data!) : undefined;
+  // The catalog's members and the installed bundle's, so the form can show either version without loading again.
+  const memberIds = item?.type === "bundle" ? [...new Set([...(item.bundle?.items ?? []), ...(item.installed?.bundle?.items ?? [])])] : [];
+  const members = useBundleMembers(memberIds);
   const viaBundle = useMarketplaceItemsById(item?.install?.viaBundle ? [item.install.viaBundle] : [])[0]?.data;
   const bots = useBotList();
   const desktop = useMediaQuery("(min-width: 900px)");
@@ -109,7 +109,7 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
         {crumbs}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <ItemBody item={item} members={members} membersError={memberQueries.find((q) => q.error)?.error} />
+          <ItemBody item={item} members={members} />
           {/* Narrow screens: a bar that opens the install sheet. */}
           <div className="sticky bottom-0 flex items-center gap-3 border-t border-line bg-surface px-4 py-3 wide:hidden">
             <div className="min-w-0 flex-1 text-[13px]">
@@ -118,7 +118,7 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
               ) : (
                 <span className="text-subtle">Not installed</span>
               )}
-              {hasUpdate(item.version, item.install) && <span className="block text-[12px] text-accent">v{item.version} available</span>}
+              {versionChange(item) && <span className="block text-[12px] text-accent">{versionChange(item) === "update" ? `v${item.version} available` : `Catalog has v${item.version}`}</span>}
             </div>
             <Button variant={item.install ? "secondary" : "primary"} onClick={() => setSheet(true)}>
               {item.install ? "Manage" : item.type === "bundle" ? "Install bundle" : "Install"}
@@ -141,7 +141,7 @@ export function ItemPage({ itemId, openInstall = false }: { itemId: string; open
   );
 }
 
-function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail; members?: MarketplaceItemDetail[]; membersError?: unknown }) {
+function ItemBody({ item, members }: { item: ItemDetail; members: MemberState }) {
   return (
     <div className="flex w-full max-w-[880px] flex-col gap-5 p-4 shell:p-6">
       <header className="flex flex-wrap items-start gap-4">
@@ -216,15 +216,19 @@ function ItemBody({ item, members, membersError }: { item: MarketplaceItemDetail
       {item.type === "mcp" && item.mcp && <McpDetails spec={item.mcp} item={item} />}
       {item.type === "bundle" && (
         <Section title={`Includes · ${item.bundle?.items.length ?? 0}`}>
-          {membersError ? (
-            <p role="alert" className="m-0 text-[13px] text-danger">
-              {errorMessage(membersError)}
-            </p>
-          ) : !members ? (
+          {members.status === "error" ? (
+            <ErrorState title="Couldn't load the bundle's items" message={errorMessage(members.error)} onRetry={members.retry} className="py-4" />
+          ) : members.status === "pending" ? (
             <Skeleton className="h-20 w-full rounded-panel" />
           ) : (
             <ul className="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(min(240px,100%),1fr))] gap-3 p-0">
-              {members.map((m) => (
+              {(item.bundle?.items ?? []).filter((id) => members.missing.includes(id)).map((id) => (
+                <li key={id} className="flex h-full flex-col gap-0.5 rounded-panel border border-line bg-surface p-3 text-[13px]">
+                  <span className="truncate font-mono">{id}</span>
+                  <span className="text-[12px] text-danger">No longer in the catalog</span>
+                </li>
+              ))}
+              {(item.bundle?.items ?? []).flatMap((id) => members.byId.get(id) ?? []).map((m) => (
                 <li key={m.id}>
                   <Link
                     to="/marketplace/$itemId"
@@ -292,7 +296,7 @@ function SkillFiles({ files }: { files: { path: string; content: string }[] }) {
   );
 }
 
-function McpDetails({ spec, item }: { spec: McpSpec; item: MarketplaceItemDetail }) {
+function McpDetails({ spec, item }: { spec: McpSpec; item: ItemDetail }) {
   const rows: [string, ReactNode][] =
     spec.transport === "http"
       ? [

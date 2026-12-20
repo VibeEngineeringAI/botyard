@@ -16,7 +16,8 @@
  * versions are removed after it; a crash in between leaves only unreferenced
  * objects in the interrupted operation's private prefix.
  */
-import { ConditionFailedError, MAX_TRANSACT_OPS, keys, mayManage, newId, type Bot, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
+import { z } from "zod";
+import { ConditionFailedError, InstallInput, MAX_TRANSACT_OPS, keys, mayManage, newId, type Bot, type Doc, type Install, type MarketplaceItem, type PublicInstall, type TransactOp, type Viewer } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
 import { AuthoredAssignments, assignerOf, BOT_SKILL_SOURCE, isAuthored, REVISION_KEY, type AuthoredInstall } from "./authored.ts";
@@ -26,6 +27,13 @@ import type { ToolServerGuard } from "./toolservers.ts";
 import { expandSpec } from "./validate.ts";
 
 export type BotList = "all" | string[];
+
+/**
+ * PUT /api/installs/:itemId body. `version` is not in the core InstallInput yet (contract request): when set it must
+ * equal the catalog's current version, and it is the only way an existing install changes version.
+ */
+export const InstallRequest = InstallInput.extend({ version: z.string().min(1).max(64).optional() });
+export type InstallRequest = z.infer<typeof InstallRequest>;
 
 const MAX_BOTS_PER_INSTALL = 200;
 
@@ -129,38 +137,67 @@ export class InstallService {
    * take a bot they manage off someone else's install, which changes nothing else
    * about it.
    */
-  async put(itemId: string, input: { botIds: BotList; secrets?: Record<string, string> | undefined }, viewer: Viewer): Promise<Install> {
+  async put(itemId: string, input: InstallRequest, viewer: Viewer): Promise<Install> {
     const listed = await this.catalog.get(itemId);
     if (!listed) throw notFound("Marketplace item");
     if (listed.source === BOT_SKILL_SOURCE) return this.putAuthored(itemId, listed.name, input, viewer);
+    // The form was built from what the person saw; a catalog that moved since then would install something else.
+    if (input.version !== undefined && input.version !== listed.version) {
+      throw new HttpError(409, "version_changed", `${listed.name} is now version ${listed.version} in the catalog, not ${input.version}. Reload the page and try again.`);
+    }
     const botIds: BotList = input.botIds === "all" ? "all" : [...new Set(input.botIds)].sort();
     if (botIds !== "all" && botIds.length > MAX_BOTS_PER_INSTALL) {
       throw new HttpError(400, "invalid_request", `An install can name at most ${MAX_BOTS_PER_INSTALL} bots; use "all" instead.`);
     }
     const changes = await this.commit(async (installs, bundles, now) => {
       const current = installs.get(itemId)?.data;
-      if (current && !mayManage(viewer, current.installedBy)) return this.takeOff(current, botIds, input.secrets, listed.name, viewer, now);
+      if (current && !mayManage(viewer, current.installedBy)) return this.takeOff(current, botIds, input, listed.name, viewer, now);
       if (botIds === "all" && viewer.role !== "admin") {
         throw new HttpError(403, "forbidden", `Only an admin can put ${listed.name} on every bot. Choose the bots you manage instead.`);
       }
       if (botIds !== "all" && botIds.length === 0) throw new HttpError(400, "invalid_request", 'Choose at least one bot, or "all".');
       await this.requireAddable(botIds, current?.botIds ?? [], listed.name, viewer);
-      const pinned = async (entry: MarketplaceItem): Promise<MarketplaceItem> => {
-        const current = installs.get(entry.id)?.data;
-        if (!current || current.version !== entry.version) return entry;
-        const snapshot = await readSnapshot(this.ctx.objects, entry.id, contentId(current));
-        if (!snapshot) throw new HttpError(409, "missing_snapshot", "The installed item snapshot could not be read.");
+      const installedCopy = async (id: string, name: string): Promise<MarketplaceItem> => {
+        const snapshot = await readSnapshot(this.ctx.objects, id, contentId(installs.get(id)!.data));
+        if (!snapshot) throw new HttpError(409, "missing_snapshot", `The installed copy of ${name} could not be read. Update it to the catalog version to repair it.`);
         return snapshot;
       };
-      const item = await pinned(listed);
+      // An existing install keeps the manifest it was installed with (even when the catalog republished the same
+      // version) until the request names a different version. A rollback is a version change like any other.
+      const switching = !current || (input.version !== undefined && input.version !== current.version);
+      const item = switching ? listed : await installedCopy(itemId, listed.name);
       const members = new Map<string, MarketplaceItem>();
+      /** Members installed on their own: the bundle leaves their records alone. */
+      const independent = new Set<string>();
       for (const id of item.bundle?.items ?? []) {
-        const member = await this.catalog.get(id);
-        if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
-        if (member.source === BOT_SKILL_SOURCE || isAuthored(installs.get(id)?.data)) {
+        const record = installs.get(id)?.data;
+        if (isAuthored(record)) {
           throw new HttpError(409, "bundle_incomplete", `${item.name} includes a skill created by a workspace bot, which bundles cannot install.`);
         }
-        const entry = await pinned(member);
+        // A bundle extends its members to the bundle's bots. If a member is someone else's install, that would hand
+        // their stored credentials to bots they did not choose, with no way for them to take it back. Refuse.
+        if (record && !mayManage(viewer, record.installedBy)) {
+          const name = (await this.catalog.get(id))?.name ?? id;
+          throw new HttpError(403, "not_owner", `${item.name} includes ${name}, which someone else installed. Ask them or an admin to install ${item.name}.`);
+        }
+        if (record && !record.viaBundle) {
+          independent.add(id);
+          continue;
+        }
+        // Only an explicit version change of this bundle moves the members it owns; a member another bundle
+        // owns, or any member on an ordinary save, stays at its installed manifest.
+        const moves = !record || (switching && record.viaBundle === item.id);
+        let entry: MarketplaceItem;
+        if (moves) {
+          const member = await this.catalog.get(id);
+          if (!member) throw new HttpError(409, "bundle_incomplete", `${item.name} includes "${id}", which is not in the catalog.`);
+          if (member.source === BOT_SKILL_SOURCE) {
+            throw new HttpError(409, "bundle_incomplete", `${item.name} includes a skill created by a workspace bot, which bundles cannot install.`);
+          }
+          entry = record && record.version === member.version ? await installedCopy(id, member.name) : member;
+        } else {
+          entry = await installedCopy(id, id);
+        }
         if (entry.type === "bundle") throw new HttpError(409, "bundle_incomplete", `${item.name} includes another bundle, which is not supported.`);
         members.set(id, entry);
       }
@@ -171,14 +208,6 @@ export class InstallService {
         const problem = this.guard.urlProblem(entry);
         if (problem) throw new HttpError(400, "invalid_request", `${entry.name} cannot be installed. ${problem}`);
       }
-      // A bundle extends its members to the bundle's bots. If a member is someone else's install, that would hand
-      // their stored credentials to bots they did not choose, with no way for them to take it back. Refuse.
-      for (const [id, member] of members) {
-        const current = installs.get(id)?.data;
-        if (current && !mayManage(viewer, current.installedBy)) {
-          throw new HttpError(403, "not_owner", `${item.name} includes ${member.name}, which someone else installed. Ask them or an admin to install ${item.name}.`);
-        }
-      }
       const declared = new Set([item, ...members.values()].flatMap(entry => entry.secrets.map(secret => secret.name)));
       for (const name of Object.keys(input.secrets ?? {})) {
         if (!declared.has(name)) throw new HttpError(400, "invalid_request", `${item.name} has no secret named ${name}.`);
@@ -187,16 +216,11 @@ export class InstallService {
       plan.changes.set(item.id, this.buildRecord(item, current, botIds, input.secrets, undefined, now, viewer.userId));
       if (item.bundle) {
         bundles.set(item.id, item.bundle.items);
+        for (const id of independent) plan.reads.add(id);
         for (const [id, member] of members) {
           const current = installs.get(id)?.data;
-          if (current && !current.viaBundle) {
-            plan.reads.add(id);
-            continue;
-          }
-          // Another person's member keeps its stored secrets: a bundle install must not overwrite them.
-          const supplied = current && !mayManage(viewer, current.installedBy) ? undefined : input.secrets;
           // Bot list is a placeholder; normalisation sets the union over the bundles containing it.
-          plan.changes.set(id, this.buildRecord(member, current, botIds, supplied, current?.viaBundle ?? item.id, now, viewer.userId));
+          plan.changes.set(id, this.buildRecord(member, current, botIds, input.secrets, current?.viaBundle ?? item.id, now, viewer.userId));
           plan.materialize.push(member);
         }
       }
@@ -207,11 +231,17 @@ export class InstallService {
     return saved;
   }
 
+  /** The manifest an install was made from, or null when its snapshot cannot be read. */
+  async installedManifest(record: Install): Promise<MarketplaceItem | null> {
+    return readSnapshot(this.ctx.objects, record.itemId, contentId(record));
+  }
+
   /** A change by someone who did not install the item: only taking bots they manage off it. */
-  private async takeOff(current: StoredInstall, botIds: BotList, secrets: Record<string, string> | undefined, name: string, viewer: Viewer, now: number): Promise<Plan> {
+  private async takeOff(current: StoredInstall, botIds: BotList, input: InstallRequest, name: string, viewer: Viewer, now: number): Promise<Plan> {
     const notOwner = new HttpError(403, "not_owner",
       `Only the person who installed ${name} or an admin can change it. You can take it off the bots you manage.`);
-    if (Object.keys(secrets ?? {}).length || current.botIds === "all" || botIds === "all") throw notOwner;
+    const changesVersion = input.version !== undefined && input.version !== current.version;
+    if (Object.keys(input.secrets ?? {}).length || changesVersion || current.botIds === "all" || botIds === "all") throw notOwner;
     const kept = new Set(botIds);
     if (botIds.some((id) => !current.botIds.includes(id))) throw notOwner;
     const removed = current.botIds.filter((id) => !kept.has(id));

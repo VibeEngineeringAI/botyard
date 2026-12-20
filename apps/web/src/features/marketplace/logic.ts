@@ -1,5 +1,5 @@
 /** Pure helpers for the marketplace screens (no React, no fetch). */
-import type { InstallInput, MarketplaceItemDetail, MarketplaceItemSummary, MarketplaceItemType, PublicInstall, SecretSpec } from "@botyard/core";
+import type { InstallInput, MarketplaceItemDetail, MarketplaceItemSummary, MarketplaceItemType, McpSpec, PublicInstall, SecretSpec } from "@botyard/core";
 
 export const BOT_SOURCE = "workspace:bots";
 export const BUILTIN_SOURCE = "builtin";
@@ -67,13 +67,17 @@ export function installedLabel(installedOn: "all" | string[] | null | undefined)
 }
 
 /**
- * Compares dotted versions numerically ("1.10.0" > "1.9.2"); a pre-release
- * suffix sorts before the plain release. Returns <0, 0 or >0.
+ * Compares dotted versions numerically ("1.10.0" > "1.9.2"; "1.0" = "1.0.0"; a leading "v" and "+build" metadata
+ * are ignored). A pre-release sorts before its release, and pre-releases compare by dot-separated identifier:
+ * numeric ones numerically ("beta.10" > "beta.2"), numeric before alphanumeric, more identifiers after fewer.
+ * Returns <0, 0 or >0.
  */
 export function compareVersions(a: string, b: string): number {
   const split = (v: string) => {
-    const [main = "", pre] = v.trim().replace(/^v/i, "").split("-", 2);
-    return { parts: main.split(".").map((p) => Number.parseInt(p, 10) || 0), pre };
+    const plain = v.trim().replace(/^v/i, "").split("+", 1)[0]!;
+    const dash = plain.indexOf("-");
+    const main = dash < 0 ? plain : plain.slice(0, dash);
+    return { parts: main.split(".").map((p) => Number.parseInt(p, 10) || 0), pre: dash < 0 ? undefined : plain.slice(dash + 1).split(".") };
   };
   const x = split(a);
   const y = split(b);
@@ -81,10 +85,24 @@ export function compareVersions(a: string, b: string): number {
     const d = (x.parts[i] ?? 0) - (y.parts[i] ?? 0);
     if (d !== 0) return d;
   }
-  if (x.pre === y.pre) return 0;
-  if (x.pre === undefined) return 1;
-  if (y.pre === undefined) return -1;
-  return x.pre.localeCompare(y.pre);
+  if (!x.pre || !y.pre) return x.pre ? -1 : y.pre ? 1 : 0;
+  const numeric = /^\d+$/;
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i];
+    const q = y.pre[i];
+    if (p === undefined || q === undefined) return p === undefined ? -1 : 1;
+    const pn = numeric.test(p);
+    const qn = numeric.test(q);
+    if (pn && qn) {
+      const d = Number(p) - Number(q);
+      if (d !== 0) return d;
+    } else if (pn !== qn) {
+      return pn ? -1 : 1;
+    } else if (p !== q) {
+      return p < q ? -1 : 1;
+    }
+  }
+  return 0;
 }
 
 export function hasUpdate(catalogVersion: string, install: Pick<PublicInstall, "version"> | undefined | null): boolean {
@@ -117,15 +135,22 @@ export function initialForm(install: PublicInstall | undefined): InstallFormStat
  * authority; this only lets the form say so before sending.
  */
 export function missingSecrets(rows: SecretRow[], typed: Record<string, string>): SecretSpec[] {
-  return rows.filter((r) => r.spec.required && !r.saved && !typed[r.spec.name]?.trim()).map((r) => r.spec);
+  return rows.filter((r) => r.needed && !typed[r.spec.name]?.trim()).map((r) => r.spec);
 }
 
+/**
+ * PUT /api/installs/:itemId body. `version` (not in the core InstallInput yet) names the catalog version to install;
+ * leaving it out keeps an existing install at the manifest it was installed with.
+ */
+export type InstallRequest = InstallInput & { version?: string };
+
 /** The PUT body. Blank secret fields are left out, so the server keeps the stored value. */
-export function toInstallInput(form: InstallFormState): InstallInput {
+export function toInstallInput(form: InstallFormState, version?: string): InstallRequest {
   const secrets: Record<string, string> = {};
   for (const [name, value] of Object.entries(form.secrets)) if (value !== "") secrets[name] = value;
-  const input: InstallInput = { botIds: form.target === "all" ? "all" : [...new Set(form.botIds)] };
+  const input: InstallRequest = { botIds: form.target === "all" ? "all" : [...new Set(form.botIds)] };
   if (Object.keys(secrets).length) input.secrets = secrets;
+  if (version !== undefined) input.version = version;
   return input;
 }
 
@@ -141,8 +166,10 @@ type DetailLike = Pick<MarketplaceItemDetail, "id" | "name" | "type" | "secrets"
 
 export interface SecretRow {
   spec: SecretSpec;
-  /** A value is stored for every install that needs it, so leaving the field empty is fine. */
+  /** A value is stored wherever one is needed, so leaving the field empty is fine. */
   saved: boolean;
+  /** Some install that requires it has no stored value: the form must ask for one. */
+  needed: boolean;
   /** Names of the bundle members that use it (bundles only). */
   usedBy: string[];
 }
@@ -155,26 +182,81 @@ export function membersManagedByBundle<T extends DetailLike>(members: T[]): T[] 
 /**
  * The secret fields for an item's install form. For a bundle the server
  * passes the values on to its members, so their secrets are asked here too.
+ * A shared name is required when any of them requires it, but only one that
+ * requires it and has no stored value makes the field necessary.
  */
 export function secretRows(item: DetailLike, members: DetailLike[] = []): SecretRow[] {
   const sources: { owner: DetailLike; isMember: boolean }[] = [{ owner: item, isMember: false }];
   if (item.type === "bundle") for (const m of membersManagedByBundle(members)) sources.push({ owner: m, isMember: true });
-  const rows = new Map<string, SecretRow>();
+  const rows = new Map<string, SecretRow & { anySaved: boolean }>();
   for (const { owner, isMember } of sources) {
     const savedHere = new Set(owner.install?.secretNames ?? []);
     for (const spec of owner.secrets) {
-      const row = rows.get(spec.name);
+      let row = rows.get(spec.name);
       if (!row) {
-        rows.set(spec.name, { spec, saved: savedHere.has(spec.name), usedBy: isMember ? [owner.name] : [] });
+        row = { spec, saved: false, needed: false, anySaved: false, usedBy: [] };
+        rows.set(spec.name, row);
       } else {
         row.spec = { ...row.spec, required: row.spec.required || spec.required };
-        row.saved = row.saved && savedHere.has(spec.name);
-        if (isMember) row.usedBy.push(owner.name);
       }
+      if (savedHere.has(spec.name)) row.anySaved = true;
+      else if (spec.required) row.needed = true;
+      if (isMember) row.usedBy.push(owner.name);
     }
   }
-  return [...rows.values()];
+  return [...rows.values()].map(({ anySaved, ...row }) => ({ ...row, saved: anySaved && !row.needed }));
 }
+
+// --- Installed manifests and version changes ---------------------------------------
+
+/** What an install was made from, sent with item details next to the catalog entry (not in the core contract yet). */
+export interface InstalledManifest {
+  version: string;
+  secrets: SecretSpec[];
+  bundle?: { items: string[] };
+  mcp?: McpSpec;
+}
+export type ItemDetail = MarketplaceItemDetail & { installed?: InstalledManifest };
+
+/** How the catalog's version differs from the installed one, or null when it does not (or nothing is installed). */
+export function versionChange(item: Pick<ItemDetail, "version" | "install" | "source">): "update" | "rollback" | "change" | null {
+  if (!item.install || item.source === BOT_SOURCE || item.version === item.install.version) return null;
+  const order = compareVersions(item.version, item.install.version);
+  return order > 0 ? "update" : order < 0 ? "rollback" : "change";
+}
+
+export function versionActionLabel(change: "update" | "rollback" | "change", version: string): string {
+  return `${change === "update" ? "Update to" : change === "rollback" ? "Roll back to" : "Switch to"} v${version}`;
+}
+
+/**
+ * The item as the form should treat it. An existing install keeps the manifest it was installed with until the
+ * person picks the catalog's version, so its fields come from that manifest, even when the catalog republished the
+ * same version with different contents.
+ */
+export function formView(item: ItemDetail, switching: boolean): ItemDetail {
+  if (!item.install || switching || !item.installed) return item;
+  const { installed } = item;
+  const { bundle: _bundle, mcp: _mcp, ...rest } = item;
+  return { ...rest, version: installed.version, secrets: installed.secrets, ...(installed.bundle ? { bundle: installed.bundle } : {}), ...(installed.mcp ? { mcp: installed.mcp } : {}) };
+}
+
+/**
+ * A bundle member as the bundle's save will treat it (mirrors the server): a member that is not installed yet comes
+ * from the catalog; one the bundle owns moves to the catalog only with an explicit version change of the bundle;
+ * anything else keeps its installed manifest.
+ */
+export function memberView(member: ItemDetail, bundleId: string, switching: boolean): ItemDetail {
+  // Same version in the catalog: the server keeps the installed copy even if it was republished.
+  const moves = !member.install || (switching && member.install.viaBundle === bundleId && member.install.version !== member.version);
+  return formView(member, moves);
+}
+
+/** Bundle member details as loaded: `missing` are ids the catalog no longer has (404). */
+export type MemberState =
+  | { status: "pending" }
+  | { status: "error"; error: unknown; retry: () => void }
+  | { status: "ready"; byId: Map<string, ItemDetail>; missing: string[] };
 
 /**
  * Does installing this run a process on the Botyard server itself? Such items
