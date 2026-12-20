@@ -102,21 +102,40 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           job = next;
         }
 
-        if (job.status === "running" && job.attempts >= job.maxAttempts) {
-          // Its last claim expired without a result. Running it again would exceed maxAttempts,
-          // and loop forever if the job itself kills the worker.
-          const abandoned = new Error("The worker stopped before the job finished.");
-          try {
-            await move({ ...job, status: "failed", lastError: abandoned.message }, true);
-          } catch (error) {
-            if (error instanceof ConditionFailedError) return false;
-            throw error;
+        /**
+         * Ends a job that used all its attempts. It first renews the claim (fencing a
+         * worker whose claim expired, and saving the error), then runs the failure
+         * handler, then marks the job failed. If the handler throws, the job stays
+         * claimed and is offered again when the claim expires, so a handler that
+         * records the outcome elsewhere is retried until it succeeds.
+         */
+        async function fail(lastError: string, error: unknown) {
+          await move({ ...job, lastError, availableAt: now() + visibility });
+          if (options.onFailed) {
+            try {
+              await options.onFailed(structuredClone({ ...job, status: "failed" }), error ?? new Error(lastError));
+            } catch {
+              console.error("Queue failure handler failed; it will run again.", { workerId, queue, jobId: id });
+              return;
+            }
           }
-          await options.onFailed?.(structuredClone(job), abandoned);
+          await move({ ...job, status: "failed" }, true);
+        }
+
+        if (job.status === "running" && job.attempts >= job.maxAttempts) {
+          // Its last claim expired without a result, or its failure handler has not succeeded yet.
+          // Running it again would exceed maxAttempts, and loop forever if the job itself kills the worker.
+          try {
+            await fail(job.lastError ?? "The worker stopped before the job finished.", undefined);
+          } catch (error) {
+            if (!(error instanceof ConditionFailedError)) throw error;
+          }
           return false;
         }
         try {
-          await move({ ...job, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
+          // An earlier attempt's error would be misreported if this attempt's worker dies.
+          const { lastError: _, ...fresh } = job;
+          await move({ ...fresh, status: "running", attempts: job.attempts + 1, availableAt: now() + visibility });
         } catch (error) {
           if (error instanceof ConditionFailedError) return false;
           throw error;
@@ -144,7 +163,6 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           await extending;
         }
         if (lost) return true;
-        const exhausted = failure && job.attempts >= job.maxAttempts;
         try {
           if (!failure) await move({ ...job, status: "done" }, true);
           else {
@@ -152,7 +170,7 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
               0,
               2000,
             );
-            if (exhausted) await move({ ...job, status: "failed", lastError }, true);
+            if (job.attempts >= job.maxAttempts) await fail(lastError, failure.error);
             else {
               await move({
                 ...job,
@@ -167,7 +185,6 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           if (!(error instanceof ConditionFailedError)) throw error;
           return true;
         }
-        if (exhausted) await options.onFailed?.(job, failure!.error);
         return true;
       }
 

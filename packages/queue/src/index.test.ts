@@ -253,3 +253,85 @@ it("caps remote discovery and wakes for local jobs, delayed jobs and retries", a
     expect(work.mock.calls.at(-1)?.[0].id).toBe("later");
   } finally { await worker.stop(); }
 });
+
+it("retries a throwing failure handler after its claim expires before marking the job failed", async () => {
+  const { queue, advance } = fixture();
+  let handlerFailures = 2;
+  const onFailed = vi.fn(async () => {
+    if (handlerFailures-- > 0) throw Error("store down");
+  });
+  const worker = queue.process("q", async () => {
+    throw Error("boom");
+  }, { visibilityTimeoutMs: 1000, onFailed });
+  const { id } = await queue.enqueue("q", {}, { maxAttempts: 1 });
+  await queue.drain("q");
+  // Still claimed: the outcome has not been handled yet.
+  expect(await queue.get("q", id)).toMatchObject({ status: "running", attempts: 1, lastError: "boom" });
+  advance(999);
+  expect(await queue.drain("q")).toBe(0);
+  expect(onFailed).toHaveBeenCalledTimes(1);
+  advance(1);
+  await queue.drain("q");
+  expect(await queue.get("q", id)).toMatchObject({ status: "running" });
+  advance(1000);
+  await queue.drain("q");
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed", attempts: 1, lastError: "boom" });
+  expect(onFailed).toHaveBeenCalledTimes(3);
+  for (const call of onFailed.mock.calls as unknown as [{ lastError: string; status: string }][]) {
+    expect(call[0]).toMatchObject({ status: "failed", lastError: "boom" });
+  }
+  advance(1_000_000);
+  expect(await queue.drain("q")).toBe(0);
+  expect(onFailed).toHaveBeenCalledTimes(3);
+  await worker.stop();
+});
+
+it("does not run the failure handler from a worker whose last claim was taken over", async () => {
+  const { queue, instance, advance } = fixture();
+  const onFailedA = vi.fn(), onFailedB = vi.fn();
+  const started = gate(), release = gate();
+  const a = queue.process("q", async () => {
+    started.resolve();
+    await release.promise;
+    throw Error("late");
+  }, { visibilityTimeoutMs: 1000, onFailed: onFailedA });
+  const { id } = await queue.enqueue("q", {}, { maxAttempts: 1 });
+  const first = queue.drain("q");
+  await started.promise;
+  advance(1001);
+  const other = instance();
+  const b = other.process("q", async () => {}, { onFailed: onFailedB });
+  await other.drain("q");
+  release.resolve();
+  await first;
+  expect(onFailedB).toHaveBeenCalledTimes(1);
+  expect(onFailedA).not.toHaveBeenCalled();
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed", lastError: "The worker stopped before the job finished." });
+  await Promise.all([a.stop(), b.stop()]);
+});
+
+it("reports an abandoned last attempt as stopped, not with an earlier attempt's error", async () => {
+  const { queue, instance, advance } = fixture();
+  const onFailed = vi.fn();
+  const started = gate(), release = gate();
+  let calls = 0;
+  const a = queue.process("q", async () => {
+    if (++calls === 1) throw Error("first attempt");
+    started.resolve();
+    await release.promise; // this worker stalls past its lease
+  }, { backoffMs: () => 10, visibilityTimeoutMs: 1000 });
+  const { id } = await queue.enqueue("q", {}, { maxAttempts: 2 });
+  await queue.drain("q");
+  advance(10);
+  void queue.drain("q");
+  await started.promise;
+  advance(1001);
+  const other = instance();
+  const b = other.process("q", async () => {}, { onFailed });
+  await other.drain("q");
+  expect(onFailed).toHaveBeenCalledTimes(1);
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed", lastError: "The worker stopped before the job finished." });
+  release.resolve();
+  await Promise.all([a.stop(), b.stop()]);
+  expect(await queue.get("q", id)).toMatchObject({ status: "failed" });
+});

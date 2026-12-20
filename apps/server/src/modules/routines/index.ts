@@ -6,7 +6,7 @@ import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson, update } from "../../lib/http.ts";
 import { disableWebhooksOwnedBy } from "../webhooks/owners.ts";
 import { checkFrequency, describeCron, MIN_INTERVAL_MS, nextTime, schedule } from "./cron.ts";
-import { createRuns, getRoutine } from "./runs.ts";
+import { createRuns, getRoutine, type StoredRun } from "./runs.ts";
 
 /**
  * Checks a routine before it is saved. Returns it with `botCheck`, which goes in the
@@ -273,10 +273,11 @@ const routines: ServerModule = {
       const viewer = viewerOf(c);
       const { data } = await ownedRoutine(ctx, c, c.req.param("id"));
       const limit = c.req.query("limit");
-      const page = await ctx.docs.query(keys.routineRuns(data.id), {
+      const page = await ctx.docs.query<StoredRun>(keys.routineRuns(data.id), {
         prefix: keys.routineRun(""), reverse: true, cursor: c.req.query("cursor"), limit: limit === undefined ? 100 : Number(limit),
       });
-      return c.json({ items: page.items.map((doc) => runView(viewer, data, RoutineRun.parse(doc.data))), cursor: page.cursor });
+      const items = await Promise.all(page.items.map(async (doc) => runView(viewer, data, RoutineRun.parse(await runs.reconcile(doc)))));
+      return c.json({ items, cursor: page.cursor });
     });
   },
 };
