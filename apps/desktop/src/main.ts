@@ -40,7 +40,7 @@ async function openExternal(input: unknown) {
 async function openWindow() {
   const boundsFile = path.join(app.getPath("userData"), "window.json");
   const window = new BrowserWindow({
-    ...restoreBounds(boundsFile, screen.getAllDisplays().map(d => d.workArea)),
+    ...restoreBounds(boundsFile, screen.getPrimaryDisplay().workArea, screen.getAllDisplays().map(d => d.workArea)),
     title: "Botyard", backgroundColor: "#F6F7F9", icon: path.join(web, "icons/icon-512.png"),
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, devTools: !!dev,
       preload: path.join(import.meta.dirname, "preload.cjs") },
