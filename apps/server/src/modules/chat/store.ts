@@ -9,6 +9,7 @@
  *   keys.turnLock, keys.turnHolder   -> { owner, at, holder, botId? }   one running turn per conversation (expires)
  *   STOP_SK                          -> { holder, by, at }   someone asked for the turn of that holder to stop (expires)
  *   waitingKey(id)                   -> WaitingMessage       a message sent while a turn was running, until the turn takes it
+ *   sentKey(userId, clientId)        -> SentRecord           a person's message by its client id, so a resend is not stored twice (expires)
  *   keys.messageParts(conv, id)      (object store)          parts of a message too large for a document
  */
 import {
@@ -233,15 +234,12 @@ export async function changeConversation(ctx: AppContext, id: string, change: (c
 
 export async function deleteConversation(ctx: AppContext, conversation: Conversation): Promise<void> {
   const pk = keys.messages(conversation.id);
-  for (;;) {
-    const page = await ctx.docs.query(pk, { prefix: MESSAGE_PREFIX, limit: 25 });
-    if (page.items.length === 0) break;
-    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
-  }
-  for (;;) {
-    const page = await ctx.docs.query(pk, { prefix: WAITING_PREFIX, limit: 25 });
-    if (page.items.length === 0) break;
-    await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
+  for (const prefix of [MESSAGE_PREFIX, WAITING_PREFIX, SENT_PREFIX]) {
+    for (;;) {
+      const page = await ctx.docs.query(pk, { prefix, limit: 25 });
+      if (page.items.length === 0) break;
+      await ctx.docs.transact(pk, page.items.map((doc) => ({ type: "delete" as const, sk: doc.sk })));
+    }
   }
   for (;;) {
     const { items } = await ctx.objects.list(keys.messagePartsPrefix(conversation.id), { limit: 100 });
@@ -440,22 +438,79 @@ export interface WaitingMessage {
   createdAt: number;
 }
 
+// --- Messages a client sent again ----------------------------------------------
+
 /**
- * Leaves a message for the running turn. False when no turn holds the
+ * A person's message by the id their client gave it (conversation partition),
+ * written in the same transaction as the message itself, waiting or stored. A
+ * client that lost the response sends the message again under the same id;
+ * the marker makes that a repeat instead of a second message. Lives here until
+ * keys.ts has it (contract request: `keys.sentMessage(userId, clientId)`).
+ */
+const SENT_PREFIX = "sent#";
+/** Clients retry within seconds or minutes. A day covers a device that went to sleep mid-send. */
+export const SENT_TTL_MS = 24 * 60 * 60_000;
+
+/** What the first copy became: a waiting message, or a stored one. */
+export interface SentRecord {
+  waitingId?: string;
+  messageId?: string;
+  createdAt: number;
+}
+
+/**
+ * The marker's sort key for this sender and client id, or null when the client
+ * id cannot be part of a key (then the message is taken without the check).
+ * User ids are made by the server and never contain `#`, so the first `#`
+ * after the prefix separates the two.
+ */
+export function sentKey(userId: string, clientId: string): string | null {
+  const sk = `${SENT_PREFIX}${userId}#${clientId}`;
+  return clientId && !userId.includes("#") && KEY_PATTERN.test(sk) ? sk : null;
+}
+
+export function sentMarker(ctx: AppContext, sk: string, record: SentRecord): TransactOp {
+  return { type: "put", sk, data: record, condition: "absent", expiresAt: ctx.now() + SENT_TTL_MS };
+}
+
+export async function findSent(ctx: AppContext, conversationId: string, sk: string): Promise<SentRecord | null> {
+  return (await ctx.docs.get<SentRecord>(keys.messages(conversationId), sk))?.data ?? null;
+}
+
+/** A waiting message as it is still stored, or null once a turn has taken it. */
+export async function getWaiting(ctx: AppContext, conversationId: string, id: string): Promise<WaitingMessage | null> {
+  return (await ctx.docs.get<WaitingMessage>(keys.messages(conversationId), waitingKey(id)))?.data ?? null;
+}
+
+/**
+ * Leaves a message for the running turn. `closed` when no turn holds the
  * conversation any more (the caller then starts a turn itself). The check and
  * the write are one transaction, so a message is never left behind a turn
  * that has already released the conversation.
+ *
+ * With `sent` (from `sentKey`) the sender's client id is claimed in the same
+ * transaction: a message sent again under it is not stored twice, and resolves
+ * `repeat` with what the first copy became, whether or not a turn still holds
+ * the conversation.
  */
-export async function acceptWaiting(ctx: AppContext, conversationId: string, waiting: WaitingMessage): Promise<boolean> {
+export async function acceptWaiting(
+  ctx: AppContext,
+  conversationId: string,
+  waiting: WaitingMessage,
+  sent?: string | null,
+): Promise<{ status: "accepted" } | { status: "closed" } | { status: "repeat"; first: SentRecord }> {
   try {
     await ctx.docs.transact(keys.messages(conversationId), [
       { type: "check", sk: LOCK_SK, condition: "exists" },
       { type: "put", sk: waitingKey(waiting.id), data: waiting, condition: "absent" },
+      ...(sent ? [sentMarker(ctx, sent, { waitingId: waiting.id, createdAt: waiting.createdAt })] : []),
     ]);
-    return true;
+    return { status: "accepted" };
   } catch (error) {
-    if (error instanceof ConditionFailedError) return false;
-    throw error;
+    if (!(error instanceof ConditionFailedError)) throw error;
+    // The marker is written once and only expires, so finding it now means the transaction failed on it.
+    const first = sent ? await findSent(ctx, conversationId, sent) : null;
+    return first ? { status: "repeat", first } : { status: "closed" };
   }
 }
 

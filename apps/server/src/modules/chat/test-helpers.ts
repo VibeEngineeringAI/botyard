@@ -54,6 +54,7 @@ export async function startHarness(options: ChatOptions = {}, env: Record<string
     ...(shared ? { docs: shared.ctx.docs, objects: shared.ctx.objects } : {}),
   });
   const events: WorkspaceEvent[] = [];
+  let sends = 0;
   app.ctx.events.subscribe((event) => events.push(event));
   const harness: Harness = {
     ...app,
@@ -77,7 +78,8 @@ export async function startHarness(options: ChatOptions = {}, env: Record<string
         app.app.request("/api/chat", {
           method: "POST",
           headers: { "content-type": "application/json", ...(viewer ? { [TEST_VIEWER_HEADER]: JSON.stringify(viewer) } : {}) },
-          body: JSON.stringify({ id: conversationId, message: { id: "client-msg", role: "user", parts: [{ type: "text", text }] }, ...extra }),
+          // Each send is a new message, as from a real client; a repeated id is a resend (see sentKey in store.ts).
+          body: JSON.stringify({ id: conversationId, message: { id: `client-msg-${++sends}`, role: "user", parts: [{ type: "text", text }] }, ...extra }),
         }),
       );
     },

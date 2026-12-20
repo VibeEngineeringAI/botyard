@@ -2,6 +2,7 @@ import type { UIMessage } from "ai";
 import type { Bot, Conversation, InstalledSkill, Message } from "@botyard/core";
 import { messageText } from "./store.ts";
 import { promptJson } from "./attachmentCost.ts";
+import { hiddenReplyText } from "./visibility.ts";
 
 /** Roughly 4 characters per token: ~24k tokens of history, leaving room for the system prompt, tools and the answer. */
 export const HISTORY_CHAR_BUDGET = 96_000;
@@ -221,9 +222,10 @@ export function textFileAsText(part: Part): Part {
 /**
  * The conversation as `bot` sees it: its own answers as assistant turns (with
  * their tool calls), the user's messages as user turns, and other bots'
- * messages as user turns prefixed with the bot's name.
+ * messages as user turns prefixed with the bot's name. A message from a bot in
+ * `hidden` (group chats: see visibility.ts) becomes a placeholder note.
  */
-export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, string>): UIMessage[] {
+export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, string>, hidden?: ReadonlySet<string>): UIMessage[] {
   const out: UIMessage[] = [];
   for (const message of messages) {
     const author = message.author;
@@ -242,6 +244,11 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
       const text = messageText(message);
       // Files a bot passes on (a person's attachments, with a pick) reach the model as the person's would.
       const files = message.parts.filter((part) => part.type === "file").map(textFileAsText);
+      if (hidden?.has(author.botId)) {
+        // Where the message stood, so the turns still read in order; nothing of what it said.
+        if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${stamp} ${hiddenReplyText(names.get(author.botId) ?? "another bot")}` }] });
+        continue;
+      }
       if (text) out.push({ id: message.id, role: "user", parts: [{ type: "text", text: `${names.get(author.botId) ?? "Another bot"}: ${text}` }, ...files] as UIMessage["parts"] });
       continue;
     }

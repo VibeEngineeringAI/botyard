@@ -7,6 +7,7 @@ import { timeStamp } from "./prompt.ts";
 import type { LanguageModelV4 } from "./router.ts";
 import { fakeCoordinator, gated, readChunks, scripted, startHarness, T0, type Harness, type Step } from "./test-helpers.ts";
 import type { ChatOptions } from "./engine.ts";
+import { sentKey } from "./store.ts";
 
 let h: Harness | undefined;
 let second: Harness | undefined;
@@ -538,5 +539,83 @@ describe("splitAtSteering", () => {
     expect(splitAtSteering([a, { type: "steering-message", id: "w1" }, { type: "steering-message", id: "w2" }, b])).toEqual([{ parts: [a] }, { steer: "w1" }, { steer: "w2" }, { parts: [b] }]);
     expect(splitAtSteering([{ type: "steering-message", id: "w1" }, b])).toEqual([{ steer: "w1" }, { parts: [b] }]);
     expect(splitAtSteering([a])).toEqual([{ parts: [a] }]);
+  });
+});
+
+describe("a message sent again under the same client id", () => {
+  it("is stored and answered once, and the resend gets the first 202, before and after a turn takes it", async () => {
+    const play = gated([{ text: "first" }, { text: "second" }]);
+    h = await start(play.model);
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    const res = await h.send(id, "go");
+    await play.reached(0);
+    const waiting = await steer(h, id, "more", "client-r", { whenBusy: "queue", detached: true });
+    const created = h.events.filter((e) => e.type === "message.created").length;
+    // The response was lost and the client sends the message again, here and through another server process.
+    expect(await steer(h, id, "more", "client-r", { whenBusy: "queue", detached: true })).toEqual(waiting);
+    second = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => (ref.model === "scripted" ? play.model : undefined), busyGraceMs: 0 }, {}, h);
+    expect(await steer(second, id, "more", "client-r", { whenBusy: "queue", detached: true })).toEqual(waiting);
+    expect((await listed(h, id)).waiting).toEqual([waiting]);
+    expect(h.events.filter((e) => e.type === "message.created").length).toBe(created);
+
+    play.openAll();
+    await readChunks(res);
+    await h.idle();
+    expect(shape((await listed(h, id)).items)).toEqual(["user:go", "assistant:first", "user:more", "assistant:second"]);
+    // Once it is in the history the resend still succeeds, with the same id and time, and changes nothing.
+    const late = await steer(h, id, "more", "client-r", { whenBusy: "queue", detached: true });
+    expect(late).toMatchObject({ id: waiting.id, createdAt: waiting.createdAt, parts: waiting.parts });
+    await h.idle();
+    expect(shape((await listed(h, id)).items)).toEqual(["user:go", "assistant:first", "user:more", "assistant:second"]);
+    expect(play.model.doStreamCalls).toHaveLength(2);
+  });
+
+  it("is taken once when the copies arrive together", async () => {
+    const play = gated([{ text: "first" }, { text: "second" }]);
+    h = await start(play.model);
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    const res = await h.send(id, "go");
+    await play.reached(0);
+    const copies = await Promise.all([1, 2, 3].map(() => steer(h!, id, "more", "client-t", { whenBusy: "queue" })));
+    expect(new Set(copies.map((c) => c.id)).size).toBe(1);
+    expect((await listed(h, id)).waiting).toHaveLength(1);
+    play.openAll();
+    await readChunks(res);
+    await h.idle();
+    expect(shape((await listed(h, id)).items).filter((m) => m === "user:more")).toHaveLength(1);
+  });
+
+  it("that started a turn itself is not stored or answered again", async () => {
+    const play = gated([{ text: "ok" }]);
+    play.openAll();
+    h = await start(play.model);
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    await readChunks(await post(h, id, "hello", "client-s"));
+    await h.idle();
+    const [stored] = await h.messages(id);
+    const again = await steer(h, id, "hello", "client-s");
+    expect(again).toMatchObject({ id: stored!.id, createdAt: stored!.createdAt });
+    await h.idle();
+    expect(shape(await h.messages(id))).toEqual(["user:hello", "assistant:ok"]);
+    expect(play.model.doStreamCalls).toHaveLength(1);
+  });
+
+  it("is checked per sender, and not at all for an id that cannot be part of a key", async () => {
+    const play = gated([{ text: "ok" }]);
+    play.openAll();
+    h = await start(play.model);
+    const bot = await h.addBot("Atlas", { routing: ROUTING });
+    const id = await direct(h, bot);
+    for (const _ of [1, 2]) {
+      await readChunks(await post(h, id, "hello", "client id with spaces"));
+      await h.idle();
+    }
+    expect(shape(await h.messages(id))).toEqual(["user:hello", "assistant:ok", "user:hello", "assistant:ok"]);
+    expect(sentKey("u_ada", "c1")).not.toBe(sentKey("u_mo", "c1"));
+    expect(sentKey("u_ada", "x".repeat(600))).toBeNull();
+    expect(sentKey("u_ada", "")).toBeNull();
   });
 });

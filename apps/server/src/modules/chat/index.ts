@@ -7,6 +7,7 @@ import { z } from "zod";
 import {
   ApprovalInput,
   ChatRequest,
+  ConditionFailedError,
   ConversationInput,
   ConversationPatch,
   keys,
@@ -35,6 +36,12 @@ import { notAllowedToMessage } from "./tools.ts";
 import { isMemberViewer, memberConversation, memberMessage } from "./member.ts";
 import {
   acceptWaiting,
+  findSent,
+  getWaiting,
+  nextMessageId,
+  sentKey,
+  sentMarker,
+  type SentRecord,
   changeConversation,
   createConversation,
   deleteConversation,
@@ -524,25 +531,40 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
         const parts = [...sent, ...handoffPart(handoffs)];
 
         const useComputer = body.useComputer ?? true;
+        const explicit = [...new Set(body.mentions ?? [])].filter((id) => members.some((bot) => bot.id === id));
+        const asWaiting = (): WaitingMessage => ({
+          id: newId("wait", ctx.now()),
+          clientId: body.message.id,
+          parts,
+          viewer,
+          // Picked bots are asked before a turn starts, so such a message waits for the current answer.
+          mode: body.whenBusy === "queue" || handoffs.length ? "queue" : "steer",
+          addressed: conversation.kind !== "group" ? [] : explicit.length ? explicit : mentionedBots(text, members).map((bot) => bot.id),
+          useComputer,
+          createdAt: ctx.now(),
+        });
+        // A client that lost the response sends the message again under the same id. It was taken
+        // the first time, so it is not stored or answered again: the answer is the first one's 202,
+        // the message as it still waits, or as it was sent once a turn has taken it.
+        const sentSk = sentKey(viewer.userId, body.message.id);
+        const repeat = async (first: SentRecord): Promise<Response> => {
+          const still = first.waitingId ? await getWaiting(ctx, conversation.id, first.waitingId) : null;
+          const view = still ?? { ...asWaiting(), id: first.waitingId ?? first.messageId ?? newId("wait", first.createdAt), createdAt: first.createdAt };
+          return c.json({ waiting: waitingView(conversation.id, view) }, 202);
+        };
+        const earlier = sentSk ? await findSent(ctx, conversation.id, sentSk) : null;
+        if (earlier) return repeat(earlier);
+
         // A turn that is just finishing frees the conversation within moments: wait that long for it.
         let lock = body.whenBusy === "refuse" ? await engine.lock(conversation.id, "chat") : await engine.lockWhenFree(conversation.id, "chat", engine.options.busyGraceMs);
         // A bot is answering: leave the message for its turn (§15). The turn may end at any moment,
         // so either the message is accepted while the turn still holds the conversation, or this
         // request takes the conversation and starts a turn itself.
-        const explicit = [...new Set(body.mentions ?? [])].filter((id) => members.some((bot) => bot.id === id));
         const leave = async (): Promise<Response | null> => {
-          const waiting: WaitingMessage = {
-            id: newId("wait", ctx.now()),
-            clientId: body.message.id,
-            parts,
-            viewer,
-            // Picked bots are asked before a turn starts, so such a message waits for the current answer.
-            mode: body.whenBusy === "queue" || handoffs.length ? "queue" : "steer",
-            addressed: conversation.kind !== "group" ? [] : explicit.length ? explicit : mentionedBots(text, members).map((bot) => bot.id),
-            useComputer,
-            createdAt: ctx.now(),
-          };
-          if (!(await acceptWaiting(ctx, conversation.id, waiting))) return null;
+          const waiting = asWaiting();
+          const result = await acceptWaiting(ctx, conversation.id, waiting, sentSk);
+          if (result.status === "closed") return null;
+          if (result.status === "repeat") return repeat(result.first);
           ctx.events.publish({ type: "message.created", conversationId: conversation.id, messageId: waiting.id });
           return c.json({ waiting: waitingView(conversation.id, waiting) }, 202);
         };
@@ -574,7 +596,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           for (const waiting of await listWaiting(ctx, conversation.id)) await storeWaiting(ctx, lock, waiting);
           const queue = responders.slice(1).map(bot => bot.id);
           const userMessage: Message = {
-            id: newId("msg", ctx.now()),
+            // Given now (as recordMessage would) so the client-id marker names the stored id.
+            id: await nextMessageId(ctx, lock),
             conversationId: conversation.id,
             author: { type: "user" },
             role: "user",
@@ -583,7 +606,17 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             meta: {},
             createdAt: ctx.now(),
           };
-          await recordMessage(ctx, userMessage, { lock });
+          try {
+            await recordMessage(ctx, userMessage, { lock, ...(sentSk ? { with: [sentMarker(ctx, sentSk, { messageId: userMessage.id, createdAt: userMessage.createdAt })] } : {}) });
+          } catch (error) {
+            // The same message, sent again, got in first (as a waiting message, under this lock).
+            const first = error instanceof ConditionFailedError && sentSk ? await findSent(ctx, conversation.id, sentSk) : null;
+            if (!first) throw error;
+            const held = lock;
+            handedOff = true;
+            engine.track(() => settle(conversation.id, held, false));
+            return repeat(first);
+          }
           // No request signal: the turn outlives this connection. It stops through POST .../stop (the lock's signal).
           const turn = await engine.startTurn({
             conversation,

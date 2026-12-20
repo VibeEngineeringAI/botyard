@@ -64,6 +64,7 @@ import type { DemoContext } from "./demo.ts";
 import { handoffNote, handoffRequest, handoffsOf, owedHandoffs, unsettledHandoffs, type HandoffResult } from "./handoff.ts";
 import { isMemberViewer, memberChunk } from "./member.ts";
 import { fitHistory, shortenSettledToolOutputs, summaryMessage, systemPrompt, transcriptFor, type PromptInput } from "./prompt.ts";
+import { botAuthors, checkpointAuthors, hiddenAuthors } from "./visibility.ts";
 import { promptJson } from "./attachmentCost.ts";
 import { computerImageTool } from "./computer-image.ts";
 import { htmlTool } from "./html.ts";
@@ -407,6 +408,22 @@ export class ChatEngine {
     return { messages: await recentMessages(this.ctx, conversationId), viaCompactor: false };
   }
 
+  /**
+   * `loadHistory` as `reader` may see it. In a group chat a checkpoint's summary was written from
+   * every bot's messages, so a bot that may not read one of their authors (visibility.ts) gets the
+   * newest messages without the summary instead; `transcriptFor` hides those authors' messages there.
+   */
+  private async historyFor(reader: Bot, conversation: Conversation, compactor: Compactor | undefined, bots: ReadonlyMap<string, Bot>): Promise<HistorySource> {
+    const source = await this.loadHistory(conversation.id, compactor);
+    if (conversation.kind !== "group" || !source.checkpoint) return source;
+    try {
+      if (hiddenAuthors(reader, await checkpointAuthors(this.ctx, source.checkpoint), bots).size === 0) return source;
+    } catch (error) {
+      this.ctx.log("chat", "could not check who a summary covers; using the newest messages", { conversationId: conversation.id, error: String(error) });
+    }
+    return { messages: await recentMessages(this.ctx, conversation.id), viaCompactor: false };
+  }
+
   /** Records one model call's decision in the background (never awaited by a turn). Returns its id when it will be stored. */
   private recordCall(record: CallRecord, context: DecisionContext): string | undefined {
     if (!this.ctx.services.models) return undefined;
@@ -549,7 +566,9 @@ export class ChatEngine {
     const policy = await policyFor(ctx, bot.id);
     const compaction = policy?.compaction ?? CompactionSettings.parse({});
     const compactor = compaction.enabled ? ctx.services.compactor : undefined;
-    let source = await this.loadHistory(conversation.id, compactor);
+    // The bot as stored now: whom it is connected with decides what it may read.
+    const reader = byId.get(bot.id) ?? bot;
+    let source = await this.historyFor(reader, conversation, compactor, byId);
     // Bots the person picked with @ get the message before this bot answers; their replies are notes it reads.
     if (conversation.kind === "direct" && !request.continueMessageId) {
       const notes = await this.passOnHandoffs(bot, conversation, allBots, source.messages, request, signal);
@@ -696,7 +715,8 @@ export class ChatEngine {
       const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
       const build = (from: HistorySource) => {
         const messages = continued ? from.messages.map((m) => (m.id === continued!.id ? continued! : m)) : from.messages;
-        const transcript = transcriptFor(bot, messages, names);
+        const hidden = conversation.kind === "group" ? hiddenAuthors(reader, botAuthors(messages), byId) : undefined;
+        const transcript = transcriptFor(bot, messages, names, hidden);
         const pins = new Set(messages.filter(m => m.pinned).map(m => m.id));
         // Only messages a checkpoint kept are shortened, so nothing sent earlier changes between checkpoints.
         const checkpoint = from.checkpoint;
@@ -711,7 +731,7 @@ export class ChatEngine {
       if (source.viaCompactor && compactor && ctx.services.text && built.tokens > inputLimit) {
         try {
           await compactor.compact(conversation.id, { ...compactOptions, reason: "overflow" });
-          source = await this.loadHistory(conversation.id, compactor);
+          source = await this.historyFor(reader, conversation, compactor, byId);
           if (continued && !source.messages.some((m) => m.id === continued!.id)) source = { ...source, messages: [...source.messages, continued] };
           built = build(source);
         } catch (error) {
