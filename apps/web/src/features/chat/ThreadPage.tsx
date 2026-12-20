@@ -36,6 +36,8 @@ import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
 import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
+import { RetryMessageContext } from "./unavailable.tsx";
+import { FocusHandoffContext, useFocusHandoff } from "./focusHandoff.ts";
 
 export function ThreadPage() {
   const { conversationId } = useParams({ from: "/chats/$conversationId" });
@@ -95,6 +97,24 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
   const computers = useComputersByBot();
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   useMarkRead(conversation.id, historyQuery.isSuccess);
+  const handFocus = useFocusHandoff();
+  const historyError = useRef<HTMLDivElement>(null);
+  /**
+   * The error's "Try again" goes away once the page loads. Focus then moves to the newest message
+   * of what loaded, just above the oldest one already shown, so reading carries on from there.
+   */
+  const retryHistory = () => {
+    const from = document.activeElement;
+    if (from instanceof HTMLElement && historyError.current?.contains(from)) {
+      const boundary = historyQuery.history[0]?.id;
+      handFocus(from, () => {
+        const rows = [...document.querySelectorAll<HTMLElement>("[data-message-id]")];
+        const at = boundary ? rows.findIndex((row) => row.dataset.messageId === boundary) : -1;
+        return at > 0 ? rows[at - 1]! : at === 0 ? rows[0]! : (rows[rows.length - 1] ?? null);
+      });
+    }
+    historyQuery.retry();
+  };
   const checkpoints = useCheckpoints(conversation.id);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
@@ -222,6 +242,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
         {historyQuery.isPending ? (
           <ListSkeleton rows={4} label="Loading messages" />
         ) : (
+          <FocusHandoffContext.Provider value={handFocus}>
+          <RetryMessageContext.Provider value={historyQuery.retryPageOf}>
           <ChoiceContext.Provider value={choiceState}>
           <TurnAnnouncements history={historyQuery.history} live={lastLive} finished={liveFinished} bots={bots} fallbackBotId={directBot?.id} />
           <ThreadScroller
@@ -232,7 +254,9 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             onLoadOlder={() => void historyQuery.fetchNextPage()}
           >
             {historyQuery.error && (
-              <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={() => void historyQuery.refetch()} />
+              <div ref={historyError}>
+                <ErrorState title="Couldn't load earlier messages" message={errorMessage(historyQuery.error)} onRetry={retryHistory} />
+              </div>
             )}
             {!historyQuery.error && messages.length === 0 && (
               <EmptyState
@@ -252,6 +276,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             {rows.map(({ message, author, turnLabel }) => (
               <Fragment key={message.id}>
                 {!handoffs.has(message.id) && (
+                  // `contents`: a marker for focus handoff (focusHandoff.ts) that adds no box to the layout.
+                  <div data-message-id={message.id} className="contents">
                   <MessageView
                     conversationId={conversation.id}
                     message={message}
@@ -268,6 +294,7 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
                     personName={author.type === "user" ? personName(message) : undefined}
                     onTogglePin={storedIds.has(message.id) ? togglePin : undefined}
                   />
+                  </div>
                 )}
                 {marker?.afterId === message.id && markerView}
               </Fragment>
@@ -308,6 +335,8 @@ function Thread({ conversation, bots }: { conversation: Conversation; bots: Read
             )}
           </ThreadScroller>
           </ChoiceContext.Provider>
+          </RetryMessageContext.Provider>
+          </FocusHandoffContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
           {archivedBot ? (

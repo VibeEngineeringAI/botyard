@@ -218,6 +218,7 @@ Data parts the server adds (render or ignore; they are never sent to the model):
   that did not finish (`category` is the error category above; members get `error` as the category's plain sentence and no `category`). Show a small "stopped" / "failed" marker. New messages also carry `meta.incomplete: true`; the
   status part is still written for older clients and is the only marker on messages stored before `meta.incomplete` existed.
 - `data-botyard-note`: `{ text: string }` — e.g. "The GitHub MCP server could not be reached; its tools were unavailable for this answer."
+- `data-botyard-unavailable`: `{ reason: "missing" | "damaged" | "failed" }` — only in `GET /api/conversations/:id/messages`, and then the message's only part. An oversized message keeps its parts in object storage; when they cannot be read the message is listed with this part instead of failing the page, so the page's cursor and every older page still load. `missing` (the stored content is gone) and `damaged` (it is not a list of parts that each have a `type`) are permanent; `failed` was a read error, so asking for the same page again (same `cursor`) may return the content. Reading never writes it back, and the model, approvals, compaction and pins never see it: those paths still fail on such a message rather than act on content they do not have.
 
 ## 4. Tool approvals
 

@@ -53,6 +53,11 @@ export function ThreadScroller({
     else setShowJump(true);
   }, [contentKey, liveMessage]);
 
+  // A load that failed prepended nothing: forget the height so a later change does not scroll by it.
+  useEffect(() => {
+    if (!loadingOlder) prevHeight.current = null;
+  }, [loadingOlder]);
+
   // Images and late layout can grow the content without a new key.
   useEffect(() => {
     const el = ref.current;

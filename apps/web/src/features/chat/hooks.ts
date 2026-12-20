@@ -1,6 +1,6 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
-import type { Bot, Computer } from "@botyard/core";
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { Bot, Computer, Message } from "@botyard/core";
 import { api } from "../../lib/api.ts";
 import { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -68,6 +68,11 @@ export function useTurnState(conversationId: string, watch: boolean) {
 
 export { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 
+/** One page of stored messages, newest first by page: the history query and its page retry ask the same way. */
+function fetchHistoryPage(conversationId: string, cursor: string | undefined, signal?: AbortSignal) {
+  return api.conversations.messages(conversationId, { latest: true, limit: MESSAGE_PAGE_SIZE, cursor }, signal);
+}
+
 /**
  * Stored messages, newest page first in `pages`; `history` is oldest-first.
  * `fetchNextPage()` loads older messages.
@@ -75,7 +80,7 @@ export { MESSAGE_PAGE_SIZE } from "../../lib/history.ts";
 export function useMessageHistory(conversationId: string) {
   const query = useInfiniteQuery({
     queryKey: qk.conversations.messages(conversationId),
-    queryFn: ({ pageParam, signal }) => api.conversations.messages(conversationId, { latest: true, limit: MESSAGE_PAGE_SIZE, cursor: pageParam }, signal),
+    queryFn: ({ pageParam, signal }) => fetchHistoryPage(conversationId, pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
   });
@@ -92,7 +97,41 @@ export function useMessageHistory(conversationId: string) {
     }
     return out;
   }, [query.data]);
-  return { ...query, history };
+  const client = useQueryClient();
+  const { refetch, fetchNextPage, isFetchNextPageError } = query;
+  /**
+   * Asks again for exactly the page holding `messageId`, with the cursor it was first fetched with,
+   * and puts it in that page's place. The newest page is refetched with everything after it, since
+   * new messages move its boundary; so is any page whose boundary changed meanwhile.
+   */
+  const retryPageOf = useCallback(async (messageId: string) => {
+    const key = qk.conversations.messages(conversationId);
+    type Pages = InfiniteData<Awaited<ReturnType<typeof fetchHistoryPage>>, string | undefined>;
+    const data = client.getQueryData<Pages>(key);
+    const index = data?.pages.findIndex((page) => page.items.some((m: Message) => m.id === messageId)) ?? -1;
+    // Not cached (still placeholder data) or the newest page: refetch from the top.
+    if (!data || index <= 0) {
+      await refetch({ throwOnError: true });
+      return;
+    }
+    const cursor = data.pageParams[index];
+    const page = await fetchHistoryPage(conversationId, cursor);
+    let placed = false;
+    client.setQueryData<Pages>(key, (old) => {
+      if (!old || old.pageParams[index] !== cursor || old.pages[index]?.cursor !== page.cursor) return old;
+      placed = true;
+      return { ...old, pages: old.pages.map((p, i) => (i === index ? page : p)) };
+    });
+    if (!placed) await refetch({ throwOnError: true });
+  }, [client, conversationId, refetch]);
+  /**
+   * After an older page failed, fetch that same page again (the last loaded page's cursor), not
+   * the newest page: `refetch()` would only reload what is already shown.
+   */
+  const retry = useCallback(() => {
+    void (isFetchNextPageError ? fetchNextPage() : refetch());
+  }, [isFetchNextPageError, fetchNextPage, refetch]);
+  return { ...query, history, retryPageOf, retry };
 }
 
 export function useBotCapabilities(botId: string | undefined) {
