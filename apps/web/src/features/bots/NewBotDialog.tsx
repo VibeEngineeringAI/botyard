@@ -84,8 +84,8 @@ function NewBotDialogOpen({ onClose, bots }: { onClose: () => void; bots: readon
     <Dialog
       open
       onClose={close}
-      title="New chat"
-      description="Each chat is its own bot. Name it, and it asks what you need."
+      title="New bot"
+      description="Name it, and it asks what you need."
       onSubmit={submit}
       footer={
         <>

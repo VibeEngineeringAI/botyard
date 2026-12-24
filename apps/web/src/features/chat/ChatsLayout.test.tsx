@@ -57,15 +57,6 @@ describe("botChats", () => {
     expect(rows.map((r) => r.bot?.id)).toEqual(["talked", "workspace", "mine"]);
   });
 
-  it("counts other people's bots asking to talk with a bot you manage", () => {
-    const mine = bot("mine", 1, { connectedBots: ["connected"] });
-    const askers = [bot("asks", 2, { createdBy: "u_mo", connectedBots: ["mine"] }), bot("connected", 3, { createdBy: "u_mo", connectedBots: ["mine"] })];
-    // Your own bot listing it is not a request: bots with one creator follow "who it may message".
-    const own = bot("own", 4, { connectedBots: ["mine"] });
-    expect(botChats([mine, own, ...askers], [], ME).find((r) => r.bot?.id === "mine")!.requests).toBe(1);
-    expect(botChats([mine, own, ...askers], [], ME, () => false).find((r) => r.bot?.id === "mine")!.requests).toBeUndefined();
-  });
-
   it("uses the newest direct chat when older data has two for one bot", () => {
     const rows = botChats([bot("b", 1)], [direct("c_new", "b", 20), direct("c_old", "b", 10)], ME);
     expect(rows).toHaveLength(1);
@@ -95,11 +86,9 @@ describe("chat list", () => {
     expect(within(nav).getByText("Groups")).toBeTruthy();
     expect(within(nav).getByRole("link", { name: /^b_talked(?! ↔)/ }).getAttribute("href")).toBe("/chats/c_talked");
     expect(within(nav).getByRole("link", { name: /Launch room/ })).toBeTruthy();
-    // Someone else's bot is not a chat of yours, but its request to talk shows on your bot.
+    // Someone else's bot is not a chat of yours; its request to connect is under "Needs you".
     expect(within(nav).queryByText("Mo's bot")).toBeNull();
-    expect(within(nav).getByRole("link", { name: "1 request to talk with Fresh. Answer in its advanced settings." }).getAttribute("href")).toBe("/chats/bots/b_fresh/advanced#connections");
-    // The count is its own control, never part of the row that starts the chat.
-    expect(within(nav).getByRole("button", { name: /^Fresh/ }).textContent).not.toContain("request");
+    expect(within(nav).getByRole("button", { name: /^Fresh/ }).textContent).not.toContain("connect");
     // Bots messaging each other: their chats are listed too, read-only.
     expect(within(nav).getByText("Between bots")).toBeTruthy();
     expect(within(nav).getByRole("link", { name: /b_talked ↔ Fresh/ }).getAttribute("href")).toBe("/chats/dm_1");
@@ -127,7 +116,7 @@ describe("chat list", () => {
     });
     const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats", viewer });
     const nav = await screen.findByRole("navigation", { name: "Conversations" });
-    const requests = await within(nav).findByRole("link", { name: /^1 request to talk with Fresh/ });
+    const requests = await screen.findByRole("link", { name: /^Mo's bot asks to connect/ });
     requests.focus();
     await userEvent.keyboard("{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats/bots/b_fresh/advanced"));
@@ -144,27 +133,15 @@ describe("chat list", () => {
     expect(api.writes()).toEqual([{ method: "POST", path: "/api/conversations", body: { kind: "direct", botIds: ["b_fresh"] } }]);
   });
 
-  it("shows no request count on a workspace bot to a member, who cannot answer for it", async () => {
-    mockApi({
-      "GET /api/bots": () => ({ items: [{ ...bot("b_desk", 2), name: "Desk", createdBy: undefined }, bot("b_x", 3, { createdBy: "u_other", connectedBots: ["b_desk"] })] }),
-      "GET /api/conversations": () => ({ items: [] }),
-      "GET /api/computers": () => ({ items: [] }),
-    });
-    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats", viewer: testMember });
-    const nav = await screen.findByRole("navigation", { name: "Conversations" });
-    expect((await within(nav).findByRole("button", { name: /^Desk/ })).textContent).not.toContain("request");
-    expect(within(nav).queryByRole("link", { name: /request/ })).toBeNull();
-  });
-
   it("makes a new bot for a new chat and opens its chat", async () => {
     const api = list({
       "POST /api/bots": (body) => ({ ...bot("b_scout", 9), ...(body as object) }),
       "POST /api/conversations": () => direct("c_scout", "b_scout"),
     });
     const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    await userEvent.click(await screen.findByRole("button", { name: "New chat" }));
+    await userEvent.click(await screen.findByRole("button", { name: "New bot" }));
     // The dialog's code loads on first use; a cold test run transforms it first.
-    const dialog = await screen.findByRole("dialog", { name: "New chat" }, { timeout: 5000 });
+    const dialog = await screen.findByRole("dialog", { name: "New bot" }, { timeout: 5000 });
     // Name, colour and shape only; the server's defaults cover the rest.
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("Give the bot a name.")).toBeTruthy();
@@ -182,56 +159,11 @@ describe("chat list", () => {
   it("keeps the dialog open with the server's reason when the name is taken", async () => {
     list({ "POST /api/bots": () => Response.json({ error: { code: "conflict", message: "A bot named Fresh already exists." } }, { status: 409 }) });
     renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    await userEvent.click(await screen.findByRole("button", { name: "New chat" }));
-    const dialog = await screen.findByRole("dialog", { name: "New chat" });
+    await userEvent.click(await screen.findByRole("button", { name: "New bot" }));
+    const dialog = await screen.findByRole("dialog", { name: "New bot" });
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Fresh");
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("A bot named Fresh already exists.")).toBeTruthy();
-  });
-
-  it("shows a compact Pending approvals banner when approvals are waiting and hides it when empty", async () => {
-    list({
-      "GET /api/approvals": () => ({
-        items: [
-          {
-            conversationId: "conv_1",
-            conversationKind: "run",
-            conversationTitle: "Nightly",
-            messageId: "m1",
-            botId: "b_talked",
-            botName: "b_talked",
-            kind: "tool_approval",
-            generation: 1,
-            requestedAt: 1000,
-            calls: [],
-          },
-          {
-            conversationId: "conv_2",
-            conversationKind: "direct",
-            conversationTitle: "Chat",
-            messageId: "m2",
-            botId: "b_fresh",
-            botName: "Fresh",
-            kind: "tool_approval",
-            generation: 1,
-            requestedAt: 2000,
-            calls: [],
-          },
-        ],
-      }),
-    });
-    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    const banner = await screen.findByRole("link", { name: "Pending approvals, 2 pending" });
-    expect(banner.getAttribute("href")).toBe("/approvals");
-    expect(within(banner).getByText("Pending approvals")).toBeTruthy();
-    expect(within(banner).getByText("2")).toBeTruthy();
-  });
-
-  it("hides the Pending approvals banner when no approvals are pending", async () => {
-    list({ "GET /api/approvals": () => ({ items: [] }) });
-    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    await screen.findByText("Fresh");
-    expect(screen.queryByRole("link", { name: /Pending approvals/ })).toBeNull();
   });
 });
 

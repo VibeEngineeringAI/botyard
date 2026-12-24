@@ -30,7 +30,7 @@ export interface NavGroup {
  */
 export const sections = [
   { to: "/chats", label: "Chats", icon: Icon.Chats, tab: true },
-  { to: "/routines", label: "Automations", icon: Icon.Routines, tab: true },
+  { to: "/routines", label: "Routines", icon: Icon.Routines, tab: true },
   { to: "/library", label: "Knowledge", icon: LibraryIcon, tab: false },
   { to: "/marketplace", label: "Marketplace", icon: Icon.Marketplace, tab: false },
   { to: "/computers", label: "Computers", icon: Icon.Computers, tab: true },
@@ -90,7 +90,7 @@ const prefixed = (pathname: string, to: string) => pathname === to || pathname.s
 /**
  * The rail item to highlight for a path:
  * - Bots and Approvals live under Chats
- * - Webhooks live under Automations (/routines)
+ * - Webhooks live under Routines (/routines)
  * - Memory lives under Knowledge (/library)
  * - Models, Routing, Usage and Settings live under Admin (/models)
  */

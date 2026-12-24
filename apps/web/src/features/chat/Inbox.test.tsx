@@ -5,7 +5,7 @@ import type { ConversationListItem } from "@botyard/core";
 import type { List } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { Shell } from "../../app/Shell.tsx";
-import { fixtureBots, fixtureConversations, fixtureFetch } from "../../dev/fixtures.ts";
+import { fixtureBots, fixtureComputers, fixtureConversations, fixtureFetch } from "../../dev/fixtures.ts";
 import { applyEventToCache, dispatchWorkspaceEvent, resetWorkingBots } from "../../lib/events.ts";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
@@ -51,10 +51,28 @@ it("pages each inbox, including an empty filtered page, and searches the loaded 
   expect(screen.getByRole("link", { name: /Bot discussion/ })).toBeTruthy();
   expect(screen.getByText("Needs approval")).toBeTruthy();
   expect(screen.getByLabelText("2 unread")).toBeTruthy();
-  expect(screen.getByRole("img", { name: "Computer: Stopped" }).title).toBe("Computer: Stopped");
-  expect(screen.queryByText("Stopped")).toBeNull();
+  // A computer that is merely stopped is not news, and what waits for the person outranks "Working".
+  expect(screen.queryByRole("img", { name: /^Computer:/ })).toBeNull();
   act(() => dispatchWorkspaceEvent({ type: "bot.working", botId: atlas.id, conversationId: chat.id, active: true }));
+  expect(screen.queryByText("Working")).toBeNull();
+  expect(screen.getByText("Needs approval")).toBeTruthy();
+});
+
+it("shows one status per row: working, else a failed or busy computer", async () => {
+  const quiet = { ...chat, awaitingApproval: undefined, unread: 0 };
+  mockApi({
+    "GET /api/bots": () => ({ items: [atlas] }),
+    "GET /api/computers": () => ({ items: [{ ...fixtureComputers().find((c) => c.botId === atlas.id)!, state: "failed" }] }),
+    "GET /api/conversations": (_, url) => ({ items: url.searchParams.has("shared") || url.searchParams.get("kind") === "bot-dm" ? [] : [quiet] }),
+  });
+  renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+  // Failed is said in words, not only by the colour of an icon.
+  expect((await screen.findByRole("img", { name: "Computer: Failed" })).textContent).toBe("Failed");
+  act(() => dispatchWorkspaceEvent({ type: "bot.working", botId: atlas.id, conversationId: quiet.id, active: true }));
   expect(screen.getByText("Working")).toBeTruthy();
+  expect(screen.queryByRole("img", { name: /^Computer:/ })).toBeNull();
+  act(() => dispatchWorkspaceEvent({ type: "bot.working", botId: atlas.id, conversationId: quiet.id, active: false }));
+  expect(screen.getByRole("img", { name: "Computer: Failed" })).toBeTruthy();
 });
 
 it("counts each first-page chat once in both navigations and the title", async () => {
@@ -204,7 +222,7 @@ it("keeps member onboarding free of admin requests", async () => {
   const server = mockApi({ "GET /api/bots": empty, "GET /api/conversations": empty, "GET /api/computers": empty });
   renderWithProviders(<ChatsLayout />, undefined, { viewer: testMember, path: "/chats" });
   await screen.findByText("No chats yet");
-  fireEvent.click(screen.getByRole("button", { name: "Start a chat" }));
+  fireEvent.click(screen.getByRole("button", { name: "Make your first bot" }));
   await screen.findByText(/If your workspace uses the demo model/);
   expect(server.calls.some((c) => /providers|policies/.test(c.path))).toBe(false);
 });

@@ -1,5 +1,5 @@
 /**
- * "More options" in the New chat dialog opens the full new-bot form with what was
+ * "More options" in the New bot dialog opens the full new-bot form with what was
  * already chosen there, through the real app router and its history.
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -60,26 +60,26 @@ function open(path: string, { browser = false } = {}) {
   return router;
 }
 
-const form = () => screen.findByRole("heading", { level: 1, name: "New chat" }).then(() => screen.findByRole("textbox", { name: /^Name/ }));
+const form = () => screen.findByRole("heading", { level: 1, name: "New bot" }).then(() => screen.findByRole("textbox", { name: /^Name/ }));
 const checked = (group: string) => screen.getByRole("radiogroup", { name: group }).querySelector("[aria-checked=true]")?.getAttribute("aria-label");
 
 async function chooseInDialog(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole("button", { name: "New chat" }));
-  const dialog = within(await screen.findByRole("dialog", { name: "New chat" }));
+  await user.click(await screen.findByRole("button", { name: "New bot" }));
+  const dialog = within(await screen.findByRole("dialog", { name: "New bot" }));
   await user.type(dialog.getByRole("textbox", { name: "Name" }), "Invoice checker");
   await user.click(dialog.getByRole("radio", { name: PURPLE }));
   await user.click(dialog.getByRole("radio", { name: "hex" }));
   await user.click(dialog.getByRole("link", { name: "More options" }));
 }
 
-it("opens the full form with the name, colour and shape chosen in New chat, then creates that bot", async () => {
+it("opens the full form with the name, colour and shape chosen in New bot, then creates that bot", async () => {
   const server = serve();
   const user = userEvent.setup();
   const router = open("/chats");
   await chooseInDialog(user);
 
   const name = (await form()) as HTMLInputElement;
-  expect(screen.queryByRole("dialog", { name: "New chat" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "New bot" })).toBeNull();
   expect(name.value).toBe("Invoice checker");
   expect(checked("Colour")).toBe(PURPLE);
   expect(checked("Glyph")).toBe("hex");
@@ -112,7 +112,7 @@ it("asks before browser Back discards the carried draft, and Forward doesn't bri
   router.history.back();
   await user.click(within(await screen.findByRole("dialog", { name: "Leave without saving?" })).getByRole("button", { name: "Discard changes" }));
   await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
-  expect(screen.queryByRole("dialog", { name: "New chat" })).toBeNull();
+  expect(screen.queryByRole("dialog", { name: "New bot" })).toBeNull();
 
   router.history.forward();
   const name = (await form()) as HTMLInputElement;
@@ -133,14 +133,14 @@ it("opens a blank form on direct entry and from an untouched dialog, and a cance
   expect(screen.queryByText("Unsaved changes")).toBeNull();
 
   await router.navigate({ to: "/chats" });
-  await user.click(await screen.findByRole("button", { name: "New chat" }));
-  let dialog = within(await screen.findByRole("dialog", { name: "New chat" }));
+  await user.click(await screen.findByRole("button", { name: "New bot" }));
+  let dialog = within(await screen.findByRole("dialog", { name: "New bot" }));
   await user.type(dialog.getByRole("textbox", { name: "Name" }), "Throwaway");
   await user.click(dialog.getByRole("button", { name: "Cancel" }));
-  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New chat" })).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New bot" })).toBeNull());
 
-  await user.click(screen.getByRole("button", { name: "New chat" }));
-  dialog = within(await screen.findByRole("dialog", { name: "New chat" }));
+  await user.click(screen.getByRole("button", { name: "New bot" }));
+  dialog = within(await screen.findByRole("dialog", { name: "New bot" }));
   expect((dialog.getByRole("textbox", { name: "Name" }) as HTMLInputElement).value).toBe("");
   await user.click(dialog.getByRole("link", { name: "More options" }));
   name = (await form()) as HTMLInputElement;

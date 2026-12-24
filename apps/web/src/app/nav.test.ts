@@ -16,7 +16,7 @@ describe("active navigation section", () => {
     // Knowledge hub: Library and Memory share one rail section.
     ["/library", "/library", "/more"],
     ["/memory", "/library", "/more"],
-    // Automations: Routines and Webhooks share one rail section and tab.
+    // Routines and Webhooks share one rail section and tab.
     ["/routines", "/routines", "/routines"],
     ["/routines/r_1", "/routines", "/routines"],
     ["/webhooks", "/routines", "/routines"],
