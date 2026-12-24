@@ -22,10 +22,11 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
-import { clientBucket, loadAuthSettings, type AuthSettings } from "../../lib/security.ts";
+import { clientBucket, loadAuthSettings, webOriginAccepted, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
 import { createHash } from "node:crypto";
 import { readPicture } from "./pictures.ts";
+import { setupBanner, setupLinks } from "./setup-banner.ts";
 import { configureHashing, DEFAULT_COST, hashPassword, needsRehash, randomToken, secretEquals, sha256, verifyPassword } from "./passwords.ts";
 import { createSessionStore, type SessionStore } from "./sessions.ts";
 import { countAttempt, countPasswordAttempt, resetPasswordAttempts } from "./throttle.ts";
@@ -133,7 +134,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         ctx.log("auth", "BOTYARD_LOCAL_LOGIN=0 is ignored because single sign-on is not configured.");
       }
       if (settings.oidc) warnAboutBrowserReturn(ctx, settings);
-      await ensureFirstAdmin(ctx, cost, options.onSetupCode);
+      await ensureFirstAdmin(ctx, settings, cost, options.onSetupCode);
 
       async function signIn(c: Context, user: User, method: Session["method"]): Promise<LoginResult> {
         const signedIn = (await update<User>(ctx.docs, keys.workspace, keys.user(user.id), (current) =>
@@ -157,6 +158,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           local: { enabled: settings.localLogin },
           oidc: { enabled: Boolean(settings.oidc), name: settings.oidc?.name ?? "" },
         };
+        const pageAccepted = webOriginAccepted(settings, c.req.query("origin"));
+        config.origins = { publicUrl: ctx.config.publicUrl, ...(pageAccepted !== undefined && { pageAccepted }) };
         return c.json(config);
       });
 
@@ -167,7 +170,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         /** Throws unless setup is still open and `code` is one of its codes. */
         const checkSetup = <D extends { data: SetupDoc }>(setup: D | null, anyUser: boolean): D => {
           if (anyUser || !setup || setup.data.state !== "pending") {
-            throw new HttpError(409, "setup_done", "This workspace is already set up. Sign in instead.");
+            throw new HttpError(409, "setup_done", "This workspace is already set up. Sign in with your account.");
           }
           // Compare against every stored code without stopping at the first match.
           const matches = setup.data.codes.map((entry) => secretEquals(code, entry.hash));
@@ -723,7 +726,7 @@ function lastAdminGuard(after: User[]) {
  * processes start at once: the admin is created in one conditional
  * transaction, and every process's code is accepted.
  */
-async function ensureFirstAdmin(ctx: AppContext, cost: number, onSetupCode?: (code: string) => void) {
+async function ensureFirstAdmin(ctx: AppContext, settings: AuthSettings, cost: number, onSetupCode?: (code: string) => void) {
   if (await anyUserExists(ctx)) return;
   const env = ctx.config.env;
   if (env.BOTYARD_ADMIN_EMAIL && env.BOTYARD_ADMIN_PASSWORD) {
@@ -762,8 +765,11 @@ async function ensureFirstAdmin(ctx: AppContext, cost: number, onSetupCode?: (co
     const codes = current?.state === "pending" ? current.codes : [];
     return { state: "pending", codes: [...codes, { hash: sha256(normalizeCode(code)), createdAt: now }].slice(-SETUP_CODES_KEPT) };
   });
-  // The only place the code appears. It works until the first admin is created.
+  // The only places the code appears. It works until the first admin is created.
   ctx.log("auth", `No accounts exist yet. Create the first admin in the app with this one-time setup code: ${code}`);
+  // Also as plain text on stderr: in JSON log mode the line above is hard to spot, and stdout must stay JSON.
+  const links = setupLinks(code, ctx.config.publicUrl, settings.trustedOrigins, Boolean(ctx.config.env.BOTYARD_WEB_DIR?.trim()));
+  ctx.logger.notice(setupBanner(code, links, SETUP_CODES_KEPT));
   onSetupCode?.(code);
 }
 

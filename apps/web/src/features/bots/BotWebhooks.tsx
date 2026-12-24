@@ -8,6 +8,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { Button, Icon, Pill, Skeleton } from "../../ui/index.ts";
 import { useRoutines } from "../chat/hooks.ts";
 import { formatDateTime } from "../../lib/time.ts";
+import { PublicUrlWarning } from "../settings/PublicUrlWarning.tsx";
 
 /** Both bot views use the permission-filtered endpoint list and the same target matching. */
 export function BotWebhooks({ bot }: { bot: Bot }) {
@@ -58,6 +59,7 @@ export function BotWebhooks({ bot }: { bot: Bot }) {
         </p>
       ) : (
         <div className="flex flex-col gap-3">
+          {items[0] && <PublicUrlWarning url={items[0].url} isAdmin={isAdmin} />}
           {items.length > 0 && (
             <ul className="m-0 flex list-none flex-col divide-y divide-line p-0">
               {items.map((endpoint) => (

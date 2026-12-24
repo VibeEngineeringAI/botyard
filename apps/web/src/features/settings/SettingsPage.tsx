@@ -9,6 +9,7 @@ import { useViewer } from "../../lib/viewer.tsx";
 import { SettingsSection } from "./SettingsSection.tsx";
 import { StorageSection } from "./StorageSection.tsx";
 import { UsersSection } from "./UsersSection.tsx";
+import { PublicUrlWarning } from "./PublicUrlWarning.tsx";
 
 const workspaceSections = [
   { id: "storage", label: "Storage" },
@@ -116,6 +117,7 @@ function ServerSection({ settings }: { settings: SettingsView }) {
             : "Set BOTYARD_API_TOKEN on the server to let scripts call the API as an admin."}{" "}
           Webhooks and links use the public URL (BOTYARD_PUBLIC_URL).
         </p>
+        <PublicUrlWarning url={settings.publicUrl} isAdmin subject="Webhook URLs and shared links" />
       </Card>
     </SettingsSection>
   );

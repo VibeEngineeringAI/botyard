@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { keys } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import bots from "./index.ts";
@@ -125,4 +125,163 @@ it("reads Google's model list with x-goog-api-key and xAI's with a bearer token"
   } finally {
     await close();
   }
+});
+
+describe("testing a provider's connection", () => {
+  type Reply = Response | Error | ((url: URL, headers: Headers) => Response);
+  async function setup() {
+    const { app, close } = await createTestApp({ modules: [bots], config: { env: { BOTYARD_SEED: "off" } } });
+    const seen: { url: string; headers: Headers }[] = [];
+    let replies: Reply[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const headers = new Headers(init?.headers);
+      seen.push({ url: url.toString(), headers });
+      const reply = replies.shift();
+      if (!reply) throw new Error("No reply was set up for " + url.toString());
+      if (reply instanceof Error) throw reply;
+      return typeof reply === "function" ? reply(url, headers) : reply;
+    });
+    async function add(body: object) {
+      const res = await app.request("/api/providers", { method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" } });
+      return (await res.json()) as { id: string };
+    }
+    async function test(id: string, ...next: Reply[]) {
+      replies = next;
+      seen.length = 0;
+      const res = await app.request(`/api/providers/${id}/test`, { method: "POST" });
+      expect(res.status).toBe(200);
+      expect(replies, "every reply set up was used").toEqual([]);
+      return (await res.json()) as { ok: boolean; code: string; message: string; latencyMs: number };
+    }
+    return { app, close, add, test, seen };
+  }
+  const list = (...ids: string[]) => Response.json({ data: ids.map(id => ({ id })) });
+  const fetchFailed = (code: string) => Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error(`getaddrinfo ${code} sk-or-secret`), { code }) });
+
+  it("checks an OpenRouter key against the key endpoint, then counts the models", async () => {
+    const { close, add, test, seen } = await setup();
+    try {
+      const { id } = await add({ name: "OpenRouter", kind: "openrouter", apiKey: "sk-or-good" });
+      expect(await test(id, Response.json({ data: { label: "sk-or-…" } }), list("a", "b", "c"))).toMatchObject({
+        ok: true, code: "ok", message: "Connected. The key works and 3 models are available.", latencyMs: expect.any(Number),
+      });
+      expect(seen.map(s => s.url)).toEqual(["https://openrouter.ai/api/v1/key", "https://openrouter.ai/api/v1/models"]);
+      expect(seen[0]!.headers.get("authorization")).toBe("Bearer sk-or-good");
+
+      // The public model list would pass a bad key; the key endpoint does not.
+      const rejected = await test(id, new Response("invalid key sk-or-good", { status: 401 }));
+      expect(rejected).toMatchObject({ ok: false, code: "key_rejected", message: "The API key was rejected. Check that it's correct and active." });
+      expect(seen).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  });
+
+  it("says when no key is saved for a vendor that needs one, without calling it", async () => {
+    const { close, add, test, seen } = await setup();
+    try {
+      for (const kind of ["openrouter", "openai", "anthropic", "google", "xai"]) {
+        const { id } = await add({ name: kind, kind });
+        expect(await test(id)).toMatchObject({ ok: false, code: "no_key", message: "No API key is saved for this provider." });
+      }
+      expect(seen).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  it.each([
+    ["openai", 401], ["xai", 403], ["anthropic", 401], ["google", 400], ["google", 403],
+  ])("reports a %s key refused with HTTP %i as rejected", async (kind, status) => {
+    const { close, add, test } = await setup();
+    try {
+      const { id } = await add({ name: kind, kind, apiKey: "bad-key" });
+      expect(await test(id, new Response("{}", { status }))).toMatchObject({ ok: false, code: "key_rejected", message: "The API key was rejected. Check that it's correct and active." });
+    } finally {
+      await close();
+    }
+  });
+
+  it("confirms a first-party key with the model list, which needs it", async () => {
+    const { close, add, test, seen } = await setup();
+    try {
+      const { id } = await add({ name: "Gemini", kind: "google", apiKey: "g-good" });
+      expect(await test(id, Response.json({ models: [{ name: "models/gemini-3-pro" }] }))).toMatchObject({
+        ok: true, code: "ok", message: "Connected. The key works and 1 model is available.",
+      });
+      expect(seen[0]!.headers.get("x-goog-api-key")).toBe("g-good");
+    } finally {
+      await close();
+    }
+  });
+
+  it("tells whether an OpenAI-compatible server checks the key", async () => {
+    const { close, add, test, seen } = await setup();
+    try {
+      const keyed = await add({ name: "Gateway", kind: "openai-compatible", baseUrl: "http://gateway.test/v1", apiKey: "gw-key" });
+      // Refuses the request without the key: the key was checked.
+      const guarded = (url: URL, headers: Headers) => headers.has("authorization") ? list("m1", "m2") : new Response("", { status: 401 });
+      expect(await test(keyed.id, guarded, guarded)).toMatchObject({ ok: true, code: "ok", message: "Connected. The key works and 2 models are available." });
+      expect(seen.map(s => s.headers.get("authorization"))).toEqual(["Bearer gw-key", null]);
+
+      // Answers without it too: say so instead of claiming the key works.
+      expect(await test(keyed.id, list("m1"), list("m1"))).toMatchObject({
+        ok: true, code: "key_not_checked", message: "Connected, and 1 model is available. This server also answers without a key, so the saved key wasn't checked.",
+      });
+
+      const open = await add({ name: "Ollama", kind: "openai-compatible", baseUrl: "http://ollama.test:11434/v1" });
+      expect(await test(open.id, list("llama", "qwen"))).toMatchObject({
+        ok: true, code: "key_not_checked", message: "Connected, and 2 models are available. This server doesn't require an API key.",
+      });
+      expect(await test(open.id, new Response("", { status: 401 }))).toMatchObject({
+        ok: false, code: "no_key", message: "This server requires an API key, and none is saved.",
+      });
+    } finally {
+      await close();
+    }
+  });
+
+  it("explains rate limits, DNS and connection failures, timeouts and server errors without echoing them", async () => {
+    const { close, add, test } = await setup();
+    try {
+      const { id } = await add({ name: "OpenAI", kind: "openai", apiKey: "sk-secret" });
+      const cases: [Reply, string, string][] = [
+        [new Response("slow down sk-secret", { status: 429 }), "rate_limited", "The provider is limiting requests right now (HTTP 429). Wait a minute and test again."],
+        [fetchFailed("ENOTFOUND"), "unreachable", "Couldn't find the provider's address. Check the base URL and your DNS."],
+        [fetchFailed("ECONNREFUSED"), "unreachable", "The provider refused the connection. Check the base URL and that the server is running."],
+        [new TypeError("fetch failed sk-secret"), "unreachable", "Couldn't reach the provider. Check the base URL and your network connection."],
+        [new Response("", { status: 503 }), "provider_error", "The provider returned HTTP 503 (Service Unavailable). It may be down; try again shortly."],
+        [new Response("", { status: 404 }), "provider_error", "The provider returned HTTP 404 (Not Found). Check the base URL."],
+        [new Response("not json sk-secret"), "bad_response", "The provider returned an invalid model list."],
+      ];
+      for (const [reply, code, message] of cases) {
+        const result = await test(id, reply);
+        expect(result).toMatchObject({ ok: false, code, message });
+        expect(JSON.stringify(result)).not.toContain("sk-secret");
+      }
+
+      const controller = new AbortController();
+      vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
+      expect(await test(id, () => {
+        controller.abort();
+        throw new DOMException("aborted", "AbortError");
+      })).toMatchObject({ ok: false, code: "timeout", message: "The provider didn't answer within 10 seconds. Check the base URL, or try again." });
+    } finally {
+      await close();
+    }
+  });
+
+  it("gives the model list routes the same plain reason for a rejected key", async () => {
+    const { app, close, add } = await setup();
+    try {
+      const { id } = await add({ name: "Anthropic", kind: "anthropic", apiKey: "sk-ant-bad" });
+      vi.mocked(globalThis.fetch).mockImplementation(async () => new Response("", { status: 401 }));
+      const res = await app.request(`/api/providers/${id}/models`);
+      expect(res.status).toBe(502);
+      expect((await res.json()).error.message).toBe("The API key was rejected. Check that it's correct and active.");
+    } finally {
+      await close();
+    }
+  });
 });
