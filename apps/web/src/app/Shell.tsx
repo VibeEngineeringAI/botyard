@@ -13,7 +13,7 @@ import { CommandPalette } from "./CommandPalette.tsx";
 import { accountSection, adminSection, railSectionFor, sections, tabSectionFor, visibleNav } from "./nav.ts";
 
 /**
- * Desktop (≥900px): 76px icon-and-label rail + the page. The page decides its
+ * Desktop (≥900px): 88px icon-and-label rail + the page. The page decides its
  * own columns (list 280px, main, right panel 320px).
  * Phone: the page fills the screen and a bottom tab bar replaces the rail. The
  * tab bar hides inside a chat thread so the composer gets the space.
@@ -145,7 +145,7 @@ function Rail({
   return (
     <nav
       aria-label="Primary"
-      className="hidden w-[76px] shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-1.5 py-3 shell:flex"
+      className="hidden w-[88px] shrink-0 flex-col items-center gap-1 border-r border-line bg-surface px-1.5 py-3 shell:flex"
     >
       <div
         aria-label="Botyard"
@@ -227,12 +227,12 @@ function RailLink({
       title={label}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "flex w-full flex-col items-center justify-center gap-0.5 rounded-control px-1 py-1.5 text-subtle hover:bg-sunken hover:text-ink hover:no-underline",
-        active && "bg-sunken text-ink",
+        "flex w-full flex-col items-center justify-center gap-0.5 rounded-control px-1 py-1.5 hover:bg-sunken hover:text-ink hover:no-underline",
+        active ? "bg-sunken text-ink" : "text-subtle",
       )}
     >
       {icon}
-      <span aria-hidden="true" className="max-w-full truncate text-[10px] font-medium leading-tight">
+      <span aria-hidden="true" className="max-w-full truncate text-[11px] font-medium leading-tight">
         {shortLabel}
       </span>
     </Link>
@@ -276,8 +276,8 @@ function TabLink({ to, label, ariaLabel, icon, active }: { to: string; label: st
       aria-label={ariaLabel ?? label}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "flex min-h-14 flex-1 flex-col items-center justify-center gap-0.5 text-[11.5px] font-medium text-subtle hover:no-underline",
-        active && "text-accent",
+        "flex min-h-14 flex-1 flex-col items-center justify-center gap-0.5 text-[11.5px] font-medium hover:no-underline",
+        active ? "text-accent" : "text-subtle",
       )}
     >
       {icon}

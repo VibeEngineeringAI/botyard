@@ -159,8 +159,8 @@ describe("chat list", () => {
       "POST /api/conversations": () => direct("c_scout", "b_scout"),
     });
     const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    await userEvent.click(await screen.findByRole("button", { name: "New chat" }));
-    const dialog = await screen.findByRole("dialog", { name: "New chat" });
+    await userEvent.click(await screen.findByRole("button", { name: "New bot" }));
+    const dialog = await screen.findByRole("dialog", { name: "New bot" });
     // Name, colour and shape only; the server's defaults cover the rest.
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("Give the bot a name.")).toBeTruthy();
@@ -178,8 +178,8 @@ describe("chat list", () => {
   it("keeps the dialog open with the server's reason when the name is taken", async () => {
     list({ "POST /api/bots": () => Response.json({ error: { code: "conflict", message: "A bot named Fresh already exists." } }, { status: 409 }) });
     renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
-    await userEvent.click(await screen.findByRole("button", { name: "New chat" }));
-    const dialog = await screen.findByRole("dialog", { name: "New chat" });
+    await userEvent.click(await screen.findByRole("button", { name: "New bot" }));
+    const dialog = await screen.findByRole("dialog", { name: "New bot" });
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Fresh");
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("A bot named Fresh already exists.")).toBeTruthy();
