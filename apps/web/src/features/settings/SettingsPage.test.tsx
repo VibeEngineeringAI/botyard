@@ -245,7 +245,7 @@ describe("storage", () => {
     });
     renderWithProviders(<SettingsPage />);
     const nav = await screen.findByRole("complementary", { name: "Settings sections" });
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Storage", "Server", "Users"]);
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Setup", "Storage", "Server", "Users"]);
 
     const aws = await screen.findByLabelText("AWS environment variables");
     expect(within(aws).getByText("BOTYARD_DYNAMODB_TABLE").parentElement!.textContent).toContain("not set");

@@ -26,6 +26,7 @@ import { createSecretsFromEnv, parseSecretKeyring, type SecretKeyring } from "./
 import { checkStaticWebDir, compressJsonResponses, createStaticWebMiddleware, describeStaticWebDirProblem } from "./lib/static-web.ts";
 import { createWebHelpMiddleware, webHelpLogLine } from "./lib/web-help.ts";
 import { createTelemetry, instrumentDocumentStore, instrumentObjectStore, observabilityMiddleware } from "./lib/telemetry.ts";
+import { checkEnv } from "./setup/check-env.ts";
 import { openStorage } from "./storage.ts";
 
 import settings from "./modules/settings/index.ts";
@@ -234,6 +235,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     ],
   });
 
+  // Said, not enforced: an upgrade must not stop a server over a setting that was already being ignored.
+  for (const problem of checkEnv(config.env)) log.warn("settings", problem.message, { setting: problem.name });
   checkSecretKey(config, log);
   const telemetry = createTelemetry({ env: config.env, log });
   const secretEnv = { ...config.env, ...(config.secretKey ? { BOTYARD_SECRET_KEY: config.secretKey } : {}) };

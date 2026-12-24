@@ -128,6 +128,24 @@ describe("single sign-on", () => {
     expect((await again.browser.request("GET", "/api/auth/me")).json.id).toBe(me.id);
   });
 
+  it("lets the first admin in by name when only invited people may join, and nobody else", async () => {
+    const { h, provider } = await start({ BOTYARD_ADMIN_EMAIL: "", BOTYARD_ADMIN_PASSWORD: "", BOTYARD_OIDC_AUTO_CREATE: "0" });
+    const oidc = async () => (await h.client().request("GET", "/api/auth/config")).json;
+    expect(await oidc()).toMatchObject({ setupRequired: true, oidc: { namesAdmins: true } });
+    const stranger = await flow(h, provider, person("x", "x@example.org", { groups: ["botyard-admins"] }));
+    expect(authError(stranger.callback)).toBe("no_account");
+    const boss = await flow(h, provider, person("b", "boss@example.org"));
+    expect((await boss.browser.request("GET", "/api/auth/me")).json.role).toBe("admin");
+    expect(await oidc()).toMatchObject({ setupRequired: false, oidc: { enabled: true, name: "Pocket ID" } });
+    expect((await oidc()).oidc).not.toHaveProperty("namesAdmins");
+  });
+
+  it("asks for the setup code when no named admin could get in", async () => {
+    const invitedOnly = await start({ BOTYARD_ADMIN_EMAIL: "", BOTYARD_ADMIN_PASSWORD: "", BOTYARD_OIDC_AUTO_CREATE: "0", BOTYARD_ADMIN_EMAILS: "" });
+    const unmapped = await start({ BOTYARD_ADMIN_EMAIL: "", BOTYARD_ADMIN_PASSWORD: "", BOTYARD_OIDC_ADMIN_CLAIM: "", BOTYARD_OIDC_ADMIN_VALUE: "", BOTYARD_ADMIN_EMAILS: "" });
+    for (const { h } of [invitedOnly, unmapped]) expect((await h.client().request("GET", "/api/auth/config")).json).toEqual(expect.objectContaining({ setupRequired: true, oidc: { enabled: true, name: "Pocket ID" } }));
+  });
+
   it("makes admins from the configured claim or email list", async () => {
     const { h, provider } = await start();
     const byGroup = await flow(h, provider, person("g", "g@example.org", { groups: ["staff", "botyard-admins"] }));

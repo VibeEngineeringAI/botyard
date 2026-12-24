@@ -60,6 +60,7 @@ import type {
   RoutineRun,
   RoutineWithWebhook,
   SettingsView,
+  SetupReport,
   StorageTestResult,
   WebhookAck,
   WebhookDelivery,
@@ -338,6 +339,7 @@ export const api = {
 
   settings: {
     get: () => get<SettingsView>("/api/settings"),
+    setup: () => get<SetupReport>("/api/settings/setup"),
     testStorage: () => post<StorageTestResult>("/api/settings/storage/test"),
   },
 

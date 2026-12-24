@@ -101,7 +101,13 @@ export interface AuthConfig {
   /** True when no user exists yet and the first admin must be created (see POST /api/auth/setup). */
   setupRequired: boolean;
   local: { enabled: boolean };
-  oidc: { enabled: boolean; /** Button label, e.g. "Pocket ID". */ name: string };
+  oidc: {
+    enabled: boolean;
+    /** Button label, e.g. "Pocket ID". */
+    name: string;
+    /** Only while `setupRequired`: the provider names the admins, so the first one can sign in with it and needs no setup code. */
+    namesAdmins?: boolean;
+  };
   /**
    * So a client can tell before submitting that its own address would get 403
    * `forbidden_origin`. Missing from servers older than this field.

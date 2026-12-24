@@ -92,6 +92,8 @@ To serve the web app without Vite's dev server, build it (`pnpm --filter @botyar
 
 ## Environment
 
+[SETTINGS.md](SETTINGS.md) lists every variable; the sections below explain the main ones. `pnpm botyard setup` writes the ones most installs need, and `pnpm botyard doctor` checks them. Docker Compose, `pnpm dev` and `doctor` read `.env` in the repository's folder. Switches take only `1` or `0`: any other value, such as `true`, is ignored. The server logs a warning at startup for a misspelt name or an unusable value.
+
 ### Server
 
 | Variable | Default | Meaning |
@@ -172,7 +174,7 @@ The web build already carries its full policy in a meta tag, written by the buil
 | `BOTYARD_OIDC_ADMIN_CLAIM`, `BOTYARD_OIDC_ADMIN_VALUE` | People whose ID token (or userinfo) claim contains this value become admins, e.g. `groups` + `botyard-admins`. Dotted paths work (`realm_access.roles`). |
 | `BOTYARD_ADMIN_EMAILS` | Comma-separated verified emails that become admins on single sign-on. |
 | | With either mapping configured, the role follows it at every single sign-on, both ways: someone the provider no longer names becomes a member (their sessions end), unless they are the last enabled admin. Without a mapping, roles are managed in Botyard and sign-in never changes them. |
-| `BOTYARD_OIDC_AUTO_CREATE` | Default on: unknown people get a member account. `0` admits only people an admin has added (matched by verified email). |
+| `BOTYARD_OIDC_AUTO_CREATE` | Default on: unknown people get a member account. `0` admits only people an admin has added (matched by verified email) and those in `BOTYARD_ADMIN_EMAILS`. |
 | `BOTYARD_OIDC_TRUST_EMAIL` | `1` accepts the provider's email without `email_verified: true` (only for providers that verify every address themselves). |
 
 The flow is the authorization-code flow with PKCE (S256), a random `state` bound to the browser by a short-lived cookie and used once, and a `nonce`. The ID token's signature is checked against the provider's JWKS (RS*, PS*, ES*, EdDSA; `none` and HMAC are refused), along with issuer, audience, `azp`, expiry and nonce. A person is matched by provider identity first, then by verified email (linking it to the existing account); otherwise a member is created. Admin rules only promote: demoting someone is done in Botyard.
@@ -193,7 +195,7 @@ BOTYARD_LOCAL_LOGIN=0 \
 BOTYARD_SECRET_KEY=... pnpm --filter @botyard/server start
 ```
 
-The sign-in screen shows "Sign in with Pocket ID"; you become an admin on first sign-in, everyone else in Pocket ID becomes a member. Keycloak works the same way with `BOTYARD_OIDC_ISSUER=https://kc.example.org/realms/<realm>` and `BOTYARD_OIDC_ADMIN_CLAIM=realm_access.roles`.
+While no account exists and `BOTYARD_ADMIN_EMAILS` or an admin claim is set, the first screen offers single sign-on instead of asking for the setup code, which still works at `/setup`. The sign-in screen shows "Sign in with Pocket ID"; you become an admin on first sign-in, everyone else in Pocket ID becomes a member. Keycloak works the same way with `BOTYARD_OIDC_ISSUER=https://kc.example.org/realms/<realm>` and `BOTYARD_OIDC_ADMIN_CLAIM=realm_access.roles`.
 
 ### Multiple processes
 

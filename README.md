@@ -10,16 +10,17 @@ Botyard is a self-hosted, open-source workspace for running a team of always-on 
 
 ## Quickstart
 
-### Option 1: Docker Compose (single container, ~30 seconds)
+### Option 1: Docker Compose (single container)
 
 Starts a single all-in-one container serving both the web app and API on port `8787`, with persistent storage in the `botyard-data` volume (and an auto-generated encryption key saved at `/data/secret-key`).
 
 ```bash
-# Optional: pass one or more model provider keys (or add them later in Settings)
-export OPENAI_API_KEY="sk-..."          # or OPENROUTER_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY / XAI_API_KEY
-
-docker compose up --build
+pnpm install
+pnpm botyard setup          # asks for the address, a model provider and how people sign in, then writes .env
+docker compose up --build -d
 ```
+
+To try it on your own machine you can skip the first two lines: every setting has a default, and you can add a model provider in the app.
 
 To create your first admin account, find the one-time setup code in the logs and open the link printed next to it, which fills the code in:
 
@@ -52,6 +53,17 @@ BOTYARD_WEB_DIR="$PWD/apps/web/dist" pnpm --filter @botyard/server start
 
 Open [http://localhost:8787](http://localhost:8787).
 
+## Setting up for a team
+
+`pnpm botyard setup` writes a `.env` for Docker Compose, or Helm values and a Secret for Kubernetes. It knows what Microsoft Entra ID, Okta, Google Workspace, Keycloak and other OpenID Connect providers need, gives you the redirect address to register, and checks that the provider answers. The admins you name then sign in with it directly, with no setup code. Every question has a flag, so scripts can run it too (`pnpm botyard --help`).
+
+`pnpm botyard doctor` checks settings, address, storage, disk space, sign-in, models and people, and says how to fix what it finds. Admins see the same list in the app under **Settings → Setup**. Run it inside a deployment with:
+
+```bash
+docker compose exec botyard node src/cli.ts doctor
+kubectl -n botyard exec deploy/botyard-server -- node src/cli.ts doctor
+```
+
 ## Model providers & sample team
 
 Without any API keys, Botyard starts with a key-less built-in demo model so you can explore the workspace right away. Any of these environment variables set before first start are encrypted and registered automatically:
@@ -68,6 +80,7 @@ Set `BOTYARD_SEED=on` before first start to create four sample bots (Atlas, Juno
 
 ## Documentation
 
+- [Settings (`docs/SETTINGS.md`)](docs/SETTINGS.md) — every environment variable, what it accepts and its default.
 - [Running Botyard (`docs/RUNNING.md`)](docs/RUNNING.md) — configuration, accounts & OIDC SSO, computers, cloud storage, backups, and testing.
 - [Kubernetes & Production Deploy (`deploy/README.md`)](deploy/README.md) — Helm chart, separate API/web/runner deployments, Landlock/Shirudo worker isolation, and S3 migration.
 - [Web Client (`apps/web/README.md`)](apps/web/README.md) — frontend architecture and development notes.

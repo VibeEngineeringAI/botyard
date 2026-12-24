@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Navigate, useRouter, useSearch } from "@tanstack/react-router";
+import { Link, Navigate, useRouter, useSearch } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import type { AuthConfig } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -80,7 +80,8 @@ export function SignInPage() {
       </AuthLayout>
     );
   }
-  if (config.data.setupRequired) return <Navigate to="/setup" replace />;
+  // An admin the identity provider names can sign in right away; everyone else starts with the setup code.
+  if (config.data.setupRequired && !(config.data.oidc.namesAdmins && ssoRoute() !== "unavailable")) return <Navigate to="/setup" replace />;
   return <SignInForms config={config.data} redirect={redirect} reason={search.reason} authError={search.authError} />;
 }
 
@@ -145,11 +146,20 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
   const ssoHere = config.oidc.enabled && route !== "unavailable";
   const ssoElsewhere = config.oidc.enabled && route === "unavailable";
   const ssoName = config.oidc.name || "single sign-on";
+  // Nobody has a password yet: the first admin comes in through the provider, or with the setup code.
+  const firstSignIn = config.setupRequired;
+  const passwordForm = config.local.enabled && !firstSignIn;
   const nothingEnabled = !config.local.enabled && !config.oidc.enabled;
   return (
     <AuthLayout
       title="Sign in to Botyard"
-      subtitle={reason === "expired" ? undefined : "Use the account your workspace admin gave you."}
+      subtitle={
+        firstSignIn
+          ? `Nobody has signed in yet. Continue with ${ssoName} as one of the admins named on the server.`
+          : reason === "expired"
+            ? undefined
+            : "Use the account your workspace admin gave you."
+      }
       footer={<ServerAddress />}
     >
       {reason === "expired" && <FormNotice tone="info">Your session ended. Sign in again to pick up where you left off.</FormNotice>}
@@ -167,7 +177,7 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
 
       {ssoHere && (
         <div className="flex flex-col gap-2">
-          <Button variant={config.local.enabled ? "secondary" : "primary"} className="w-full" onClick={() => void startSso()} disabled={waitingForBrowser}>
+          <Button variant={passwordForm ? "secondary" : "primary"} className="w-full" onClick={() => void startSso()} disabled={waitingForBrowser}>
             Continue with {ssoName}
           </Button>
           {waitingForBrowser && (
@@ -181,7 +191,13 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
         </div>
       )}
 
-      {ssoHere && config.local.enabled && (
+      {firstSignIn && config.local.enabled && (
+        <p className="m-0 text-center text-[13px] text-subtle">
+          Or <Link to="/setup">set up with the code from the server log</Link>.
+        </p>
+      )}
+
+      {ssoHere && passwordForm && (
         <div className="flex items-center gap-3 text-[12px] text-subtle" aria-hidden="true">
           <span className="h-px flex-1 bg-line" />
           or
@@ -189,7 +205,7 @@ function SignInForms({ config, redirect, reason, authError }: { config: AuthConf
         </div>
       )}
 
-      {config.local.enabled && (
+      {passwordForm && (
         <form className="flex flex-col gap-4" onSubmit={onSubmit} aria-label="Sign in with email">
           <Field label="Email">
             {({ id, describedBy }) => <Input id={id} aria-describedby={describedBy} name="email" type="email" autoComplete="username" required autoFocus />}

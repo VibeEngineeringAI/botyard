@@ -23,6 +23,8 @@
  *   GET    /api/health/ready                         -> Health
  *   GET    /api/features                             -> WorkspaceFeatures
  *   GET    /api/settings                             -> SettingsView                      [admin]
+ *   GET    /api/settings/setup                       -> SetupReport                       [admin] (runs the checks of `botyard doctor`: it reaches
+ *                                                       the stores, the public address and the identity provider)
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
  *   GET    /api/settings/secrets/status              -> SecretInventory                   [admin]
  *   POST   /api/settings/secrets/rotate              -> SecretRotationReport              [admin]
@@ -354,6 +356,23 @@ export interface SettingsView {
   publicUrl: string;
   auth: { tokenRequired: boolean };
   storage: { documents: string; objects: string; drivers: StorageDriverView[] };
+}
+
+/** `todo`: nothing is broken, but a team would want it done. */
+export type SetupCheckStatus = "ok" | "todo" | "warning" | "error";
+
+/** One thing a workspace needs to be ready for a team. Never contains a secret value. */
+export interface SetupCheck {
+  id: "settings" | "address" | "encryption" | "documents" | "objects" | "disk" | "computers" | "sso" | "models" | "people";
+  title: string;
+  status: SetupCheckStatus;
+  message: string;
+  /** What to do about it, as plain sentences. */
+  fix?: string;
+}
+
+export interface SetupReport {
+  checks: SetupCheck[];
 }
 
 /** Non-secret server feature flags readable by any signed-in user. */

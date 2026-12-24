@@ -22,7 +22,7 @@ import { HttpError, notFound, type AppContext, type ServerModule } from "../../c
 import { requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson, update } from "../../lib/http.ts";
 import { clearCookie, cookieValue, sessionCookie } from "../../lib/cookies.ts";
-import { clientBucket, loadAuthSettings, webOriginAccepted, type AuthSettings } from "../../lib/security.ts";
+import { clientBucket, loadAuthSettings, ssoAdmitsAdmins, ssoNamesAdmins, webOriginAccepted, type AuthSettings } from "../../lib/security.ts";
 import { createOidc, OidcError, type Identity, type Oidc } from "./oidc.ts";
 import { createHash } from "node:crypto";
 import { readPicture } from "./pictures.ts";
@@ -153,10 +153,15 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
 
       app.get("/api/auth/config", async (c) => {
         const setup = await ctx.docs.get<SetupDoc>(keys.workspace, keys.authSetup);
+        const setupRequired = setup?.data.state === "pending" && !(await anyUserExists(ctx));
         const config: AuthConfig = {
-          setupRequired: setup?.data.state === "pending" && !(await anyUserExists(ctx)),
+          setupRequired,
           local: { enabled: settings.localLogin },
-          oidc: { enabled: Boolean(settings.oidc), name: settings.oidc?.name ?? "" },
+          oidc: {
+            enabled: Boolean(settings.oidc),
+            name: settings.oidc?.name ?? "",
+            ...(setupRequired && ssoAdmitsAdmins(settings.oidc) ? { namesAdmins: true } : {}),
+          },
         };
         const pageAccepted = webOriginAccepted(settings, c.req.query("origin"));
         config.origins = { publicUrl: ctx.config.publicUrl, ...(pageAccepted !== undefined && { pageAccepted }) };
@@ -526,7 +531,7 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
         const admin = provider.isAdmin(identity);
         // With an admin mapping, the identity provider decides the role at every sign-in, both
         // ways. Without one, roles are managed here and sign-in leaves them alone.
-        const mapped = Boolean(settings.oidc && (settings.oidc.adminEmails.size || (settings.oidc.adminClaim && settings.oidc.adminValue !== undefined)));
+        const mapped = ssoNamesAdmins(settings.oidc);
         const promote = async (user: User): Promise<User> => {
           const role = admin ? "admin" : "member";
           if (!mapped || user.role === role) return user;
@@ -565,7 +570,8 @@ export function createAuthModule(options: AuthOptions = {}): ServerModule {
           ]);
           return promote(data);
         }
-        if (!settings.oidc?.autoCreate) throw new HttpError(403, "no_account", "There is no Botyard account for you yet. Ask an admin to add you.");
+        // Naming someone in BOTYARD_ADMIN_EMAILS is adding them; otherwise the first admin could never get in.
+        if (!settings.oidc?.autoCreate && !settings.oidc?.adminEmails.has(identity.email)) throw new HttpError(403, "no_account", "There is no Botyard account for you yet. Ask an admin to add you.");
         const now = ctx.now();
         const user: User = {
           id: newId("usr", now),

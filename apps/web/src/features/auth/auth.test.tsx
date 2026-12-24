@@ -176,6 +176,27 @@ describe("sign-in", () => {
   });
 });
 
+describe("first sign-in through the identity provider", () => {
+  it("offers it to the admin the server names, with the setup code as the other way in", async () => {
+    mockApi({
+      "GET /api/auth/config": () => config({ setupRequired: true, oidc: { enabled: true, name: "Microsoft", namesAdmins: true } }),
+      "GET /api/auth/me": () => signedOut(),
+    });
+    const { router } = renderApp("/chats");
+    expect(await screen.findByRole("button", { name: "Continue with Microsoft" })).toBeTruthy();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    await userEvent.click(screen.getByRole("link", { name: /set up with the code/ }));
+    expect(await screen.findByLabelText("Setup code")).toBeTruthy();
+    expect(router.state.location.pathname).toBe("/setup");
+  });
+
+  it("asks for the setup code when the provider names no admins", async () => {
+    mockApi({ "GET /api/auth/config": () => config({ setupRequired: true, oidc: { enabled: true, name: "Microsoft" } }), "GET /api/auth/me": () => signedOut() });
+    renderApp("/chats");
+    expect(await screen.findByLabelText("Setup code")).toBeTruthy();
+  });
+});
+
 describe("setup", () => {
   it("creates the first admin with the code from the server log", async () => {
     let setupDone = false;

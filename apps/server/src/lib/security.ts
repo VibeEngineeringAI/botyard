@@ -127,6 +127,16 @@ export function loadAuthSettings(config: Pick<Config, "publicUrl" | "env">): Aut
   };
 }
 
+/** Whether single sign-on decides who is an admin (at every sign-in, both ways). */
+export function ssoNamesAdmins(oidc: OidcSettings | undefined): boolean {
+  return Boolean(oidc && (oidc.adminEmails.size || (oidc.adminClaim && oidc.adminValue !== undefined)));
+}
+
+/** Whether an admin it names gets in without an account made here first, so it can bring in the first one. */
+export function ssoAdmitsAdmins(oidc: OidcSettings | undefined): boolean {
+  return ssoNamesAdmins(oidc) && Boolean(oidc!.adminEmails.size || oidc!.autoCreate);
+}
+
 function isLoopback(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }

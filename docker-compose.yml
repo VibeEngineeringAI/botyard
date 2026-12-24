@@ -6,7 +6,13 @@ services:
       target: all-in-one
     ports:
       - "${BOTYARD_PORT:-8787}:8787"
+    # Every setting in .env reaches the server; `pnpm botyard setup` writes that file.
+    env_file:
+      - path: .env
+        required: false
+    # These win over .env: they are how the container is built, or need a default.
     environment:
+      BOTYARD_WEB_DIR: "/app/web"
       BOTYARD_PORT: "8787"
       BOTYARD_PUBLIC_URL: "${BOTYARD_PUBLIC_URL:-http://localhost:${BOTYARD_PORT:-8787}}"
       BOTYARD_DATA_DIR: "/data"
