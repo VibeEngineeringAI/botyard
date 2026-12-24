@@ -1,7 +1,7 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, memo, useCallback, useContext, useMemo, useState } from "react";
-import type { Bot, Computer, Conversation, ConversationListItem } from "@botyard/core";
+import type { Bot, Computer, ComputerState, Conversation, ConversationListItem } from "@botyard/core";
 import { mayManage as mayManageRule } from "@botyard/core/rules";
 import { api, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
@@ -46,7 +46,7 @@ export const useNewChat = () => useContext(NewChatContext);
  * and the detail are separate screens.
  *
  * A bot and your chat with it are one thing: the list has a row per bot, and a
- * new chat is a new bot. Group chats and chats between bots are listed below.
+ * new bot opens its own chat. Group chats and chats between bots are listed below.
  */
 export function ChatsLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -103,11 +103,11 @@ export function ChatsIndex() {
         title="Pick a chat"
         action={
           <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
-            Start a new chat
+            Make a new bot
           </button>
         }
       >
-        Each bot is one chat. Choose one on the left, or start a new chat to make a new bot.
+        Each bot has one chat. Choose one on the left, or make another.
       </EmptyState>
     </main>
   );
@@ -241,7 +241,7 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
             <IconButton label="New group" variant="secondary" className="max-shell:size-11" onClick={() => setGroupOpen(true)}>
               <Icon.Group size={16} />
             </IconButton>
-            <IconButton label="New chat" variant="secondary" className="max-shell:size-11" onClick={newChat}>
+            <IconButton label="New bot" variant="secondary" className="max-shell:size-11" onClick={newChat}>
               <Icon.Plus size={16} />
             </IconButton>
           </div>
@@ -264,7 +264,7 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
             title="No chats yet"
             action={
               <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
-                Start a chat
+                Make your first bot
               </button>
             }
           >
@@ -474,7 +474,7 @@ const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, re
   const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
   if (!bot) return <div className={botDivider}>{row}</div>;
   return (
-    <div className={cn("flex items-center", botDivider)}>
+    <div className={cn("relative flex items-center", manage && "group", botDivider)}>
       <SwipeRow
         id={bot.id}
         className="min-w-0 flex-1"
@@ -490,7 +490,8 @@ const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, re
         {row}
       </SwipeRow>
       {manage && (
-        <div className="mr-1 shrink-0">
+        // With a mouse the button takes no room until hover or keyboard focus, when the row's text makes way for it.
+        <div data-row-menu className={cn("mr-1 shrink-0", rowMenuOverlay)}>
           <Menu
             trigger={
               <IconButton label={`Actions for ${bot.name}`} size="sm" className="max-shell:size-11">
@@ -542,11 +543,32 @@ const botRowSpacer = "max-shell:border-b max-shell:border-transparent";
 const botDivider =
   "max-shell:relative max-shell:after:pointer-events-none max-shell:after:absolute max-shell:after:inset-x-0 max-shell:after:bottom-0 max-shell:after:h-px max-shell:after:bg-line";
 const rowClass = `${rowLayout} ${rowFrame}`;
+const rowMenuOverlay =
+  "shell:[@media(hover:hover)]:absolute shell:[@media(hover:hover)]:right-1 shell:[@media(hover:hover)]:mr-0 " +
+  "shell:[@media(hover:hover)]:opacity-0 group-hover:opacity-100! focus-within:opacity-100! has-[[aria-expanded=true]]:opacity-100!";
+/** The room a row's text leaves for that button, whenever the button shows. */
+const rowMenuRoom =
+  "shell:[@media(hover:hover)]:group-hover:pr-7 shell:[@media(hover:hover)]:group-has-[[data-row-menu]:focus-within]:pr-7 " +
+  "shell:[@media(hover:hover)]:group-has-[[data-row-menu]_[aria-expanded=true]]:pr-7";
 
-function Badges({ chat }: { chat?: RowConversation }) {
+/** What a row says after its preview: the one status that matters most, then the unread count. */
+function RowStatus({ chat, working, computer }: { chat?: RowConversation; working?: boolean; computer?: (typeof computerStateView)[ComputerState] | null }) {
+  const status = chat?.awaitingApproval ? (
+    <span className="shrink-0 text-[12px] font-medium text-accent">Needs approval</span>
+  ) : working ? (
+    <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
+      <Spinner size={10} />
+      Working
+    </span>
+  ) : computer && (computer.tone === "danger" || computer.tone === "busy") ? (
+    <span role="img" title={`Computer: ${computer.label}`} aria-label={`Computer: ${computer.label}`} className={cn("inline-flex shrink-0 items-center gap-1 text-[12px] font-medium", toneText[computer.tone])}>
+      <Icon.Computers size={13} />
+      {computer.tone === "danger" && computer.label}
+    </span>
+  ) : null;
   return <>
+    {status}
     {!!chat?.unread && <span aria-label={`${chat.unread} unread`} className="shrink-0 rounded-full bg-accent px-1.5 font-mono text-[11px] font-semibold text-on-accent">{chat.unread}</span>}
-    {chat?.awaitingApproval && <span className="shrink-0 rounded bg-sunken px-1.5 text-[11px] font-semibold text-accent">Needs approval</span>}
   </>;
 }
 
@@ -561,21 +583,14 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
   const body = (
     <>
       {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
-      <span className="flex min-w-0 flex-1 flex-col">
+      <span className={cn("flex min-w-0 flex-1 flex-col", rowMenuRoom)}>
         <span className="flex items-baseline justify-between gap-2">
           <strong className="mr-auto truncate font-semibold">{bot?.name || conversation?.title || (botsKnown ? "Deleted bot" : "Chat")}</strong>
-          {working ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-busy">
-              <Spinner size={10} />
-              Working
-            </span>
-          ) : null}
-          <Badges chat={conversation} />
-        </span>
-        <span className="flex items-baseline justify-between gap-2">
-          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? bot?.role}</span>
-          {view && <span role="img" title={`Computer: ${view.label}`} aria-label={`Computer: ${view.label}`} className={toneText[view.tone]}><Icon.Computers size={13} /></span>}
           {conversation?.lastMessageAt && <LocalTime at={conversation.lastMessageAt} show="shortWhen" className="shrink-0 font-mono text-[12px] text-subtle" />}
+        </span>
+        <span className="flex items-center justify-between gap-2">
+          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{conversation?.lastMessagePreview ?? bot?.role}</span>
+          <RowStatus chat={conversation} working={working} computer={view} />
         </span>
       </span>
     </>
@@ -599,8 +614,8 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
   // while the requests go straight to where they are answered, without starting one.
   // The wrapper carries the row's hover and highlight so both read as one row.
   return (
-    <div className={cn("flex min-w-0 items-center rounded-control max-shell:rounded-none", rowHover, botRowSpacer, active && "bg-sunken")}>
-      <div className="min-w-0 flex-1">{row}</div>
+    <div className={cn("flex min-w-0 flex-col rounded-control max-shell:rounded-none", rowHover, botRowSpacer, active && "bg-sunken")}>
+      {row}
       <RequestsLink bot={bot} count={requests} />
     </div>
   );
@@ -615,7 +630,7 @@ function RequestsLink({ bot, count }: { bot: Bot; count: number }) {
       hash="connections"
       aria-label={`${label} to talk with ${bot.name}. Answer in its advanced settings.`}
       title="Other people's bots want to talk with it. Answer in its advanced settings."
-      className="flex min-h-11 shrink-0 items-center rounded-control px-2 text-[12px] font-medium text-accent hover:bg-sunken hover:underline"
+      className="-mt-1.5 mb-1 ml-[52px] flex min-h-7 items-center self-start rounded-control text-[12px] font-medium text-accent hover:underline max-shell:ml-[68px] touch-target"
     >
       {label}
     </Link>
@@ -657,10 +672,12 @@ const GroupRow = memo(function GroupRow({ c, names }: { c: Conversation; names: 
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex items-baseline justify-between gap-2">
           <strong className="mr-auto truncate font-semibold">{c.title || names || "Group"}</strong>
-          <Badges chat={c} />
           {c.lastMessageAt && <LocalTime at={c.lastMessageAt} show="shortWhen" className="shrink-0 font-mono text-[12px] text-subtle" />}
         </span>
-        <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{c.lastMessagePreview ?? names}</span>
+        <span className="flex items-center justify-between gap-2">
+          <span className="truncate text-[13px] text-subtle max-shell:text-[14px]">{c.lastMessagePreview ?? names}</span>
+          <RowStatus chat={c} />
+        </span>
       </span>
     </Link>
   );

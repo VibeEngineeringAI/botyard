@@ -122,8 +122,8 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
       {
         id: "action:new-chat",
         group: "Quick actions",
-        label: "New chat / bot",
-        subtitle: "Create a bot and start a direct chat",
+        label: "New bot",
+        subtitle: "Name it and open its chat",
         keywords: ["create", "bot", "chat", "new"],
         icon: <Icon.Plus size={16} />,
         onSelect: () => go("/chats/new"),
@@ -176,7 +176,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         id: "nav:routines",
         group: "Navigation",
         label: "Routines",
-        subtitle: "Automations",
+        subtitle: "Work bots do on a schedule",
         keywords: ["automations", "schedules", "cron"],
         icon: <Icon.Routines size={16} />,
         onSelect: () => go("/routines"),
@@ -185,7 +185,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         id: "nav:webhooks",
         group: "Navigation",
         label: "Webhooks",
-        subtitle: "Automations",
+        subtitle: "Start a bot from another app",
         keywords: ["automations", "hooks", "triggers", "http"],
         icon: <Icon.Webhooks size={16} />,
         onSelect: () => go("/webhooks"),
@@ -486,7 +486,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                           onClick={() => item.onSelect()}
                           className={cn(
                             "flex cursor-pointer items-center gap-2.5 rounded-control px-2.5 py-2 text-[13.5px] text-ink",
-                            active && "bg-sunken",
+                            active && "bg-sunken outline-2 -outline-offset-2 outline-accent",
                           )}
                         >
                           <span className="flex size-5 shrink-0 items-center justify-center text-subtle">

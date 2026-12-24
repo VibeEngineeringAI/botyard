@@ -127,7 +127,8 @@ describe.each([
 
   it("redraws only the row an event changes", async () => {
     const { nav, ws, client } = await renderList(viewer);
-    const unreadRow = ws.personal.find((c) => c.kind === "direct" && c.unread > 0)!;
+    // Not one that waits for approval: that status is shown instead of "Working".
+    const unreadRow = ws.personal.find((c) => c.kind === "direct" && c.unread > 0 && !c.awaitingApproval)!;
     const link = () => nav.querySelector<HTMLAnchorElement>(`a[href='/chats/${unreadRow.id}']`)!;
     expect(within(link()).getByLabelText(`${unreadRow.unread} unread`)).toBeTruthy();
 

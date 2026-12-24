@@ -125,17 +125,17 @@ export function ChoiceCard({ view }: { view: ToolView }) {
                 onClick={() => state.choose(option.label)}
                 className={cn(
                   "flex w-full items-start gap-2.5 rounded-control border bg-surface px-3 py-2 text-left touch-target",
-                  active ? "cursor-pointer border-line hover:border-accent hover:bg-sunken" : "cursor-default border-line",
-                  lit && "border-accent outline outline-1 outline-accent",
-                  chosen && "border-accent",
+                  active ? "cursor-pointer hover:border-accent hover:bg-sunken" : "cursor-default",
+                  lit || chosen ? "border-accent" : "border-line",
+                  lit && "outline outline-1 outline-accent",
                   !active && !chosen && "text-subtle",
                 )}
               >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "mt-px flex size-5 shrink-0 items-center justify-center rounded-[5px] border border-line font-mono text-[11px] font-semibold",
-                    (chosen || lit) && "border-accent bg-accent text-surface",
+                    "mt-px flex size-5 shrink-0 items-center justify-center rounded-[5px] border font-mono text-[11px] font-semibold",
+                    chosen || lit ? "border-accent bg-accent text-surface" : "border-line",
                   )}
                 >
                   {chosen ? <Icon.Check size={12} /> : LETTERS[index]}

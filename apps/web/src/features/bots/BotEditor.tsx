@@ -47,7 +47,7 @@ export function BotPage() {
 export function NewBotPage() {
   const router = useRouter();
   const state = useRouterState({ select: (s) => s.location.state });
-  // What the New chat dialog carried over via "More options"; a direct visit carries nothing.
+  // What the New bot dialog carried over via "More options"; a direct visit carries nothing.
   const incoming = readQuickDraft(state);
   const entry = state.__TSR_key ?? state.key;
   const [carried, setCarried] = useState({ entry, seed: incoming });
@@ -68,7 +68,7 @@ function EditorLoader({ botId, seed }: { botId?: string; seed?: Partial<QuickDra
     const notFound = failed.error instanceof ApiError && failed.error.isNotFound && failed === bot;
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title={botId ? "Bot" : "New chat"} leading={<BackToList />} />
+        <PageHeader title={botId ? "Bot" : "New bot"} leading={<BackToList />} />
         <ErrorState
           title={notFound ? "This bot doesn't exist" : "Couldn't load this bot"}
           message={notFound ? "It may have been deleted. Pick another bot from the list." : errorMessage(failed.error)}
@@ -80,7 +80,7 @@ function EditorLoader({ botId, seed }: { botId?: string; seed?: Partial<QuickDra
   if (required.some((q) => q.isPending)) {
     return (
       <main className="flex min-w-0 flex-1 flex-col bg-ground">
-        <PageHeader title={botId ? "Bot" : "New chat"} leading={<BackToList />} />
+        <PageHeader title={botId ? "Bot" : "New bot"} leading={<BackToList />} />
         <ListSkeleton rows={6} label="Loading bot" />
       </main>
     );
@@ -126,7 +126,7 @@ export interface BotEditorProps {
   policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
-  /** For a new bot: the name, colour and shape already chosen in the New chat dialog. */
+  /** For a new bot: the name, colour and shape already chosen in the New bot dialog. */
   seed?: Partial<QuickDraft>;
 }
 
@@ -169,6 +169,10 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
   const [changedElsewhere, setChangedElsewhere] = useState<Bot | null>(null);
 
   const dirty = isDirty(baselineDraft, draft, providers, scope);
+  // Standing instructions have their own draft and Save button (PurposeSection); leaving would lose them just the same.
+  const [instructionsDirty, setInstructionsDirty] = useState(false);
+  const [instructionsDraft, setInstructionsDraft] = useState(0);
+  const unsaved = dirty || instructionsDirty;
   const clientErrors = validate(draft, providers, scope);
   const errors = { ...(submitted ? clientErrors : {}), ...(saveError?.field ? { [saveError.field]: saveError.message } : {}) };
 
@@ -188,7 +192,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
   };
 
   // Navigations we start ourselves after saving or deleting skip the guard.
-  const { leaving, dialog } = useUnsavedChanges(dirty, baseline ? `Your changes to ${baseline.name} will be lost.` : "This bot hasn't been created yet.");
+  const { leaving, dialog } = useUnsavedChanges(unsaved, baseline ? `Your changes to ${baseline.name} will be lost.` : "This bot hasn't been created yet.");
 
   type SaveVars = { kind: "create"; input: BotInput } | { kind: "update"; id: string; name: string; patch: BotPatch };
   const save = useDiscardableMutation({
@@ -356,11 +360,11 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
             <BotAvatar color={draft.color} glyph={draft.glyph} className={cn(archived && "opacity-50")} />
           </>
         }
-        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
+        title={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
         subtitle={baseline ? (archived ? undefined : "Advanced settings") : "Not saved yet"}
         actions={
           <>
-            {dirty && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
+            {unsaved && <span className="hidden text-[12px] text-subtle wide:inline">Unsaved changes</span>}
             {archived && <OpenChatLink bot={archived} />}
             {baseline && !archived && (
               <span className="shell:hidden">
@@ -382,7 +386,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
               </Button>
             )}
             {!readOnly && (
-              <ActionHint reason={!!baseline && !dirty && "No changes"}>
+              <ActionHint reason={!!baseline && !dirty && (instructionsDirty ? "Save instructions below" : "No changes")}>
                 <Button type="submit" form={formId} variant="primary" loading={save.isPending} disabled={!!baseline && !dirty}>
                   {baseline ? "Save" : "Create"}
                 </Button>
@@ -396,7 +400,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
           id={formId}
           ref={formRef}
           noValidate
-          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New chat"}
+          aria-label={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
           onSubmit={(e) => {
             e.preventDefault();
             submit();
@@ -508,7 +512,10 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
           {baseline ? (
             <div className="mb-4 shell:mb-5">
               <PurposeSection
+                // A new key drops an instructions draft the person chose to discard.
+                key={instructionsDraft}
                 bot={baseline}
+                onInstructionsDirty={setInstructionsDirty}
                 canManage={!readOnly}
                 mayManageBot={canManage}
                 archived={!!archived}
@@ -547,7 +554,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
             </div>
           ) : (
             <p className="m-0 mb-4 rounded-panel border border-line bg-surface px-4 py-3 text-[13px] text-subtle shell:mb-5">
-              Each chat is its own bot. Give it a name; when you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
+              Give it a name; when you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
             </p>
           )}
           <fieldset disabled={readOnly || save.isPending} className="m-0 min-w-0 border-0 p-0 @container">
@@ -613,7 +620,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
                         icon={<Icon.Archive size={16} />}
                         loading={archive.isPending || pendingLifecycle?.action === "archive"}
                         disabled={!!pendingLifecycle}
-                        onClick={() => (dirty ? setConfirmArchive(true) : archive.mutate(baseline))}
+                        onClick={() => (unsaved ? setConfirmArchive(true) : archive.mutate(baseline))}
                       >
                         Archive {name}
                       </Button>
@@ -674,6 +681,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
                 if (!baseline || pendingLifecycle || saveSending) return;
                 setConfirmArchive(false);
                 discard();
+                setInstructionsDraft((n) => n + 1);
                 archive.mutate(baseline);
               }}
             >

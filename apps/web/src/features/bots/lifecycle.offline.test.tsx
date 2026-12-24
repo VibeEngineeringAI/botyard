@@ -273,7 +273,7 @@ function NewBotOpener({ bots }: { bots: Bot[] }) {
   return (
     <>
       <button type="button" onClick={() => setOpen(true)}>
-        New chat…
+        New bot…
       </button>
       <NewBotDialog open={open} onClose={() => setOpen(false)} bots={bots} />
     </>
@@ -284,8 +284,8 @@ describe("B3: NewBotDialog offline take-back", () => {
   it("online create creates bot and opens its chat", async () => {
     const srv = createServer([atlas]);
     const { router } = renderWithPages(<NewBotOpener bots={[atlas]} />);
-    await userEvent.click(await screen.findByRole("button", { name: "New chat…" }));
-    const dialog = await screen.findByRole("dialog", { name: "New chat" });
+    await userEvent.click(await screen.findByRole("button", { name: "New bot…" }));
+    const dialog = await screen.findByRole("dialog", { name: "New bot" });
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Scout");
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats/conv_1"));
@@ -295,8 +295,8 @@ describe("B3: NewBotDialog offline take-back", () => {
   it("confirm offline then Cancel sends nothing on reconnect", async () => {
     const srv = createServer([atlas]);
     const { client } = renderWithPages(<NewBotOpener bots={[atlas]} />);
-    await userEvent.click(await screen.findByRole("button", { name: "New chat…" }));
-    const dialog = await screen.findByRole("dialog", { name: "New chat" });
+    await userEvent.click(await screen.findByRole("button", { name: "New bot…" }));
+    const dialog = await screen.findByRole("dialog", { name: "New bot" });
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Scout");
 
     goOffline();
@@ -311,8 +311,8 @@ describe("B3: NewBotDialog offline take-back", () => {
   it("confirm offline then navigate away sends nothing on reconnect", async () => {
     const srv = createServer([atlas]);
     const { client, router } = renderWithPages(<NewBotOpener bots={[atlas]} />);
-    await userEvent.click(await screen.findByRole("button", { name: "New chat…" }));
-    const dialog = await screen.findByRole("dialog", { name: "New chat" });
+    await userEvent.click(await screen.findByRole("button", { name: "New bot…" }));
+    const dialog = await screen.findByRole("dialog", { name: "New bot" });
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Scout");
 
     goOffline();

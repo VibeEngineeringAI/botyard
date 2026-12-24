@@ -587,6 +587,48 @@ describe("BotEditor", () => {
     expect((screen.getByRole("textbox", { name: "Role" }) as HTMLInputElement).value).toBe("Research lead");
   });
 
+  describe("unsaved standing instructions", () => {
+    const ready: Bot = { ...atlas, instructions: "Cite sources.", setup: { state: "ready", purpose: "Researches.", revision: 1, source: "setup" } };
+    const editInstructions = async () => {
+      await userEvent.click(await screen.findByRole("button", { name: "Edit instructions" }));
+      await userEvent.type(screen.getByRole("textbox", { name: "Standing instructions" }), " Be brief.");
+    };
+
+    it("asks before leaving with only the instructions changed, and keeps the draft", async () => {
+      mockApi({});
+      const { router } = renderEditor(ready);
+      await editInstructions();
+      void router.navigate({ to: "/chats" });
+      const dialog = await screen.findByRole("dialog", { name: "Leave without saving?" });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+      expect(router.state.location.pathname).toBe("/");
+      expect((screen.getByRole("textbox", { name: "Standing instructions" }) as HTMLTextAreaElement).value).toBe("Cite sources. Be brief.");
+    });
+
+    it.each(["Save instructions", "Cancel"])("lets you leave after %s", async (choice) => {
+      mockApi({ "PATCH /api/bots/bot_atlas": (body) => ({ ...ready, instructions: (body as Bot).instructions, setup: { ...ready.setup!, revision: 2 }, updatedAt: 9 }) });
+      const { router } = renderEditor(ready);
+      await editInstructions();
+      const card = screen.getByRole("region", { name: "What it does" });
+      await userEvent.click(within(card).getByRole("button", { name: choice }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: "Standing instructions" })).toBeNull());
+      void router.navigate({ to: "/chats" });
+      await waitFor(() => expect(router.state.location.pathname).toBe("/chats"));
+    });
+
+    it("asks before archiving, then drops the draft", async () => {
+      const server = mockApi({ "POST /api/bots/bot_atlas/archive": () => ({ ...ready, updatedAt: 9 }) });
+      renderEditor(ready);
+      await editInstructions();
+      await userEvent.click(screen.getByRole("button", { name: "Archive Atlas" }));
+      expect(server.writes()).toEqual([]);
+      const dialog = await screen.findByRole("dialog", { name: "Discard your changes and archive?" });
+      await userEvent.click(within(dialog).getByRole("button", { name: "Discard and archive" }));
+      await waitFor(() => expect(server.writes()).toHaveLength(1));
+      expect(screen.queryByRole("textbox", { name: "Standing instructions" })).toBeNull();
+    });
+  });
+
   describe("ownership", () => {
     const memberAtlas: Bot = { ...atlas, routing: undefined, createdBy: "u_someone_else" };
 

@@ -94,7 +94,7 @@ src/
   styles.css            theme tokens (CSS variables) + Tailwind theme mapping
   app/
     router.tsx          every route (code-based). Add pages here.
-    Shell.tsx           64px rail on desktop, bottom tab bar under 900px; mounts the live event stream, sizes
+    Shell.tsx           88px rail on desktop, bottom tab bar under 900px; mounts the live event stream, sizes
                         itself to the visual viewport and pads safe-area insets
     nav.ts              the section list for rail, tab bar and More, and which item is active for a path
     PlaceholderPage.tsx stand-in for sections not built yet
@@ -115,7 +115,7 @@ src/
     auth/               AuthGate (root: public screens bare, the rest behind sign-in), sign-in, setup, SSO return
     chat/               chat list, thread, composer, tool blocks, approvals, side panels; choices.tsx (a bot's question with answers to pick)
     bots/               a bot's short page (/chats/bots/:botId: rename, desktop, routines, webhooks, notifications), its
-                        full settings (/chats/bots/:botId/advanced), the full new-chat form (/chats/new), NewBotDialog
+                        full settings (/chats/bots/:botId/advanced), the full new-bot form (/chats/new), NewBotDialog
     computers/ routines/ webhooks/ marketplace/ settings/ more/
   dev/                  DEV-ONLY fixtures (never in production builds)
   test/                 setup, renderWithProviders() (signed in as testAdmin; pass { viewer: testMember }), renderApp()

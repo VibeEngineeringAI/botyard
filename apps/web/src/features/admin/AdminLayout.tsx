@@ -64,8 +64,8 @@ function HubTab({
       to={to}
       aria-current={active ? "page" : undefined}
       className={cn(
-        "-mb-px inline-flex h-10 items-center gap-1.5 border-b-2 border-transparent px-2.5 text-[13px] font-medium text-subtle hover:text-ink hover:no-underline touch-target",
-        active && "border-accent text-ink",
+        "-mb-px inline-flex h-10 items-center gap-1.5 border-b-2 px-2.5 text-[13px] font-medium hover:text-ink hover:no-underline touch-target",
+        active ? "border-accent text-ink" : "border-transparent text-subtle",
       )}
     >
       {icon}

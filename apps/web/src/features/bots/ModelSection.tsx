@@ -62,7 +62,7 @@ export function ModelSection({
         ).map(([mode, label, hint]) => (
           <label
             key={mode}
-            className={cn("flex cursor-pointer items-start gap-2.5 rounded-control border border-line px-3 py-2.5 touch-target", draft.modelMode === mode && "border-accent")}
+            className={cn("flex cursor-pointer items-start gap-2.5 rounded-control border px-3 py-2.5 touch-target", draft.modelMode === mode ? "border-accent" : "border-line")}
           >
             <input type="radio" name={name} className="mt-0.5 accent-(--accent)" checked={draft.modelMode === mode} onChange={() => setMode(mode)} />
             <span className="flex flex-col">
