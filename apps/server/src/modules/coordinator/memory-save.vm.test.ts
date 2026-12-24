@@ -164,6 +164,35 @@ describe.skipIf(process.env.BOTYARD_TEST_VM !== "1")("real unkernel VM memory sa
     }
   }, 120_000);
 
+  it("boots fresh from disk, with address randomisation on, when the memory was saved with it off", async () => {
+    const dir = await tempDir("botyard-vm-aslr-");
+    const disk = join(dir, "data.img");
+    const memPath = join(dir, "mem.snap");
+    const provider = new UnkernelProvider(emptyNet, undefined, 1);
+    const spec = ComputerSpec.parse({ distro: "alpine", memoryMiB: 1024, diskMiB: 512, network: false });
+    const ac = new AbortController();
+    const setting = "/proc/sys/kernel/randomize_va_space";
+
+    // The state of every save made before guests booted with `aslr: true`.
+    const g1 = await provider.boot(spec, disk, ac.signal, { computerId: "cmp-aslr" });
+    await g1.writeFile("/home/user/state.txt", "kept");
+    expect((await g1.exec(`echo 0 > ${setting}`, { user: "root" })).exitCode).toBe(0);
+    const saved = await g1.saveMemory!(memPath);
+
+    const g2 = await provider.boot(spec, disk, ac.signal, {
+      computerId: "cmp-aslr",
+      restore: { path: memPath, diskUid: saved.diskUid, diskGen: saved.diskGen },
+    });
+    try {
+      expect((await g2.exec(`cat ${setting}`, {})).stdout.trim()).toBe("2");
+      expect(g2.resumed).toBeFalsy();
+      expect(g2.resumeFallbackReason).toMatch(/address randomisation/i);
+      expect(new TextDecoder().decode(await g2.readFile("/home/user/state.txt"))).toBe("kept");
+    } finally {
+      await g2.stop();
+    }
+  }, 120_000);
+
   it("measures provider cold boot, memory save, zstd size, and fresh-process resume for 1 vCPU and 4 vCPUs", async () => {
     const results: Record<string, Record<string, number>> = {};
     for (const cpus of [1, 4] as const) {

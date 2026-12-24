@@ -137,7 +137,7 @@ export async function createKernel(options) {
       if (file === "cat" && args?.[0] === "/proc/mounts" && Number(process.env.FAKE_FAIL_MOUNT_KID) === kid) {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
-      return { stdout: "/dev/wdb /data ext4 rw,relatime 0 0\\n", stderr: "", exitCode: 0 };
+      return { stdout: "/dev/wdb /data ext4 rw,relatime 0 0\\n2\\n", stderr: "", exitCode: 0 };
     },
     async spawn(file, args, opts) { return subprocess(file, args, opts); },
     async sync() {

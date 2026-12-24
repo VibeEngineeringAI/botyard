@@ -1260,6 +1260,8 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
         const restoreSnapshot = staged ? undefined : pendingRestore;
         const kernel = await createKernel({
           worker: staged, distro: image, cpus: request.cpus, disks: [{ kind: "file", path }],
+          // unkernel turns this off by default for speed; the guest's browser opens untrusted pages.
+          aslr: true,
           // Compressed swap in guest memory: no host memory beyond memoryMiB and nothing on the data
           // disk (zswap's swap file would grow the sparse image and every snapshot of it for good).
           // The staged installer gets it too: under memory pressure its apk transaction slows down
@@ -1270,8 +1272,14 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
         liveBootKernels.add(kernel);
         void kernel.exited.then(() => liveBootKernels.delete(kernel), () => liveBootKernels.delete(kernel));
         try {
-          const mounts = await kernel.exec("cat", ["/proc/mounts"]);
-          if (!/^\S+ \/data ext4 rw[, ]/m.test(mounts.stdout)) throw new Error("The guest data disk did not mount.");
+          const state = await kernel.exec("cat", ["/proc/mounts", "/proc/sys/kernel/randomize_va_space"]);
+          if (!/^\S+ \/data ext4 rw[, ]/m.test(state.stdout)) throw new Error("The guest data disk did not mount.");
+          // The setting lives in guest memory, so `aslr` cannot change it on a resume: a save made with
+          // it off would keep it off through every later save.
+          if (restoreSnapshot && !/^2$/m.test(state.stdout)) {
+            await kernel.sync();
+            throw new Error("The saved memory has address randomisation turned off.");
+          }
           return kernel;
         } catch (error) {
           await stopKernelAndWait(kernel);

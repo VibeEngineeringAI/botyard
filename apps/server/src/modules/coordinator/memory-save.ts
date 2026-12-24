@@ -435,6 +435,9 @@ export function formatResumeFallbackReason(error: unknown): string {
   if (/CPU/i.test(message)) {
     return "The computer's CPU count changed since its memory was saved, so it booted fresh from its disk.";
   }
+  if (/address randomisation/i.test(message)) {
+    return "The computer's memory was saved with address randomisation turned off, so it booted fresh from its disk.";
+  }
   if (/kernel build|fingerprint|unsupported version|kw_resume/i.test(message)) {
     return "The server's VM kernel changed since memory was saved, so the computer booted fresh from its disk.";
   }
