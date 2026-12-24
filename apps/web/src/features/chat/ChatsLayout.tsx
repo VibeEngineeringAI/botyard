@@ -1,9 +1,8 @@
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { createContext, memo, useCallback, useContext, useMemo, useState } from "react";
+import { createContext, memo, useCallback, useContext, useMemo, useRef, useState } from "react";
 import type { Bot, Computer, ComputerState, Conversation, ConversationListItem } from "@botyard/core";
-import { mayManage as mayManageRule } from "@botyard/core/rules";
-import { api, errorMessage } from "../../lib/api.ts";
+import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { LocalTime } from "../../lib/LocalTime.tsx";
 import { qk } from "../../lib/queryKeys.ts";
@@ -19,7 +18,6 @@ import {
   Input,
   ListSkeleton,
   Menu,
-  Pill,
   Spinner,
   SwipeList,
   SwipeRow,
@@ -28,8 +26,9 @@ import {
   useToast,
 } from "../../ui/index.ts";
 import { usePendingApprovals } from "../approvals/hooks.ts";
-import { useBots, useBotToBotChats, useComputersByBot, useConversations } from "./hooks.ts";
+import { useBots, useBotToBotChats, useComputersByBot, useConversations, useRoutines } from "./hooks.ts";
 import { FirstChat } from "./FirstChat.tsx";
+import { NeedsYou } from "./NeedsYou.tsx";
 import { InboxUnreadContext } from "./useMarkRead.ts";
 import { NewGroupDialog } from "./NewGroupDialog.tsx";
 import { NewBotDialog } from "../bots/NewBotDialog.tsx";
@@ -119,8 +118,6 @@ type RowConversation = Conversation & Partial<Pick<ConversationListItem, "unread
 export interface BotChat {
   bot?: Bot;
   conversation?: RowConversation;
-  /** Other people's bots asking to talk with this one, when it is yours to answer. */
-  requests?: number;
 }
 
 /**
@@ -136,42 +133,17 @@ export interface BotChat {
  * chats from before accounts existed are readable by everyone and are listed
  * apart (`sharedDirectChats`), never as yours.
  */
-export function botChats(
-  bots: readonly Bot[],
-  conversations: readonly Conversation[],
-  viewerId: string,
-  manages: (bot: Bot) => boolean = (bot) => bot.createdBy === viewerId,
-): BotChat[] {
+export function botChats(bots: readonly Bot[], conversations: readonly Conversation[], viewerId: string): BotChat[] {
   // The list is newest first, so the first one wins if older data has two.
   const direct = new Map<string, Conversation>();
   for (const c of conversations) if (c.kind === "direct" && c.ownerId === viewerId && !direct.has(c.botIds[0]!)) direct.set(c.botIds[0]!, c);
   const known = new Set(bots.map((b) => b.id));
   // Archived bots leave the list (they are under "Archived"); their chats are reached from there.
   const listed = bots.filter((bot) => !bot.archived && (bot.createdBy === viewerId || bot.createdBy === undefined || direct.has(bot.id)));
-  const incoming = incomingRequests(bots);
-  const rows: BotChat[] = listed.map((bot) => ({ bot, conversation: direct.get(bot.id), requests: (manages(bot) && incoming.get(bot.id)) || undefined }));
+  const rows: BotChat[] = listed.map((bot) => ({ bot, conversation: direct.get(bot.id) }));
   for (const [botId, conversation] of direct) if (!known.has(botId)) rows.push({ conversation });
   const active = (r: BotChat) => r.conversation?.lastMessageAt ?? 0;
   return rows.sort((a, b) => active(b) - active(a) || (b.bot?.createdAt ?? 0) - (a.bot?.createdAt ?? 0));
-}
-
-/**
- * For each bot, how many other people's bots ask to talk with it: an active bot
- * of a different creator lists it, and it does not list that bot back. One pass
- * over every bot's `connectedBots` instead of comparing every pair.
- */
-function incomingRequests(bots: readonly Bot[]): Map<string, number> {
-  const byId = new Map(bots.map((b) => [b.id, b]));
-  const counts = new Map<string, number>();
-  for (const other of bots) {
-    if (other.archived || !other.connectedBots?.length) continue;
-    for (const id of new Set(other.connectedBots)) {
-      const bot = byId.get(id);
-      if (!bot || bot.createdBy === other.createdBy || bot.connectedBots?.includes(other.id)) continue;
-      counts.set(id, (counts.get(id) ?? 0) + 1);
-    }
-  }
-  return counts;
 }
 
 /** Direct chats you can read but do not own: ownerless ones from before accounts existed. */
@@ -187,11 +159,15 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
   const { personal: conversations, between: betweenBots, shared } = lists;
   const bots = useBots();
   const computers = useComputersByBot();
+  const approvals = usePendingApprovals();
+  const routines = useRoutines();
   const sections = Object.values(lists);
   const { user } = useViewer();
   const [search, setSearch] = useState("");
   const [groupOpen, setGroupOpen] = useState(false);
   const newChat = useNewChat();
+  const scroller = useRef<HTMLDivElement>(null);
+  const focusList = useCallback(() => scroller.current?.focus(), []);
 
   // The bot list answered at some point (a failed refresh keeps its last answer). Without it,
   // a chat whose bot is missing is unknown, not deleted, so chats stay listed and reachable.
@@ -207,11 +183,7 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
     [botsKnown, botsById],
   );
   const listedChats = useMemo(() => (conversations.data?.items ?? []).filter(listed), [conversations.data, listed]);
-  // The viewer's own rule (useViewer().mayManage), keyed on who they are rather than on a function that may be remade.
-  const rows = useMemo(
-    () => (botChats(bots.data?.items ?? [], listedChats, user.id, (bot) => mayManageRule({ userId: user.id, role: user.role }, bot.createdBy))),
-    [bots.data, listedChats, user.id, user.role],
-  );
+  const rows = useMemo(() => botChats(bots.data?.items ?? [], listedChats, user.id), [bots.data, listedChats, user.id]);
   const olderChats = useMemo(() => shared.data?.items.filter((item) => !item.ownerId && listed(item)) ?? [], [shared.data, listed]);
   const others = useMemo(() => [...listedChats.filter((c) => c.kind === "group"), ...(betweenBots.data?.items ?? [])], [listedChats, betweenBots.data]);
   const archivedCount = useMemo(() => bots.data?.items.filter((b) => b.archived).length ?? 0, [bots.data]);
@@ -220,7 +192,11 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
     [bots, "bots"],
     ...sections.filter((list) => !list.isFetchNextPageError).map((list): [Lookup, string] => [list, sectionName(list, lists)]),
   ];
-  const failed = lookups.filter(([q]) => q.isError);
+  const failedChats = lookups.filter(([q]) => q.isError);
+  // What "Needs you" reads: without it, nothing shown there would wrongly mean nothing is waiting.
+  // A server without these routes (404) has nothing to wait for.
+  const waiting: [Lookup & { error: unknown }, string][] = [[approvals, "approvals"], [routines, "routines"]];
+  const failed = [...failedChats, ...waiting.filter(([q]) => q.isError && !(q.error instanceof ApiError && q.error.isNotFound))];
   const notice = failed.length > 0 && (
     <LoadFailed
       what={orList(failed.map(([, name]) => name))}
@@ -247,70 +223,51 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
           </div>
         }
       />
-      <PendingApprovalsBanner />
       <div className="px-4 pb-1 pt-3 max-shell:border-b max-shell:border-line max-shell:pb-3 max-shell:pt-1">
         <label htmlFor="chat-search" className="sr-only">
           Search chats
         </label>
         <Input id="chat-search" type="search" placeholder="Search chats" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
-      <nav aria-label="Conversations" className="min-h-0 flex-1 overflow-y-auto">
-        {notice}
-        {bots.isPending ? (
-          <ListSkeleton rows={3} label="Loading chats" />
-        ) : empty ? (
-          <EmptyState
-            icon={<Icon.Chats />}
-            title="No chats yet"
-            action={
-              <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
-                Make your first bot
-              </button>
-            }
-          >
-            Each chat is a bot. Name one and it asks what you need.
-          </EmptyState>
-        ) : (
-          <Sections
-            rows={rows}
-            shared={olderChats}
-            lists={lists}
-            others={others}
-            archivedCount={archivedCount}
-            bots={botsById}
-            botsKnown={botsKnown}
-            unsure={failed.length > 0 || pending}
-            pending={pending}
-            computers={computers.byBot}
-            search={search}
-            pathname={pathname}
-          />
-        )}
-      </nav>
+      <div ref={scroller} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto outline-none">
+        {/* A search is for a chat; what waits comes back when it is cleared. */}
+        {!search.trim() && <NeedsYou onDismissed={focusList} />}
+        <nav aria-label="Conversations">
+          {notice}
+          {bots.isPending ? (
+            <ListSkeleton rows={3} label="Loading chats" />
+          ) : empty ? (
+            <EmptyState
+              icon={<Icon.Chats />}
+              title="No chats yet"
+              action={
+                <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
+                  Make your first bot
+                </button>
+              }
+            >
+              Each chat is a bot. Name one and it asks what you need.
+            </EmptyState>
+          ) : (
+            <Sections
+              rows={rows}
+              shared={olderChats}
+              lists={lists}
+              others={others}
+              archivedCount={archivedCount}
+              bots={botsById}
+              botsKnown={botsKnown}
+              unsure={failedChats.length > 0 || pending}
+              pending={pending}
+              computers={computers.byBot}
+              search={search}
+              pathname={pathname}
+            />
+          )}
+        </nav>
+      </div>
       <NewGroupDialog open={groupOpen} onClose={() => setGroupOpen(false)} />
     </aside>
-  );
-}
-
-function PendingApprovalsBanner() {
-  const approvals = usePendingApprovals();
-  const count = approvals.data?.items.length ?? 0;
-  if (count === 0) return null;
-  return (
-    <div className="px-3 pt-2.5 max-shell:px-4">
-      <Link
-        to="/approvals"
-        aria-label={`Pending approvals, ${count} pending`}
-        className="flex items-center gap-2 rounded-control border border-accent/30 bg-accent/10 px-3 py-2 text-[13px] font-medium text-ink transition-colors hover:bg-accent/15 hover:no-underline"
-      >
-        <Icon.Shield size={16} className="shrink-0 text-accent" />
-        <span className="min-w-0 flex-1 truncate">Pending approvals</span>
-        <Pill tone="accent" mono aria-hidden="true">
-          {count}
-        </Pill>
-        <Icon.ChevronRight size={14} className="shrink-0 text-subtle" />
-      </Link>
-    </div>
   );
 }
 
@@ -398,7 +355,6 @@ function Sections({
           botsKnown={botsKnown}
           bot={r.bot}
           conversation={r.conversation}
-          requests={r.requests}
           computer={r.bot ? computers.get(r.bot.id) : undefined}
           active={(!!r.conversation && pathname === `/chats/${r.conversation.id}`) || (!!r.bot && (pathname === `/chats/bots/${r.bot.id}` || pathname === `/chats/bots/${r.bot.id}/advanced`))}
           manage={!!r.bot && mayManage(r.bot.createdBy)}
@@ -454,7 +410,6 @@ interface BotListItemProps {
   botsKnown: boolean;
   bot?: Bot;
   conversation?: RowConversation;
-  requests?: number;
   computer?: Computer;
   active: boolean;
   manage: boolean;
@@ -467,11 +422,11 @@ interface BotListItemProps {
 /**
  * A bot's row with its swipe and menu actions. Memoized: every prop is a stored
  * object, a primitive or a stable callback, so a row redraws only when its own
- * bot, chat, computer, request count, highlight or permission changes.
+ * bot, chat, computer, highlight or permission changes.
  * The "Working" indicator comes from its own subscription (useWorkingBots).
  */
-const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, requests, computer, active, manage, lifecycleBusy, onDetails, onArchive, onDelete }: BotListItemProps) {
-  const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} requests={requests} computer={computer} active={active} />;
+const BotListItem = memo(function BotListItem({ botsKnown, bot, conversation, computer, active, manage, lifecycleBusy, onDetails, onArchive, onDelete }: BotListItemProps) {
+  const row = <BotRow botsKnown={botsKnown} bot={bot} conversation={conversation} computer={computer} active={active} />;
   if (!bot) return <div className={botDivider}>{row}</div>;
   return (
     <div className={cn("relative flex items-center", manage && "group", botDivider)}>
@@ -577,7 +532,7 @@ function RowStatus({ chat, working, computer }: { chat?: RowConversation; workin
  * chat (the server returns the existing one if another tab just made it).
  * It stays highlighted while that bot's settings are open.
  */
-function BotRow({ botsKnown, bot, conversation, requests, computer, active }: BotChat & { botsKnown: boolean; computer?: Computer; active: boolean }) {
+function BotRow({ botsKnown, bot, conversation, computer, active }: BotChat & { botsKnown: boolean; computer?: Computer; active: boolean }) {
   const view = bot?.computer.enabled ? computerStateView[computer?.state ?? "stopped"] : null;
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
   const body = (
@@ -595,9 +550,8 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
       </span>
     </>
   );
-  const framed = !!bot && !!requests;
-  const className = framed ? rowLayout : cn(rowLayout, rowHover, botRowSpacer, active && "bg-sunken");
-  const row = conversation ? (
+  const className = cn(rowLayout, rowHover, botRowSpacer, active && "bg-sunken");
+  return conversation ? (
     <Link
       to="/chats/$conversationId"
       params={{ conversationId: conversation.id }}
@@ -608,32 +562,6 @@ function BotRow({ botsKnown, bot, conversation, requests, computer, active }: Bo
     </Link>
   ) : (
     <StartChatRow bot={bot!} active={active} className={className}>{body}</StartChatRow>
-  );
-  if (!framed) return row;
-  // A sibling of the row, not inside it: choosing the row opens (or starts) the chat,
-  // while the requests go straight to where they are answered, without starting one.
-  // The wrapper carries the row's hover and highlight so both read as one row.
-  return (
-    <div className={cn("flex min-w-0 flex-col rounded-control max-shell:rounded-none", rowHover, botRowSpacer, active && "bg-sunken")}>
-      {row}
-      <RequestsLink bot={bot} count={requests} />
-    </div>
-  );
-}
-
-function RequestsLink({ bot, count }: { bot: Bot; count: number }) {
-  const label = count === 1 ? "1 request" : `${count} requests`;
-  return (
-    <Link
-      to="/chats/bots/$botId/advanced"
-      params={{ botId: bot.id }}
-      hash="connections"
-      aria-label={`${label} to talk with ${bot.name}. Answer in its advanced settings.`}
-      title="Other people's bots want to talk with it. Answer in its advanced settings."
-      className="-mt-1.5 mb-1 ml-[52px] flex min-h-7 items-center self-start rounded-control text-[12px] font-medium text-accent hover:underline max-shell:ml-[68px] touch-target"
-    >
-      {label}
-    </Link>
   );
 }
 

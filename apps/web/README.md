@@ -66,8 +66,11 @@ show those only when present (`features/chat/modelInfo.ts`), never a placeholder
   chats from before accounts are listed apart, never as yours. The old `/bots` addresses redirect. The list shows
   your bots and workspace bots (no creator); someone else's bot appears only once you have a chat with it. Bots of
   different creators talk only while both creators tick each other's bot (`connectedBots`, "Other people's bots" in
-  the details), and either can untick it at any time. `mayMessage` in core is the rule, shared with the server. A
-  bot's row shows how many such requests wait for you.
+  the details), and either can untick it at any time. `mayMessage` in core is the rule, shared with the server.
+  "Needs you" above the list (`features/chat/NeedsYou.tsx`) gathers what waits for the viewer: pending approvals,
+  their own routines that are on and whose last run failed, and other people's bots asking to connect with theirs.
+  An admin's holds their own and what has no owner, not everyone's. A failure can be dismissed on that device until
+  the routine fails again.
 - @mentions: in a group they pick who answers. In a direct chat the @ list offers the bots this bot may message;
   each one picked is sent as `mentions`, and before the bot answers the server passes the message to it and stores
   its reply as a Botyard note, shown as a card linking to the bots' own chat (`apps/server/src/modules/chat/handoff.ts`).

@@ -122,6 +122,8 @@ const DIRECT_REQUESTS = [
   "GET /api/conversations/c_atlas/turn",
   "GET /api/conversations?kind=bot-dm",
   "GET /api/conversations?shared=1",
+  // For "Needs you" beside the chat: which routines failed.
+  "GET /api/routines",
   "POST /api/conversations/c_atlas/read",
 ];
 
