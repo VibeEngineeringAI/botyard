@@ -10,9 +10,10 @@ import type { PublicUser } from "@botyard/core";
 import { applyEventToCache, dispatchWorkspaceEvent, resetWorkingBots } from "../../lib/events.ts";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders, testAdmin, testMember } from "../../test/render.tsx";
-import { botChats, ChatsLayout } from "./ChatsLayout.tsx";
+import { ChatsLayout } from "./ChatsLayout.tsx";
 import { keepRowsById } from "./hooks.ts";
 import type { Inbox } from "./inbox.ts";
+import { incomingRequests } from "./needsYou.ts";
 import type { Bot } from "@botyard/core";
 import { sidebarWorkspace, type SidebarWorkspace } from "./ChatsLayout.fixture.ts";
 
@@ -175,26 +176,21 @@ describe.each([
     }
   });
 
-  it("updates a bot's request count when another person's bot asks, redrawing only that row", async () => {
+  it("adds another person's request to Needs you without redrawing the chats", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      const { nav, ws, client } = await renderList(viewer);
-      const target = ws.bots.find((b) => b.createdBy === viewer.id && !b.archived)!;
-      // The whole list item: the count may sit in the row or beside it.
-      const requestsOf = () => {
-        const name = within(nav).getByText(target.name, { selector: "strong" });
-        const list = name.closest(".gap-0\\.5")!;
-        return [...list.children].find((item) => item.contains(name))!.textContent ?? "";
-      };
-      const before = Number(/(\d+) requests?/.exec(requestsOf())?.[1] ?? 0);
-      const askerIndex = ws.bots.findIndex((b) => b.createdBy && b.createdBy !== viewer.id && !b.archived && !b.connectedBots?.includes(target.id));
+      const { ws, client } = await renderList(viewer);
+      const card = screen.getByRole("region", { name: /^Needs you/ });
+      const count = () => Number(/\d+/.exec(within(card).getByRole("heading").textContent!)![0]);
+      const before = count();
+      const asked = incomingRequests(ws.bots);
+      const target = ws.bots.find((b) => b.createdBy === viewer.id && !b.archived && !asked.has(b.id))!;
+      const askerIndex = ws.bots.findIndex((b) => b.createdBy && b.createdBy !== viewer.id && !b.archived);
       ws.bots = ws.bots.map((b, i) => (i === askerIndex ? { ...b, connectedBots: [...(b.connectedBots ?? []), target.id] } : b));
       act(() => applyEventToCache(client, { type: "bot.changed", botId: ws.bots[askerIndex]!.id }));
       await act(() => vi.advanceTimersByTimeAsync(150));
-      const label = before + 1 === 1 ? "1 request" : `${before + 1} requests`;
-      await waitFor(() => expect(requestsOf()).toContain(label));
-      // Only the asked bot's row changed (the asker is someone else's and is not listed).
-      expect(drawn).toEqual({ bots: 1, groups: 0 });
+      await waitFor(() => expect(count()).toBe(before + 1));
+      expect(drawn).toEqual({ bots: 0, groups: 0 });
     } finally {
       vi.useRealTimers();
     }
@@ -228,12 +224,11 @@ describe("the request index", () => {
   it.each([
     ["an admin", testAdmin],
     ["a member", testMember],
-  ])("counts the same requests as comparing every pair, for %s", (_who, viewer) => {
-    const { bots, personal } = sidebarWorkspace(viewer);
-    const manages = (bot: Bot) => viewer.role === "admin" || bot.createdBy === viewer.id;
-    const rows = botChats(bots, personal, viewer.id, manages);
-    expect(rows.filter((r) => r.requests).length).toBeGreaterThan(20);
-    for (const row of rows) if (row.bot) expect(row.requests ?? 0).toBe(manages(row.bot) ? pairwise(bots, row.bot) : 0);
+  ])("finds the same requests as comparing every pair, for %s", (_who, viewer) => {
+    const { bots } = sidebarWorkspace(viewer);
+    const requests = incomingRequests(bots);
+    expect(requests.size).toBeGreaterThan(20);
+    for (const bot of bots) expect(requests.get(bot.id)?.length ?? 0).toBe(pairwise(bots, bot));
   });
 
   it("counts a bot listed twice by one asker once, and ignores archived askers and unknown ids", () => {
@@ -242,7 +237,7 @@ describe("the request index", () => {
     const asker = { ...bots.find((b) => b.createdBy === "u_p0")!, connectedBots: [mine.id, mine.id, "b_gone"] };
     const archived = { ...asker, id: "b_old", archived: { at: 1, by: "u_p0", byName: "P", purgeAt: 2 } };
     const all = [...bots.filter((b) => b.id !== asker.id).map((b) => ({ ...b, connectedBots: b.id === mine.id ? [] : (b.connectedBots ?? []).filter((id) => id !== mine.id) })), asker, archived];
-    expect(botChats(all, [], testMember.id).find((r) => r.bot?.id === mine.id)!.requests).toBe(1);
+    expect(incomingRequests(all).get(mine.id)!.map((b) => b.id)).toEqual([asker.id]);
   });
 });
 

@@ -592,7 +592,7 @@ export function MessagingSection({
   creatorOf?: (createdBy: string) => string | undefined;
   /** Whether the viewer may change that other bot (and so answer for it). */
   managesPeer?: (bot: Bot) => boolean;
-  /** Opened from a bot's "requests" count: move keyboard focus to the first request. */
+  /** Opened from a request under "Needs you": move keyboard focus to the first request. */
   focusRequests?: boolean;
 }) {
   const mode = draft.canMessageAll ? "all" : "some";

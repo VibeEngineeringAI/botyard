@@ -150,7 +150,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
   const scope = { models: isAdmin };
   const client = useQueryClient();
   const navigate = useNavigate();
-  // The chat list's "N requests" links here with #connections; that opens nothing else and writes nothing.
+  // "Needs you" above the chats links here with #connections; that opens nothing else and writes nothing.
   const focusRequests = useLocation({ select: (l) => l.hash === "connections" });
   const toast = useToast();
   const formId = useId();
