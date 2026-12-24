@@ -783,6 +783,8 @@ async function handle(request: Request & { id: number }, cancelSignal?: AbortSig
       const boot = async (path: string, staged = false) => {
         const kernel = await createKernel({
           worker: staged, distro: image, cpus: request.cpus, disks: [{ kind: "file", path }],
+          // unkernel turns this off by default for speed; the guest's browser opens untrusted pages.
+          aslr: true,
           memoryMiB, net: network && !staged ? filteredBackend(createNetPolicy(request.net)) : undefined,
         });
         const mounts = await kernel.exec("cat", ["/proc/mounts"]);

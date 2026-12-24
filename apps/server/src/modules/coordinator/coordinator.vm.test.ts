@@ -37,6 +37,7 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("powers off a real Alpine child a
     expect((await lease.exec("ip route")).stdout).toContain("default via");
     expect((await lease.exec("id -u")).stdout.trim()).toBe("1000");
     expect((await lease.exec("id -u", { user: "root" })).stdout.trim()).toBe("0");
+    expect((await lease.exec("cat /proc/sys/kernel/randomize_va_space")).stdout.trim()).toBe("2");
     const path = "/home/user/leased file";
     const bytes = Uint8Array.from([0, 42, 255, 10]);
     await lease.writeFile(path, bytes);

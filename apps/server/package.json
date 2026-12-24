@@ -27,7 +27,7 @@
     "hono": "^4.13.0",
     "jose": "6.2.18",
     "sharp": "0.35.5",
-    "unkernel": "0.3.0-261202-b033dc7",
+    "unkernel": "0.3.0-261211-8c60aa6",
     "zod": "^4.6.0"
   },
   "devDependencies": {
