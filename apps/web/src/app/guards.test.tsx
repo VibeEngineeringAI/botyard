@@ -29,6 +29,33 @@ describe("visibleNav", () => {
   });
 });
 
+// Of two classes for one property the generated CSS decides which wins, not their order in the
+// attribute, so a selected tab must not also carry the look of an unselected one.
+it.each([
+  ["Knowledge", "/memory", "Memory", KnowledgeLayout],
+  ["Admin", "/usage", "Usage", AdminLayout],
+] as const)("draws the selected %s tab apart from the others", async (hub, path, label, Layout) => {
+  mockApi({ "GET /api/auth/me": () => testAdmin });
+  renderApp(path, { [path]: () => <Layout><p>Body</p></Layout> });
+  const tabs = within(await screen.findByRole("navigation", { name: hub })).getAllByRole("link");
+  for (const tab of tabs) {
+    const selected = tab.textContent === label;
+    expect(tab.getAttribute("aria-current")).toBe(selected ? "page" : null);
+    expect(tab.classList.contains("border-accent")).toBe(selected);
+    expect(tab.classList.contains("border-transparent")).toBe(!selected);
+    expect(tab.classList.contains("text-subtle")).toBe(!selected);
+  }
+});
+
+it("draws the current section apart in the rail and the phone tab bar", async () => {
+  mockApi({ "GET /api/auth/me": () => testAdmin });
+  renderApp("/chats", {}, Shell);
+  const nav = await screen.findAllByRole("link", { name: "Chats" });
+  expect(nav).toHaveLength(2);
+  for (const link of nav) expect(link.classList.contains("text-subtle")).toBe(false);
+  for (const link of screen.getAllByRole("link", { name: "Routines" })) expect(link.classList.contains("text-subtle")).toBe(true);
+});
+
 describe("route guards", () => {
   it("lets an admin open an admin page", async () => {
     mockApi({ "GET /api/auth/me": () => testAdmin });

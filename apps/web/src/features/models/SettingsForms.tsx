@@ -198,7 +198,7 @@ export function ComplexityForm({ value, onChange, onInvalid }: { value: Complexi
                 ["always", "Every turn", "Most accurate, slowest."],
               ] as const
             ).map(([k, label, hint]) => (
-              <label key={k} className={cn("flex flex-1 cursor-pointer items-start gap-2.5 rounded-control border border-line px-3 py-2 touch-target", value.judge === k && "border-accent")}>
+              <label key={k} className={cn("flex flex-1 cursor-pointer items-start gap-2.5 rounded-control border px-3 py-2 touch-target", value.judge === k ? "border-accent" : "border-line")}>
                 <input type="radio" name={judgeLabel} className="mt-0.5 accent-(--accent)" checked={value.judge === k} onChange={() => setJudge(k)} />
                 <span className="flex flex-col">
                   <span className="text-[13px] font-medium">{label}</span>

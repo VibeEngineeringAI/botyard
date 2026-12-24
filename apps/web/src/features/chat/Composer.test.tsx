@@ -7,7 +7,7 @@ import { testAdmin, testMember } from "../../test/viewers.ts";
 import { fixtureBots } from "../../dev/fixtures.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { Composer, findMentions } from "./Composer.tsx";
-import { IMAGE_ACCEPT } from "./attachments.ts";
+import { ATTACHMENT_ACCEPT } from "./attachments.ts";
 
 const [atlas, juno, , wren] = fixtureBots as [(typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0]];
 
@@ -41,13 +41,13 @@ describe("Composer", () => {
     expect(onSend).toHaveBeenCalledWith({ text: "hi", mentions: [], useComputer: true });
   });
 
-  it("opens the image picker straight from the + button on a desktop", async () => {
+  it("opens the file picker straight from the + button on a desktop", async () => {
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} computerName="atlas-01" busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
-    const plus = screen.getByRole("button", { name: "Upload images" });
-    expect(plus.getAttribute("title")).toBe("Upload images");
+    const plus = screen.getByRole("button", { name: "Attach files" });
+    expect(plus.getAttribute("title")).toBe("Attach images, PDFs or text files");
     expect(plus.getAttribute("aria-haspopup")).toBeNull();
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
-    expect(input.accept).toBe(IMAGE_ACCEPT);
+    expect(input.accept).toBe(ATTACHMENT_ACCEPT);
     const pick = vi.spyOn(input, "click");
     await userEvent.click(plus);
     expect(pick).toHaveBeenCalledOnce();
@@ -59,7 +59,7 @@ describe("Composer", () => {
     expect((await screen.findByRole("link", { name: atlas.routing!.primary.model })).getAttribute("href")).toBe("/chats/bots/b_atlas/advanced");
   });
 
-  it("on a phone, opens the image picker from + and keeps the queue switch inline, with no computer switch", async () => {
+  it("on a phone, opens the file picker from + and keeps the queue switch inline, with no computer switch", async () => {
     const match = window.matchMedia.bind(window);
     const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
     try {
@@ -69,9 +69,9 @@ describe("Composer", () => {
       expect(screen.queryByRole("switch", { name: /Use computer/ })).toBeNull();
       expect(screen.queryByRole("button", { name: "Message options" })).toBeNull();
       const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
-      expect(input.accept).toBe(IMAGE_ACCEPT);
+      expect(input.accept).toBe(ATTACHMENT_ACCEPT);
       const pick = vi.spyOn(input, "click");
-      await userEvent.click(screen.getByRole("button", { name: "Upload images" }));
+      await userEvent.click(screen.getByRole("button", { name: "Attach files" }));
       expect(pick).toHaveBeenCalledOnce();
       expect(screen.queryByRole("dialog")).toBeNull();
       const png = new File([new Uint8Array([137, 80, 78, 71])], "phone.png", { type: "image/png" });
@@ -385,8 +385,7 @@ describe("Composer attachments", () => {
     const onSend = vi.fn();
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={onSend} onStop={vi.fn()} />);
     const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
-    // The picker offers images; a text file still reads when it arrives (as a drop or paste does).
-    await userEvent.upload(input, textFile("notes.md", "# Plan", ""), { applyAccept: false });
+    await userEvent.upload(input, textFile("notes.md", "# Plan", ""));
     expect(await screen.findByText("notes.md")).toBeTruthy();
     expect((screen.getByLabelText("Message Atlas") as HTMLTextAreaElement).placeholder).toBe("Add a message, or send as is");
     await userEvent.type(screen.getByLabelText("Message Atlas"), "read this{Enter}");
@@ -399,10 +398,12 @@ describe("Composer attachments", () => {
     expect(screen.queryByText("notes.md")).toBeNull();
   });
 
-  it("keeps the picker to images: a text file picked through it is not attached", async () => {
+  it("attaches PDFs and text files picked with the + button, and does not offer what bots can't read", async () => {
     render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
-    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, textFile("notes.txt", "hi"));
-    expect(screen.queryByText("notes.txt")).toBeNull();
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, [textFile("notes.txt", "hi"), textFile("plan.pdf", "%PDF-1.7", "application/pdf"), textFile("old.zip", "PK", "application/zip")]);
+    expect(await screen.findByText("notes.txt")).toBeTruthy();
+    expect(await screen.findByText("plan.pdf")).toBeTruthy();
+    expect(screen.queryByText("old.zip")).toBeNull();
   });
 
   it("sends an image without text via the Send button or Enter", async () => {

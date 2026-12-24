@@ -415,7 +415,7 @@ export function Menu({ trigger, items, align = "end" }: { trigger: ReactElement<
                 item.onSelect();
               }}
               className={cn(
-                "flex min-h-9 shrink-0 items-center rounded-control px-2.5 py-1.5 text-left text-[13px] hover:bg-sunken focus-visible:bg-sunken focus-visible:outline-none disabled:opacity-50 touch-target",
+                "flex min-h-9 shrink-0 items-center rounded-control px-2.5 py-1.5 text-left text-[13px] hover:bg-sunken focus-visible:bg-sunken focus-visible:-outline-offset-2 disabled:opacity-50 touch-target",
                 item.danger ? "text-danger" : "text-ink",
               )}
             >

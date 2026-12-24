@@ -58,6 +58,7 @@ export function PurposeSection({
   instructionsPaused = false,
   onCancelSaveInstructions,
   onReloadInstructions,
+  onInstructionsDirty,
 }: {
   bot: Bot;
   /** True when the viewer may edit this bot now (manager and not archived). */
@@ -88,6 +89,8 @@ export function PurposeSection({
   instructionsPaused?: boolean;
   onCancelSaveInstructions?: () => void;
   onReloadInstructions?: () => void;
+  /** Told when the open instructions editor gains or loses unsaved changes. */
+  onInstructionsDirty?: (dirty: boolean) => void;
 }) {
   const setup = bot.setup;
   const pending = setup?.state === "pending";
@@ -109,6 +112,11 @@ export function PurposeSection({
   }, [rawInstructions, setup?.purpose, currentRevision, editing]);
 
   const dirtyInstructions = draftInstructions !== rawInstructions || draftPurpose.trim() !== (setup?.purpose ?? "").trim();
+  const unsavedInstructions = canManage && editing && dirtyInstructions;
+  useEffect(() => {
+    onInstructionsDirty?.(unsavedInstructions);
+    return () => onInstructionsDirty?.(false);
+  }, [unsavedInstructions, onInstructionsDirty]);
   const changedElsewhere = editing && currentRevision !== editBaseRevision;
 
   const startEditing = () => {
@@ -584,7 +592,7 @@ export function MessagingSection({
   creatorOf?: (createdBy: string) => string | undefined;
   /** Whether the viewer may change that other bot (and so answer for it). */
   managesPeer?: (bot: Bot) => boolean;
-  /** Opened from a bot's "requests" count: move keyboard focus to the first request. */
+  /** Opened from a request under "Needs you": move keyboard focus to the first request. */
   focusRequests?: boolean;
 }) {
   const mode = draft.canMessageAll ? "all" : "some";

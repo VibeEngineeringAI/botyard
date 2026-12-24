@@ -4,7 +4,7 @@ import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
 import { botModel } from "./modelInfo.ts";
 import { steersInGroup, type WhenBusy } from "./steer.ts";
-import { ATTACHMENT_BUDGET, AttachmentError, budgetUsed, IMAGE_ACCEPT, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
+import { ATTACHMENT_ACCEPT, ATTACHMENT_BUDGET, AttachmentError, budgetUsed, MAX_ATTACHMENTS, MESSAGE_LIMIT_BYTES, messageBytes, readAttachment, sizeLabel, type Attachment } from "./attachments.ts";
 import type { Bot } from "@botyard/core";
 import { getApiBaseUrl } from "../../lib/connection.ts";
 import { useViewer } from "../../lib/viewer.tsx";
@@ -501,11 +501,10 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 [field-sizing:content] bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
         />
         <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
-          {/* The + button picks images on every screen size. PDFs and text files still come in by paste or drop. */}
           <button
             type="button"
-            aria-label="Upload images"
-            title="Upload images"
+            aria-label="Attach files"
+            title="Attach images, PDFs or text files"
             disabled={disabled}
             onClick={() => fileInput.current?.click()}
             className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink")}
@@ -516,7 +515,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
             ref={fileInput}
             type="file"
             multiple
-            accept={IMAGE_ACCEPT}
+            accept={ATTACHMENT_ACCEPT}
             tabIndex={-1}
             aria-hidden="true"
             className="hidden"

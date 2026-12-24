@@ -14,7 +14,7 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type MemoryEntry, type Message, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type MemoryEntry, type Message, type PendingApprovalItem, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata } from "@botyard/core/rules";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
@@ -379,9 +379,16 @@ export const fixtureMessages: Record<string, Message[]> = {
   ],
 };
 
+/** The email Atlas is waiting to send in Ada's chat. */
+const pendingEmail: PendingApprovalItem = {
+  kind: "tool_approval", generation: 1, conversationId: "c_atlas", conversationKind: "direct", conversationTitle: "Atlas", messageId: "m3",
+  botId: "b_atlas", botName: "Atlas", requestedAt: at(6),
+  calls: [{ toolCallId: "t5", approvalId: "ap1", approvalHash: "fixture", toolName: "mcp_gmail__send_message", summary: "Use send_message from gmail" }],
+};
+
 const routines: Routine[] = [
   { id: "r1", name: "Morning brief", botId: "b_atlas", prompt: "Summarise overnight activity.", trigger: { type: "schedule", cron: "0 8 * * 1-5", timezone: "UTC" }, enabled: true, nextRunAt: at(1300), createdAt: 0, updatedAt: 0, createdBy: "u_ada", lastRunAt: at(-160), lastRunStatus: "succeeded" },
-  { id: "r2", name: "Competitor watch", botId: "b_atlas", prompt: "Read {{payload}}", trigger: { type: "webhook", endpointId: "rss-watch" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_ada" },
+  { id: "r2", name: "Competitor watch", botId: "b_atlas", prompt: "Read {{payload}}", trigger: { type: "webhook", endpointId: "rss-watch" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_ada", lastRunAt: at(-1500), lastRunStatus: "failed" },
   { id: "r3", name: "Mo's standup notes", botId: "b_juno", prompt: "Collect what I did yesterday.", trigger: { type: "schedule", cron: "30 8 * * 1-5", timezone: "UTC" }, enabled: true, createdAt: 0, updatedAt: 0, createdBy: "u_mo", lastRunAt: at(-130), lastRunStatus: "succeeded" },
   { id: "r4", name: "Sam's weekly report", botId: "b_wren", prompt: "", trigger: { type: "manual" }, enabled: false, createdAt: 0, updatedAt: 0, createdBy: "u_sam", lastRunAt: at(-3000), lastRunStatus: "failed" },
 ];
@@ -638,9 +645,9 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return json({ ok: true });
   }
   if (p === "/api/users") return isMember() ? forbidden() : json({ items: fixtureUsers });
-  if (p === "/api/approvals") return json({ items: [] });
   const fail = (section: string) => opts.fail?.includes(section) ?? false;
   const failError = (section: string) => json({ error: { code: "internal", message: `The server could not load ${section}.` } }, 500);
+  if (p === "/api/approvals") return fail("approvals") ? failError("approvals") : json({ items: opts.empty || isMember() ? [] : [pendingEmail] });
   if (p === "/api/notifications/channels") return fail("notifications") ? failError("notification settings") : json({ items: [] });
   if (p === "/api/events") return new Response(new ReadableStream({ start() {} }), { headers: { "Content-Type": "text/event-stream" } });
   if (p === "/api/chat" && method === "POST") {

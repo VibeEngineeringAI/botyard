@@ -210,7 +210,7 @@ export function newDraft(providers: PublicProvider[], existing: (Bot | MemberBot
   };
 }
 
-/** What the quick New chat dialog hands to the full form when someone picks "More options". */
+/** What the quick New bot dialog hands to the full form when someone picks "More options". */
 export type QuickDraft = Pick<BotDraft, "name" | "color" | "glyph">;
 
 /** The history-state key the quick draft travels under, so it never appears in the address or the server's logs. */

@@ -128,8 +128,8 @@ function NewGroupDialogOpen({ onClose }: { onClose: () => void }) {
             query={bots}
             isEmpty={(d) => activeBots(d.items).length === 0}
             empty={
-              <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/chats/new" onClick={close}>Start a chat</Link>}>
-                A group needs at least two bots. Each new chat makes one.
+              <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/chats/new" onClick={close}>New bot</Link>}>
+                A group needs at least two bots.
               </EmptyState>
             }
           >
