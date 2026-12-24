@@ -72,6 +72,9 @@ export async function chain(ctx: AppContext, conversation: Conversation, limit =
   return items;
 }
 
+/** Messages per query: a turn's history is usually a single read. */
+const MESSAGE_PAGE = 500;
+
 async function* pages(
   ctx: AppContext,
   id: string,
@@ -84,7 +87,7 @@ async function* pages(
   while (remaining > 0) {
     const page = await ctx.docs.query<Stored>(keys.messages(id), {
       prefix: MESSAGE_PREFIX,
-      limit: Math.min(100, remaining),
+      limit: Math.min(MESSAGE_PAGE, remaining),
       cursor,
       ...(options?.latest && { reverse: true }),
       // '#' is the lowest permitted key character, so this excludes just the boundary.
@@ -134,15 +137,17 @@ async function pinIndex(ctx: AppContext, id: string): Promise<Doc<{ ids: string[
 
 export async function context(ctx: AppContext, conversation: Conversation, maxUncheckpointed = MAX_UNCHECKPOINTED_MESSAGES) {
   const id = conversation.id;
-  const latest = await checkpoint(ctx, id, conversation.latestCheckpointId);
-  if (!latest) {
+  // With a checkpoint the pin index is needed too; it does not depend on which checkpoint, so both are read at once.
+  const [latest, index] = conversation.latestCheckpointId
+    ? await Promise.all([checkpoint(ctx, id, conversation.latestCheckpointId), pinIndex(ctx, id)])
+    : [undefined, undefined];
+  if (!latest || !index) {
     return {
       checkpoint: undefined,
       messages: await messages(ctx, id, undefined, undefined, { limit: maxUncheckpointed, latest: true }),
       pinned: [],
     };
   }
-  const index = await pinIndex(ctx, id);
   const [later, pinned] = await Promise.all([
     messages(ctx, id, latest.coversThrough),
     Promise.all(index.data.ids.filter(key => key <= latest.coversThrough).map(key => getMessage(ctx, id, key))),

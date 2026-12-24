@@ -16,11 +16,8 @@ import type { VoiceProtocol, VoiceSessionResponse, VoiceStatus } from "@botyard/
 import { api, ApiError, errorMessage } from "../../lib/api.ts";
 import { refreshHistory } from "../../lib/history.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { createGeminiLiveWsTransport } from "./geminiLiveWsTransport.ts";
-import { createMockVoiceTransport } from "./mockVoiceTransport.ts";
-import { createOpenAiWebRtcTransport } from "./openaiWebRtcTransport.ts";
+import { loadTransport, noteVoiceTransport } from "./loadTransport.ts";
 import type { LiveVoiceCallbacks, LiveVoiceTransport, VoiceCallState } from "./types.ts";
-import { createXaiRealtimeWsTransport } from "./xaiRealtimeWsTransport.ts";
 
 /** How long a hang-up waits for the person's last words to be transcribed before it drops the call. */
 const HANG_UP_WAIT_MS = 4_000;
@@ -75,6 +72,8 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
     enabled,
     retry: false,
   });
+  const statusTransport = statusQuery.data?.available ? statusQuery.data.transport : undefined;
+  useEffect(() => noteVoiceTransport(statusTransport), [statusTransport]);
 
   const [callState, setCallState] = useState<VoiceCallState>("idle");
   const [muted, setMuted] = useState(false);
@@ -442,6 +441,8 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
         const effectiveVoice = voiceOverride ?? (currentStatus.voice || undefined);
 
         if (currentStatus.transport === "webrtc") {
+          const createOpenAiWebRtcTransport = await loadTransport("openai-webrtc");
+          if (!isCurrent()) return;
           const transport = createOpenAiWebRtcTransport({
             createSession: async (sdpOffer) => {
               const created = await api.voice.createSession(conversationIdRef.current, {
@@ -478,17 +479,28 @@ export function useVoiceCall({ conversationId, botId, enabled = true }: UseVoice
         sessionRef.current = created;
         setSession(created);
 
+        // While the transport's code loads, a hang-up or a newer call ends this session (see teardown).
+        const connection = created.connection;
         let transport: LiveVoiceTransport;
-        switch (created.connection.protocol) {
-          case "gemini-live-ws":
-            transport = createGeminiLiveWsTransport(created.connection, callbacks);
+        switch (connection.protocol) {
+          case "gemini-live-ws": {
+            const create = await loadTransport("gemini-live-ws");
+            if (!isCurrent()) return;
+            transport = create(connection, callbacks);
             break;
-          case "xai-realtime-ws":
-            transport = createXaiRealtimeWsTransport(created.connection, callbacks);
+          }
+          case "xai-realtime-ws": {
+            const create = await loadTransport("xai-realtime-ws");
+            if (!isCurrent()) return;
+            transport = create(connection, callbacks);
             break;
-          case "mock":
-            transport = createMockVoiceTransport(created.connection, callbacks);
+          }
+          case "mock": {
+            const create = await loadTransport("mock");
+            if (!isCurrent()) return;
+            transport = create(connection, callbacks);
             break;
+          }
           case "openai-webrtc":
             throw new Error("Voice connection requires WebRTC negotiation.");
         }

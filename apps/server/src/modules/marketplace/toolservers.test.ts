@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ToolSet } from "ai";
 import { createEventBus, createTestApp, type BotyardApp } from "../../app.ts";
 import { connectMcp } from "../chat/tools.ts";
-import { McpClientCache, mcpCacheKey, sharedToolServerGuard, ToolServerGuard, toolServerFetch } from "./toolservers.ts";
+import { McpClientCache, mcpCacheKey, McpServerBackingOff, sharedToolServerGuard, ToolServerGuard, toolServerFetch } from "./toolservers.ts";
 
 let server: Server | undefined;
 let app: BotyardApp | undefined;
@@ -133,7 +133,7 @@ it("caches DNS lookups with TTL and bounded LRU eviction inside ToolServerGuard 
   expect(fetchLookups).toEqual(["cached.lan.test", "cached.lan.test"]);
 });
 
-it("caches credential-scoped MCP clients, invalidates on install.changed and TTL, and closes cleanly", async () => {
+it("caches credential-scoped MCP clients, invalidates on install.changed and idle TTL, and closes cleanly", async () => {
   let clock = 10_000;
   const events = createEventBus();
   const shutdowns: Array<() => Promise<void> | void> = [];
@@ -209,6 +209,9 @@ it("caches credential-scoped MCP clients, invalidates on install.changed and TTL
     return (await makeConnect("recovered")());
   };
   await expect(cache.acquire({ itemId: "item-c", url: "https://flaky.example.test", headers: {} }, flakyConnect)).rejects.toThrow("boom");
+  // It is left alone for the backoff, then tried again.
+  await expect(cache.acquire({ itemId: "item-c", url: "https://flaky.example.test", headers: {} }, flakyConnect)).rejects.toBeInstanceOf(McpServerBackingOff);
+  clock += 15_000;
   const recovered = await cache.acquire({ itemId: "item-c", url: "https://flaky.example.test", headers: {} }, flakyConnect);
   expect(recovered.tools).toHaveProperty("recovered");
 

@@ -163,17 +163,5 @@ export function useDebounced<T>(value: T, ms: number): T {
   return v;
 }
 
-/** Live `matchMedia` result, e.g. "(min-width: 900px)" for the shell breakpoint. */
-export function useMediaQuery(query: string): boolean {
-  const get = () => typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(query).matches;
-  const [matches, setMatches] = useState(get);
-  useEffect(() => {
-    if (typeof window.matchMedia !== "function") return;
-    const m = window.matchMedia(query);
-    const on = () => setMatches(m.matches);
-    on();
-    m.addEventListener("change", on);
-    return () => m.removeEventListener("change", on);
-  }, [query]);
-  return matches;
-}
+/** Live `matchMedia` result; one shared listener per query (see lib/media.ts). */
+export { useMediaQuery } from "../../lib/media.ts";

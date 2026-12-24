@@ -15,7 +15,7 @@ import { providersFor } from "../bots/provider-store.ts";
 import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { DemoModel, type DemoContext } from "./demo.ts";
-import { promptJson } from "./attachmentCost.ts";
+import { measurePrompt } from "./attachmentCost.ts";
 
 export type LanguageModelV4 = Extract<LanguageModel, { specificationVersion: "v4" }>;
 export type CallOptions = Parameters<LanguageModelV4["doStream"]>[0];
@@ -97,6 +97,38 @@ function apiKey(ctx: AppContext, provider: Provider): string | undefined {
   return provider.apiKeyEnc ? ctx.secrets.decrypt(provider.apiKeyEnc, { aad: secretAad.provider(provider.id), allowUnbound: true }) : undefined;
 }
 
+/**
+ * Model profiles as the models service sees them: read through for as long as its own snapshot
+ * (`directory.ts`) is kept, and dropped as soon as the catalog changes (`models.changed`, which
+ * reaches every server process). A turn's candidates come from that snapshot, so checking them
+ * against a fresher read than this would not make them any fresher.
+ */
+const PROFILE_CACHE_MS = 2_000;
+const profileCaches = new WeakMap<AppContext, Map<string, { until: number; value: Promise<ModelProfile | undefined> }>>();
+
+function cachedProfile(ctx: AppContext, id: string): Promise<ModelProfile | undefined> {
+  let cache = profileCaches.get(ctx);
+  if (!cache) {
+    const created = new Map<string, { until: number; value: Promise<ModelProfile | undefined> }>();
+    cache = created;
+    profileCaches.set(ctx, created);
+    ctx.onShutdown(ctx.events.subscribe((event) => {
+      if (event.type === "models.changed") created.clear();
+    }));
+  }
+  const now = ctx.now();
+  const old = cache.get(id);
+  if (old && now < old.until) return old.value;
+  if (cache.size >= 256) cache.delete(cache.keys().next().value!);
+  const value = ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(id)).then((doc) => doc?.data);
+  const entry = { until: now + PROFILE_CACHE_MS, value };
+  cache.set(id, entry);
+  void value.catch(() => {
+    if (cache.get(id) === entry) cache.delete(id);
+  });
+  return value;
+}
+
 /** Maps Botyard's camelCase OpenRouter preferences onto OpenRouter's request field names. */
 function openRouterPreferences(routing: NonNullable<Bot["routing"]>["openrouter"]) {
   if (!routing) return undefined;
@@ -122,14 +154,16 @@ export async function resolveModel(
   options: RouterOptions,
   extra: { bot: Bot; demo: DemoContext },
 ): Promise<ResolvedModel> {
+  const [profile, provider] = await Promise.all([
+    ref.profileId ? cachedProfile(ctx, ref.profileId) : undefined,
+    loadProvider(ctx, ref.provider),
+  ]);
   if (ref.profileId) {
-    const profile = (await ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(ref.profileId)))?.data;
     if (!profile?.enabled || profile.provider !== ref.provider || profile.model !== ref.model) {
       throw new ModelUnavailableError("The model profile is no longer available.", { category: "not_configured" });
     }
     ref = { ...ref, supports: profile.supports, price: profile.price, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
   }
-  const provider = await loadProvider(ctx, ref.provider);
   // A model without a price of its own is charged at the provider's published price, where one is known.
   if (!ref.price) {
     const published = listPrice(provider.kind, ref.model);
@@ -311,6 +345,12 @@ const isSpaceCode = (c: number) =>
   c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
 const utf8Length = (codePoint: number) => (codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4);
 const CJK_AT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/uy;
+
+/** `estimateTokens(promptJson(value))`: inline files count for what the model reads, added as numbers. */
+export function promptTokens(value: unknown): number {
+  const { json, fillerChars } = measurePrompt(value);
+  return estimateTokens(json) + Math.ceil(fillerChars / 4);
+}
 
 /**
  * Approximate tokenizer headroom for serialized prompts without a model-specific vocabulary.
@@ -602,7 +642,7 @@ export class FailoverModel implements LanguageModelV4 {
   }
 
   private begin(task: TaskKind, options: CallOptions): CallRecord {
-    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: estimateTokens(promptJson(options.prompt)) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
+    const record: CallRecord = { id: this.options.newCallId(), task, attempts: [], inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0, contextTokens: promptTokens(options.prompt) + (options.tools?.length ? estimateTokens(JSON.stringify(options.tools)) : 0) };
     this.calls.push(record);
     return record;
   }
@@ -854,6 +894,10 @@ export class FailoverModel implements LanguageModelV4 {
       report();
       controller.close();
     };
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let waiting = false;
+    let stall!: (value: "stalled") => void;
+    const stalled = new Promise<"stalled">((resolve) => { stall = resolve; });
     const stream = new ReadableStream<StreamPart>({
       start(controller) {
         for (const part of buffered) {
@@ -862,10 +906,11 @@ export class FailoverModel implements LanguageModelV4 {
         }
       },
       async pull(controller) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const stalled = new Promise<"stalled">((resolve) => {
-          timer = setTimeout(() => resolve("stalled"), chunkTimeoutMs);
-        });
+        // One timer for the whole stream, restarted per read. It only counts while a read waits:
+        // a reader that is slow to pull is not the provider stalling.
+        waiting = true;
+        if (stallTimer) stallTimer.refresh();
+        else stallTimer = setTimeout(() => { if (waiting) stall("stalled"); }, chunkTimeoutMs);
         try {
           const next = await Promise.race([reader.read(), stalled]);
           if (next === "stalled") {
@@ -886,10 +931,16 @@ export class FailoverModel implements LanguageModelV4 {
           report();
           controller.error(error);
         } finally {
-          clearTimeout(timer);
+          waiting = false;
+          if (finished || reported) {
+            clearTimeout(stallTimer);
+            stallTimer = undefined;
+          }
         }
       },
       cancel(reason) {
+        clearTimeout(stallTimer);
+        stallTimer = undefined;
         if (!finished) observe({ type: "error", error: new DOMException("The answer was stopped.", "AbortError") });
         report();
         return reader.cancel(reason);

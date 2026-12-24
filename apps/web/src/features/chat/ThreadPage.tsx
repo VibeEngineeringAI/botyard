@@ -1,6 +1,6 @@
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
-import { useMutation, usePrefetchInfiniteQuery, usePrefetchQuery, useQueryClient } from "@tanstack/react-query";
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMutation, usePrefetchInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
@@ -27,8 +27,9 @@ import {
   StatusPill,
   useToast,
 } from "../../ui/index.ts";
+import { browserApi } from "../browser/api.ts";
 import { useControlLease } from "../browser/useControlLease.ts";
-import { useScreenSession } from "../browser/useScreenSession.ts";
+import { screenQueryKey, useScreenSession } from "../browser/useScreenSession.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { archivedDivider, hasSavedFiles } from "../bots/archive.tsx";
 import { ArchivedBar, ArchivedGroupBar, DeletedGroupBar, groupClosedByDeletion } from "./ArchivedBar.tsx";
@@ -52,7 +53,16 @@ import { RetryMessageContext } from "./unavailable.tsx";
 import { FocusHandoffContext, useFocusHandoff } from "./focusHandoff.ts";
 import { useVoiceCall } from "../voice/useVoiceCall.ts";
 import { VoiceCallButton } from "../voice/VoiceCallButton.tsx";
-import { VoiceCallPanel } from "../voice/VoiceCallPanel.tsx";
+
+// The call panel (and what it pulls in) loads only when someone opens a call.
+const VoiceCallPanel = lazy(() => import("../voice/VoiceCallPanel.tsx").then((m) => ({ default: m.VoiceCallPanel })));
+
+/** A function whose identity never changes but which always runs the latest `fn`, for props of memoized children. */
+function useLatest<A extends unknown[], R>(fn: (...args: A) => R): (...args: A) => R {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args: A) => ref.current(...args), []);
+}
 
 export function ThreadPage() {
   const { conversationId } = useParams({ from: "/chats/$conversationId" });
@@ -62,7 +72,13 @@ export function ThreadPage() {
   // messages and newest summary alongside them rather than after. The server checks each request
   // the same way, and the thread's own queries pick these up (or retry them) when it mounts.
   usePrefetchInfiniteQuery(messageHistoryOptions(conversationId));
-  usePrefetchQuery(latestCheckpointOptions(conversationId));
+  // On a cold load the conversation isn't known yet, so its newest summary is asked for alongside it.
+  // A conversation already in the cache says whether it has one, and one without isn't asked for.
+  const client = useQueryClient();
+  const knownWithoutCheckpoint = conversation.data !== undefined && !conversation.data.latestCheckpointId;
+  useEffect(() => {
+    if (!knownWithoutCheckpoint) void client.prefetchQuery(latestCheckpointOptions(conversationId));
+  }, [client, conversationId, knownWithoutCheckpoint]);
 
   if (conversation.isPending || bots.isPending) return <ThreadSkeleton />;
   if (conversation.error || !conversation.data) {
@@ -160,6 +176,7 @@ function Thread({
   const [screenExpandRequestId, setScreenExpandRequestId] = useState(0);
   const [pendingConsent, setPendingConsent] = useState<{ expectedOrigin?: string; expectedTargetId?: string; autoTake?: boolean } | undefined>(undefined);
   const computers = useComputersByBot();
+  const computersPending = computers.isPending;
   const { chat, historyQuery, messages, pending, working, answering, assumed, busy, liveFinished, error, send, retry, stop, retrySend, discardSend, respondToApproval } = useConversationChat(conversation.id);
   // Not before the server has answered for the conversation: it may since have been closed to this person.
   // A failed older page leaves the newest messages on screen: they still count as read.
@@ -182,9 +199,11 @@ function Thread({
     }
     historyQuery.retry();
   };
-  const latestCheckpoint = useLatestCheckpoint(conversation.id);
+  const latestCheckpoint = useLatestCheckpoint(conversation.id, !!conversation.latestCheckpointId);
   const { mutate: togglePin } = usePinMessage(conversation.id);
   const storedIds = useMemo(() => new Set(historyQuery.history.map((m) => m.id)), [historyQuery.history]);
+  const client = useQueryClient();
+  const [returningScreen, setReturningScreen] = useState(false);
   const { user: me, isAdmin, mayManage } = useViewer();
   const toast = useToast();
   const names = usePeopleNames(conversation);
@@ -245,7 +264,7 @@ function Thread({
     enabled: voiceEligible,
   });
   // Direct chats start a live call in 1 tap (Grok-style); tapping again while open ends the call.
-  const handleVoiceTrigger = () => {
+  const handleVoiceTrigger = useLatest(() => {
     if (voice.active) {
       if (voicePanelOpen) {
         void voice.endCall();
@@ -268,7 +287,7 @@ function Thread({
       return;
     }
     setVoicePanelOpen((open) => !open);
-  };
+  });
   const activeSessionBotId = voice.session?.botId;
   const activeSessionBotEligible = !activeSessionBotId || voiceBots.some((b) => b.id === activeSessionBotId);
   useEffect(() => {
@@ -334,6 +353,22 @@ function Thread({
     },
     [shell],
   );
+  const handleReleaseScreen = useCallback(async () => {
+    if (!activeScreenBot || returningScreen) return;
+    setReturningScreen(true);
+    try {
+      const next = await browserApi.control(conversation.id, {
+        action: "return",
+        continue: false,
+        botId: activeScreenBot.id,
+      });
+      client.setQueryData(screenQueryKey(conversation.id, activeScreenBot.id), next);
+    } catch (err) {
+      toast.error(errorMessage(err));
+    } finally {
+      setReturningScreen(false);
+    }
+  }, [activeScreenBot, client, conversation.id, returningScreen, toast]);
   const canTakeControl = !readOnly && !archivedBot && !closedGroup && !groupArchived && (
     directBot
       ? (!directBot.computer.browser || directBot.computer.browser.profile !== "bot" || mayManage(directBot.createdBy))
@@ -360,39 +395,47 @@ function Thread({
     [canTakeControl, groupBrowserBots, isGroup, openBrowserScreen, toast],
   );
   const clearAutoExpand = useCallback(() => setAutoExpandScreen(false), []);
-  const panel = directBot ? (
-    <DirectPanel
-      bot={directBot}
-      computer={directComputer}
-      computerLoading={computers.isPending}
-      conversationId={conversation.id}
-      activeTab={panelTab}
-      onTabChange={setPanelTab}
-      canTakeControl={canTakeControl}
-      pendingConsent={pendingConsent}
-      onClearConsent={() => setPendingConsent(undefined)}
-      defaultScreenExpanded={autoExpandScreen}
-      onScreenExpandedConsumed={clearAutoExpand}
-      screenExpandRequestId={screenExpandRequestId}
-    />
-  ) : isGroup ? (
-    <GroupPanel
-      conversation={conversation}
-      bots={bots}
-      botsKnown={botsLookup.known}
-      computersByBot={computers.byBot}
-      activeTab={panelTab}
-      onTabChange={setPanelTab}
-      selectedBotId={activeScreenBot?.id}
-      onSelectBotId={setSelectedBrowserBotId}
-      canTakeControl={canTakeControl}
-      pendingConsent={pendingConsent}
-      onClearConsent={() => setPendingConsent(undefined)}
-      defaultScreenExpanded={autoExpandScreen}
-      onScreenExpandedConsumed={clearAutoExpand}
-      screenExpandRequestId={screenExpandRequestId}
-    />
-  ) : null;
+  const clearConsent = useCallback(() => setPendingConsent(undefined), []);
+  // Built once per change of what it shows: the thread re-renders for every streamed chunk, and the panel
+  // (with a live browser screen in it) has nothing to redraw then. The same element is a bail-out for React.
+  const selectedScreenBotId = activeScreenBot?.id;
+  const panel = useMemo(
+    () =>
+      directBot ? (
+        <DirectPanel
+          bot={directBot}
+          computer={directComputer}
+          computerLoading={computersPending}
+          conversationId={conversation.id}
+          activeTab={panelTab}
+          onTabChange={setPanelTab}
+          canTakeControl={canTakeControl}
+          pendingConsent={pendingConsent}
+          onClearConsent={clearConsent}
+          defaultScreenExpanded={autoExpandScreen}
+          onScreenExpandedConsumed={clearAutoExpand}
+          screenExpandRequestId={screenExpandRequestId}
+        />
+      ) : isGroup ? (
+        <GroupPanel
+          conversation={conversation}
+          bots={bots}
+          botsKnown={botsLookup.known}
+          computersByBot={computers.byBot}
+          activeTab={panelTab}
+          onTabChange={setPanelTab}
+          selectedBotId={selectedScreenBotId}
+          onSelectBotId={setSelectedBrowserBotId}
+          canTakeControl={canTakeControl}
+          pendingConsent={pendingConsent}
+          onClearConsent={clearConsent}
+          defaultScreenExpanded={autoExpandScreen}
+          onScreenExpandedConsumed={clearAutoExpand}
+          screenExpandRequestId={screenExpandRequestId}
+        />
+      ) : null,
+    [directBot, directComputer, computersPending, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId],
+  );
 
   const lastLive = chat.messages[chat.messages.length - 1];
   // An answer the person steered is shown in stretches; the last one is the part still streaming.
@@ -403,6 +446,77 @@ function Thread({
   const answeringBots = useMemo(
     () => (answering ? [...new Set([...(streamingBotId ? [streamingBotId] : []), ...working])].map((id) => bots.get(id)).filter((b): b is Bot => !!b) : []),
     [answering, streamingBotId, working, bots],
+  );
+
+  const composerAnswering = useMemo(
+    () => (answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined),
+    [answeringBots, answering, directBot],
+  );
+  const directBotId = directBot?.id;
+  const onComposerSend = useCallback(
+    (msg: ComposerSend) => {
+      if (!msg.files?.length) {
+        const unescaped = unescapeMemorySlashCommand(msg.text);
+        if (unescaped !== null) {
+          send({ ...msg, text: unescaped });
+          return;
+        }
+        const memCmd = parseMemorySlashCommand(msg.text, directBotId);
+        if (memCmd) {
+          void navigate({ to: "/memory", search: memCmd });
+          return;
+        }
+      }
+      send(msg);
+    },
+    [send, directBotId, navigate],
+  );
+  const onComposerStop = useCallback(() => void stop(), [stop]);
+  const openPanel = useCallback(() => {
+    setAutoExpandScreen(false);
+    setPanelOpen(true);
+  }, []);
+  const liveScreen = useMemo(
+    () => (hasActiveScreen && !wide ? { controlling: isControllingScreen, onOpen: () => openBrowserScreen(selectedScreenBotId, true) } : undefined),
+    [hasActiveScreen, wide, isControllingScreen, openBrowserScreen, selectedScreenBotId],
+  );
+  const voiceAvailable = voice.status?.available;
+  const voiceReason = voice.status?.reason;
+  const headerVoiceControl = useMemo(
+    () =>
+      voiceEligible ? (
+        <VoiceCallButton
+          callState={voice.callState}
+          panelOpen={voicePanelOpen}
+          available={voiceAvailable}
+          unavailableReason={voiceReason}
+          onClick={handleVoiceTrigger}
+        />
+      ) : undefined,
+    [voiceEligible, voice.callState, voicePanelOpen, voiceAvailable, voiceReason, handleVoiceTrigger],
+  );
+  const voiceActive = voice.active;
+  const composerVoiceControl = useMemo(
+    () =>
+      voiceEligible ? (
+        <button
+          type="button"
+          aria-label={voiceActive ? "End voice call" : "Talk by voice"}
+          aria-pressed={voiceActive || voicePanelOpen}
+          title={voiceActive ? "End voice call" : voiceAvailable === false ? (voiceReason ?? "Voice calls aren't available") : "Talk by voice"}
+          onClick={handleVoiceTrigger}
+          className={cn(
+            "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target",
+            voiceActive
+              ? "border-danger bg-danger text-white hover:opacity-90"
+              : "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink",
+            !voiceActive && voiceAvailable === false && "opacity-60",
+          )}
+        >
+          {voiceActive ? <Icon.PhoneOff size={16} /> : <Icon.Mic size={17} />}
+        </button>
+      ) : undefined,
+    [voiceEligible, voiceActive, voicePanelOpen, voiceAvailable, voiceReason, handleVoiceTrigger],
   );
 
   const rows = buildRows(messages, conversation, bots, directBot?.id);
@@ -481,29 +595,9 @@ function Thread({
           bot={directBot}
           computer={directComputer}
           canOpenPanel={!!panel && !wide}
-          onOpenPanel={() => {
-            setAutoExpandScreen(false);
-            setPanelOpen(true);
-          }}
-          liveScreen={
-            hasActiveScreen && !wide
-              ? {
-                controlling: isControllingScreen,
-                onOpen: () => openBrowserScreen(activeScreenBot?.id, true),
-              }
-              : undefined
-          }
-          voiceControl={
-            voiceEligible ? (
-              <VoiceCallButton
-                callState={voice.callState}
-                panelOpen={voicePanelOpen}
-                available={voice.status?.available}
-                unavailableReason={voice.status?.reason}
-                onClick={handleVoiceTrigger}
-              />
-            ) : undefined
-          }
+          onOpenPanel={openPanel}
+          liveScreen={liveScreen}
+          voiceControl={headerVoiceControl}
         />
         <LookupNotice
           failed={[...(botsLookup.failed ? ["bot details"] : []), ...(isGroup && names.failed ? ["people's names"] : [])]}
@@ -555,8 +649,9 @@ function Thread({
             {rows.map(({ message, author, turnLabel }) => (
               <Fragment key={message.id}>
                 {!handoffs.has(message.id) && (
-                  // `contents`: a marker for focus handoff (focusHandoff.ts) that adds no box to the layout.
-                  <div data-message-id={message.id} className="contents">
+                  // The row of one stored message: found by focus handoff (focusHandoff.ts), and skipped by layout
+                  // and paint while far off screen (`thread-row` in styles.css). Its stretches keep the column's gap.
+                  <div data-message-id={message.id} className="thread-row flex flex-col gap-5">
                   <MessageView
                     conversationId={conversation.id}
                     message={message}
@@ -636,9 +731,14 @@ function Thread({
                 <StatusDot className="text-accent" />
                 <span className="truncate">Controlling {activeScreenBot?.name ?? "bot"}&rsquo;s browser</span>
               </span>
-              <Button size="sm" variant="primary" onClick={() => openBrowserScreen(activeScreenBot?.id, true)}>
-                Open screen
-              </Button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button size="sm" variant="ghost" disabled={returningScreen} onClick={() => void handleReleaseScreen()}>
+                  {returningScreen ? "Releasing…" : "Release"}
+                </Button>
+                <Button size="sm" variant="primary" onClick={() => openBrowserScreen(activeScreenBot?.id, true)}>
+                  Open screen
+                </Button>
+              </div>
             </div>
           )}
           {archivedBot ? (
@@ -665,14 +765,16 @@ function Thread({
           ) : (
             <>
               {voiceEligible && (voicePanelOpen || voice.active) && (
-                <VoiceCallPanel
-                  bots={voiceBots}
-                  selectedBotId={activeVoiceBotId}
-                  onSelectBotId={setVoiceBotId}
-                  voice={voice}
-                  isAdmin={isAdmin}
-                  onClose={() => setVoicePanelOpen(false)}
-                />
+                <Suspense fallback={null}>
+                  <VoiceCallPanel
+                    bots={voiceBots}
+                    selectedBotId={activeVoiceBotId}
+                    onSelectBotId={setVoiceBotId}
+                    voice={voice}
+                    isAdmin={isAdmin}
+                    onClose={() => setVoicePanelOpen(false)}
+                  />
+                </Suspense>
               )}
               <Composer
                 conversationId={conversation.id}
@@ -684,49 +786,10 @@ function Thread({
                 mayManageBot={!!directBot && mayManage(directBot.createdBy)}
                 computerName={directComputer?.name}
                 busy={answering}
-                voiceControl={
-                  voiceEligible ? (
-                    <button
-                      type="button"
-                      aria-label={voice.active ? "End voice call" : "Talk by voice"}
-                      aria-pressed={voice.active || voicePanelOpen}
-                      title={
-                        voice.active
-                          ? "End voice call"
-                          : voice.status?.available === false
-                            ? (voice.status.reason ?? "Voice calls aren't available")
-                            : "Talk by voice"
-                      }
-                      onClick={handleVoiceTrigger}
-                      className={cn(
-                        "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target",
-                        voice.active
-                          ? "border-danger bg-danger text-white hover:opacity-90"
-                          : "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink",
-                        !voice.active && voice.status?.available === false && "opacity-60",
-                      )}
-                    >
-                      {voice.active ? <Icon.PhoneOff size={16} /> : <Icon.Mic size={17} />}
-                    </button>
-                  ) : undefined
-                }
-                answering={answeringBots.length ? answeringBots : answering && directBot ? [directBot] : undefined}
-                onSend={(msg: ComposerSend) => {
-                  if (!msg.files?.length) {
-                    const unescaped = unescapeMemorySlashCommand(msg.text);
-                    if (unescaped !== null) {
-                      send({ ...msg, text: unescaped });
-                      return;
-                    }
-                    const memCmd = parseMemorySlashCommand(msg.text, directBot?.id);
-                    if (memCmd) {
-                      void navigate({ to: "/memory", search: memCmd });
-                      return;
-                    }
-                  }
-                  send(msg);
-                }}
-                onStop={() => void stop()}
+                voiceControl={composerVoiceControl}
+                answering={composerAnswering}
+                onSend={onComposerSend}
+                onStop={onComposerStop}
                 choices={offered?.options}
                 onChoiceMatch={setHighlighted}
               />
@@ -913,7 +976,8 @@ function WorkingRow({ bot, label }: { bot?: Bot; label?: string }) {
   );
 }
 
-function ThreadHeader({
+/** Memoized: its props are stored objects, primitives and stable callbacks, so stream chunks pass it by. */
+const ThreadHeader = memo(function ThreadHeader({
   conversation,
   title,
   members,
@@ -1044,7 +1108,7 @@ function ThreadHeader({
       </div>
     </header>
   );
-}
+});
 
 function ComputerPill({ state, computer, className }: { state: Computer["state"]; computer?: Computer; className?: string }) {
   return (

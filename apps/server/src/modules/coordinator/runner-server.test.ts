@@ -14,7 +14,10 @@ import {
   type ComputerProvider, type GuestStats, type RunningGuestInfo,
 } from "./provider.ts";
 import { createRunnerApp, startRunner, validateComputerId, type RunnerApp } from "./runner-server.ts";
+import { clearKwsnapSidecar, memorySaveEncoding, readKwsnapSidecar, writeKwsnapSidecar } from "./memory-save.ts";
+import { writeDiskStamp } from "./disk-stamp.ts";
 import { RemoteComputerProvider } from "./remote-provider.ts";
+import { packImage, sparseSnapshotEncoding } from "./snapshot.ts";
 import { UnkernelProvider } from "./unkernel.ts";
 
 const TEST_TOKEN = "runner-secret-token-0123456789abcdef";
@@ -38,6 +41,7 @@ function makeRunner(options: {
   shutdownPoweroffMs?: number;
   detachGraceMs?: number;
   statfs?: (path: string) => Promise<{ bavail: number; bsize: number }>;
+  maxStagedMemories?: number;
 }) {
   const runner = createRunnerApp({
     hostId: options.hostId ?? "runner-test-1",
@@ -48,6 +52,7 @@ function makeRunner(options: {
     ...(options.shutdownPoweroffMs !== undefined ? { shutdownPoweroffMs: options.shutdownPoweroffMs } : {}),
     ...(options.detachGraceMs !== undefined ? { detachGraceMs: options.detachGraceMs } : {}),
     ...(options.statfs ? { statfs: options.statfs } : {}),
+    ...(options.maxStagedMemories !== undefined ? { maxStagedMemories: options.maxStagedMemories } : {}),
     log: () => {},
   });
   runners.push(runner);
@@ -1103,6 +1108,36 @@ describe("runner-server HTTP RPC", () => {
     expect(rawImportRes.status).toBe(200);
     const rawDisk = await readFile(join(dataDir3, "computers", "cmp_raw", "data.img"));
     expect(rawDisk.equals(rawImage)).toBe(true);
+
+    // 8. A snapshot packed in the sparse encoding (BOTYARD_SNAPSHOT_ENCODING=sparse on the sender) imports too.
+    const sparseSource = join(dataDir3, "sparse-source.img");
+    await writeFile(sparseSource, stoppedSrcBytes);
+    const sparsePacked = packImage(sparseSource, sparseSnapshotEncoding);
+    const sparseBody = Buffer.from(await new Response(sparsePacked.body).arrayBuffer());
+    const sparseImportRes = await runner3.app.request("/v1/guests/cmp_sparse/snapshot/import", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${TEST_TOKEN}`,
+        "Content-Type": "application/octet-stream",
+        "x-botyard-bytes": String(stoppedSrcBytes.byteLength),
+        "x-botyard-sha256": (await sparsePacked.checksum).storedSha256,
+        "x-botyard-key": "computers/cmp_sparse/snap-sparse",
+        "x-botyard-etag": "etag-sparse",
+        "x-botyard-encoding": sparseSnapshotEncoding,
+      },
+      body: sparseBody,
+    });
+    expect(sparseImportRes.status).toBe(200);
+    expect((await readFile(join(dataDir3, "computers", "cmp_sparse", "data.img"))).equals(stoppedSrcBytes)).toBe(true);
+    const unknown = await runner3.app.request("/v1/guests/cmp_unknown/snapshot/import", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${TEST_TOKEN}`, "Content-Type": "application/octet-stream",
+        "x-botyard-bytes": "3", "x-botyard-key": "computers/cmp_unknown/x", "x-botyard-etag": "e", "x-botyard-encoding": "lz4",
+      },
+      body: new Uint8Array([1, 2, 3]),
+    });
+    expect(unknown.status).toBe(400);
   });
 
   it("interoperates end-to-end with RemoteComputerProvider exportSnapshot, importSnapshot, discoverRunning, and ownerSession attach", async () => {
@@ -2581,5 +2616,441 @@ describe("runner-server browser prewarm", () => {
     await guest.writeFile("/still-here.txt", "yes");
     expect(new TextDecoder().decode(await guest.readFile("/still-here.txt"))).toBe("yes");
     await guest.kill();
+  });
+});
+
+describe("runner-server memory saves, disk seal fast path, and fencing", () => {
+  function zstdMemoryPayload(raw: Uint8Array) {
+    const compressed = zstdCompressSync(raw);
+    const sha256 = createHash("sha256").update(compressed).digest("hex");
+    return { compressed, sha256, bytes: raw.byteLength };
+  }
+
+  it("validates x-botyard-disk-uid up front with 400 before writing or renaming files", async () => {
+    const dataDir = await makeTempDir();
+    const runner = makeRunner({ dataDir });
+    const rawDisk = Buffer.from("[]");
+    const compressed = zstdCompressSync(rawDisk);
+    const sha256 = createHash("sha256").update(compressed).digest("hex");
+
+    for (const badUid of ["../evil", "bad uid", "uid:colon", "a".repeat(129)]) {
+      const res = await runner.app.request("/v1/guests/cmp_baduid/snapshot/import", {
+        method: "POST",
+        headers: {
+          ...authHeaders(TEST_TOKEN, false),
+          "x-botyard-bytes": String(rawDisk.byteLength),
+          "x-botyard-encoding": "zstd",
+          "x-botyard-sha256": sha256,
+          "x-botyard-disk-uid": badUid,
+          "x-botyard-disk-gen": "0",
+        },
+        body: new Uint8Array(compressed),
+      });
+      expect(res.status).toBe(400);
+    }
+
+    // No disk folder or file should have been created or written.
+    const entries = await readdir(join(dataDir, "computers", "cmp_baduid")).catch(() => []);
+    expect(entries).toEqual([]);
+  });
+
+  it("never synthesizes .kwsnap or restoredDiskStamps on snapshot/import fast path when .kwsnap is missing or mismatched", async () => {
+    const dataDir = await makeTempDir();
+    const provider = new MockProvider({ memorySaves: true });
+    const runner = makeRunner({ dataDir, provider });
+    const computerId = "cmp_fastpath";
+
+    // Boot, write data + RAM, and suspend to get a sealed disk and real memory save.
+    const boot1 = await runner.app.request(`/v1/guests/${computerId}/boot`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ spec: TEST_SPEC }),
+    });
+    expect(boot1.status).toBe(200);
+    const { incarnation } = await boot1.json() as { incarnation: string };
+
+    await runner.app.request(`/v1/guests/${computerId}/write`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ path: "state.txt", contentBase64: Buffer.from("AAAA").toString("base64"), incarnation }),
+    });
+    await runner.app.request(`/v1/guests/${computerId}/exec`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ command: "mem-set tag=live-1", incarnation }),
+    });
+
+    const suspendRes = await runner.app.request(`/v1/guests/${computerId}/memory/suspend`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ incarnation }),
+    });
+    expect(suspendRes.status).toBe(200);
+    const diskUid = suspendRes.headers.get("x-botyard-disk-uid")!;
+    const diskGen = Number(suspendRes.headers.get("x-botyard-disk-gen")!);
+    const memBytes = Number(suspendRes.headers.get("x-botyard-bytes")!);
+    const memCompressed = new Uint8Array(await suspendRes.arrayBuffer());
+    const memSha256 = createHash("sha256").update(memCompressed).digest("hex");
+
+    // Export the sealed disk snapshot so we have its verified compressed bytes & sha256.
+    const diskExportRes = await runner.app.request(`/v1/guests/${computerId}/snapshot/export`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ live: false }),
+    });
+    expect(diskExportRes.status).toBe(200);
+    const diskBytes = Number(diskExportRes.headers.get("x-botyard-bytes")!);
+    const diskEncoding = diskExportRes.headers.get("x-botyard-encoding")!;
+    const diskCompressed = new Uint8Array(await diskExportRes.arrayBuffer());
+    const diskSha256 = createHash("sha256").update(diskCompressed).digest("hex");
+
+    const diskPath = join(dataDir, "computers", computerId, "data.img");
+    const originalDiskText = await readFile(diskPath, "utf8");
+
+    // Case 1: Tamper the disk at CONSTANT SIZE and remove .kwsnap while keeping the matching .stamp.
+    const tamperedDiskText = originalDiskText.replace(Buffer.from("AAAA").toString("base64"), Buffer.from("BBBB").toString("base64"));
+    expect(Buffer.byteLength(tamperedDiskText)).toBe(diskBytes);
+    await writeFile(diskPath, tamperedDiskText, { mode: 0o600 });
+    await writeDiskStamp(diskPath, { key: "snap-1", sha256: diskSha256 });
+    await clearKwsnapSidecar(diskPath);
+
+    // Sending bogus body must NOT fast-hit and must NOT synthesize .kwsnap.
+    const bogusFast = await runner.app.request(`/v1/guests/${computerId}/snapshot/import`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(diskBytes),
+        "x-botyard-encoding": diskEncoding,
+        "x-botyard-sha256": diskSha256,
+        "x-botyard-key": "snap-1",
+        "x-botyard-disk-uid": diskUid,
+        "x-botyard-disk-gen": String(diskGen),
+      },
+      body: new TextEncoder().encode("not-a-valid-snapshot"),
+    });
+    expect(bogusFast.status).toBe(422);
+    expect(await readKwsnapSidecar(diskPath)).toBeUndefined();
+
+    // Case 2: Mismatched .kwsnap with matching .stamp must also fall through (refuse bogus body).
+    await writeKwsnapSidecar(diskPath, diskUid, diskGen + 1);
+    const mismatchFast = await runner.app.request(`/v1/guests/${computerId}/snapshot/import`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(diskBytes),
+        "x-botyard-encoding": diskEncoding,
+        "x-botyard-sha256": diskSha256,
+        "x-botyard-key": "snap-1",
+        "x-botyard-disk-uid": diskUid,
+        "x-botyard-disk-gen": String(diskGen),
+      },
+      body: new TextEncoder().encode("not-a-valid-snapshot"),
+    });
+    expect(mismatchFast.status).toBe(422);
+
+    // Case 3: Sending the REAL SHA-256-verified snapshot unpacks and replaces the tampered disk.
+    const realImport = await runner.app.request(`/v1/guests/${computerId}/snapshot/import`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(diskBytes),
+        "x-botyard-encoding": diskEncoding,
+        "x-botyard-sha256": diskSha256,
+        "x-botyard-key": "snap-1",
+        "x-botyard-disk-uid": diskUid,
+        "x-botyard-disk-gen": String(diskGen),
+      },
+      body: diskCompressed,
+    });
+    expect(realImport.status).toBe(200);
+    expect(await readFile(diskPath, "utf8")).toBe(originalDiskText);
+    expect(await readKwsnapSidecar(diskPath)).toEqual({ uid: diskUid, gen: diskGen });
+
+    // Import memory and boot: resumes cleanly against the restored verified disk (not tampered BBBB).
+    const memImport = await runner.app.request(`/v1/guests/${computerId}/memory/import`, {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(memBytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": memSha256,
+      },
+      body: memCompressed,
+    });
+    expect(memImport.status).toBe(200);
+    const { token: memToken } = await memImport.json() as { token: string };
+
+    const boot2 = await runner.app.request(`/v1/guests/${computerId}/boot`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ spec: TEST_SPEC, restoreMemory: { token: memToken, diskUid, diskGen } }),
+    });
+    expect(boot2.status).toBe(200);
+    const boot2Body = await boot2.json() as { resumed?: boolean; incarnation: string };
+    expect(boot2Body.resumed).toBe(true);
+    const readRes = await runner.app.request(`/v1/guests/${computerId}/read`, {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ path: "state.txt", incarnation: boot2Body.incarnation }),
+    });
+    expect(await readRes.text()).toBe("AAAA");
+  });
+
+  it("reserves staging space for /memory/suspend and /memory/import, tracks importing, and caps stagedMemories", async () => {
+    const dataDir = await makeTempDir();
+    let freeBytes = 100 * 1024 * 1024; // 100 MiB (smaller than 256 MiB guest RAM)
+    const provider = new MockProvider({ memorySaves: true });
+    const runner = makeRunner({
+      dataDir,
+      provider,
+      maxStagedMemories: 2,
+      statfs: async () => ({ bavail: Math.floor(freeBytes / 4096), bsize: 4096 }),
+    });
+
+    // 1. /memory/suspend must refuse with 507 when volume lacks memoryMiB * MiB.
+    const bootRes = await runner.app.request("/v1/guests/cmp_space/boot", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ spec: TEST_SPEC }),
+    });
+    expect(bootRes.status).toBe(200);
+    const { incarnation } = await bootRes.json() as { incarnation: string };
+
+    const suspendNoSpace = await runner.app.request("/v1/guests/cmp_space/memory/suspend", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ incarnation }),
+    });
+    expect(suspendNoSpace.status).toBe(507);
+    expect(provider.memorySaveCalls).toBe(0);
+    // Guest stays running and usable after 507.
+    const execAfter = await runner.app.request("/v1/guests/cmp_space/exec", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ command: "echo ok", incarnation }),
+    });
+    expect(execAfter.status).toBe(200);
+
+    // Raise free space so suspend succeeds, then drain response to release held space.
+    freeBytes = 300 * 1024 * 1024;
+    const suspendOk = await runner.app.request("/v1/guests/cmp_space/memory/suspend", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ incarnation }),
+    });
+    expect(suspendOk.status).toBe(200);
+    await suspendOk.arrayBuffer();
+
+    // 2. /memory/import must refuse with 507 when free space is smaller than x-botyard-bytes.
+    const payload = zstdMemoryPayload(new Uint8Array(2 * 1024 * 1024));
+    freeBytes = 1 * 1024 * 1024;
+    const importNoSpace = await runner.app.request("/v1/guests/cmp_cap1/memory/import", {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(payload.bytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": payload.sha256,
+      },
+      body: new Uint8Array(payload.compressed),
+    });
+    expect(importNoSpace.status).toBe(507);
+
+    // 3. /memory/import tracks `importing`, refusing concurrent /memory/import and /boot with 409 already_importing.
+    freeBytes = 10 * 1024 * 1024;
+    let releaseBody!: () => void;
+    const bodyGate = new Promise<void>((resolve) => { releaseBody = resolve; });
+    const gatedStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(new Uint8Array(payload.compressed.subarray(0, 8)));
+        await bodyGate;
+        controller.enqueue(new Uint8Array(payload.compressed.subarray(8)));
+        controller.close();
+      },
+    });
+    const inFlightImport = runner.app.request("/v1/guests/cmp_cap1/memory/import", {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(payload.bytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": payload.sha256,
+      },
+      body: gatedStream,
+      duplex: "half",
+    } as RequestInit);
+    // Wait a tick for the handler to enter unpackMemoryStream.
+    await new Promise((r) => setTimeout(r, 20));
+    const dupImport = await runner.app.request("/v1/guests/cmp_cap1/memory/import", {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(payload.bytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": payload.sha256,
+      },
+      body: new Uint8Array(payload.compressed),
+    });
+    expect(dupImport.status).toBe(409);
+    expect((await dupImport.json() as { error: { code: string } }).error.code).toBe("already_importing");
+
+    const bootWhileImporting = await runner.app.request("/v1/guests/cmp_cap1/boot", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ spec: TEST_SPEC }),
+    });
+    expect(bootWhileImporting.status).toBe(409);
+    expect((await bootWhileImporting.json() as { error: { code: string } }).error.code).toBe("already_importing");
+
+    releaseBody();
+    const imp1 = await inFlightImport;
+    expect(imp1.status).toBe(200);
+    const { token: tok1 } = await imp1.json() as { token: string };
+
+    const stagedFiles = async (cid: string) =>
+      (await readdir(join(dataDir, "computers", cid)).catch(() => [])).filter((f) => f.includes(".mem-import-"));
+
+    expect(await stagedFiles("cmp_cap1")).toHaveLength(1);
+    const firstFile = (await stagedFiles("cmp_cap1"))[0];
+
+    // 4. Per-computer replacement: importing again for cmp_cap1 deletes the old file and replaces the token.
+    // Free space is just enough for ONE 2 MiB import if the old one's held space is freed first.
+    freeBytes = 3 * 1024 * 1024;
+    const imp1Replace = await runner.app.request("/v1/guests/cmp_cap1/memory/import", {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(payload.bytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": payload.sha256,
+      },
+      body: new Uint8Array(payload.compressed),
+    });
+    expect(imp1Replace.status).toBe(200);
+    const filesAfterReplace = await stagedFiles("cmp_cap1");
+    expect(filesAfterReplace).toHaveLength(1);
+    expect(filesAfterReplace[0]).not.toBe(firstFile);
+
+    // 5. Overall cap (maxStagedMemories = 2): importing for cmp_cap2 and cmp_cap3 evicts cmp_cap1's staged file.
+    freeBytes = 10 * 1024 * 1024;
+    const imp2 = await runner.app.request("/v1/guests/cmp_cap2/memory/import", {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(payload.bytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": payload.sha256,
+      },
+      body: new Uint8Array(payload.compressed),
+    });
+    expect(imp2.status).toBe(200);
+    const imp3 = await runner.app.request("/v1/guests/cmp_cap3/memory/import", {
+      method: "POST",
+      headers: {
+        ...authHeaders(TEST_TOKEN, false),
+        "x-botyard-bytes": String(payload.bytes),
+        "x-botyard-encoding": memorySaveEncoding,
+        "x-botyard-sha256": payload.sha256,
+      },
+      body: new Uint8Array(payload.compressed),
+    });
+    expect(imp3.status).toBe(200);
+
+    // cmp_cap1 was evicted and its file deleted; cmp_cap2 and cmp_cap3 remain.
+    expect(await stagedFiles("cmp_cap1")).toEqual([]);
+    expect(await stagedFiles("cmp_cap2")).toHaveLength(1);
+    expect(await stagedFiles("cmp_cap3")).toHaveLength(1);
+
+    // Booting cmp_cap1 with the replaced/evicted tok1 falls back cleanly instead of resuming.
+    const bootEvicted = await runner.app.request("/v1/guests/cmp_cap1/boot", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ spec: TEST_SPEC, restoreMemory: { token: tok1, diskUid: "uid1", diskGen: 0 } }),
+    });
+    expect(bootEvicted.status).toBe(200);
+    expect((await bootEvicted.json() as { resumeFallbackReason?: string }).resumeFallbackReason).toMatch(/expired/i);
+  });
+
+  it("fences running guest during /memory/suspend so concurrent RPCs are refused cleanly and shutdown waits", async () => {
+    const dataDir = await makeTempDir();
+    const mock = new MockProvider({ memorySaves: true });
+    let stopCalls = 0;
+    let enteredSave!: () => void;
+    const saveStarted = new Promise<void>((resolve) => { enteredSave = resolve; });
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+    mock.onSaveMemory = async () => {
+      enteredSave();
+      await saveGate;
+    };
+    const provider: ComputerProvider = {
+      name: "mock",
+      async boot(spec, disk, signal, opts) {
+        const guest = await mock.boot(spec, disk, signal, opts);
+        const origStop = guest.stop.bind(guest);
+        guest.stop = async () => { stopCalls++; return origStop(); };
+        return guest;
+      },
+    };
+    const runner = makeRunner({ dataDir, provider });
+    const bootRes = await runner.app.request("/v1/guests/cmp_fence/boot", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ spec: TEST_SPEC }),
+    });
+    expect(bootRes.status).toBe(200);
+    const { incarnation } = await bootRes.json() as { incarnation: string };
+
+    // Start /memory/suspend and wait until saveMemory is actively running.
+    const suspendPromise = runner.app.request("/v1/guests/cmp_fence/memory/suspend", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({ incarnation }),
+    });
+    await saveStarted;
+
+    let shutdownPromise: Promise<void> | undefined;
+    try {
+      // Concurrent /exec, /stop, and second /memory/suspend must be refused cleanly with 409 suspending.
+      const execRes = await runner.app.request("/v1/guests/cmp_fence/exec", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ command: "echo hi", incarnation }),
+      });
+      expect(execRes.status).toBe(409);
+      expect((await execRes.json() as { error: { code: string } }).error.code).toBe("suspending");
+
+      const stopRes = await runner.app.request("/v1/guests/cmp_fence/stop", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ incarnation }),
+      });
+      expect(stopRes.status).toBe(409);
+      expect((await stopRes.json() as { error: { code: string } }).error.code).toBe("suspending");
+
+      const dupSuspend = await runner.app.request("/v1/guests/cmp_fence/memory/suspend", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ incarnation }),
+      });
+      expect(dupSuspend.status).toBe(409);
+      expect((await dupSuspend.json() as { error: { code: string } }).error.code).toBe("suspending");
+
+      // Start runner.shutdown() while suspend is in progress: must WAIT rather than racing guest.stop().
+      let shutdownDone = false;
+      shutdownPromise = runner.shutdown().then(() => { shutdownDone = true; });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(stopCalls).toBe(0);
+      expect(shutdownDone).toBe(false);
+    } finally {
+      releaseSave();
+    }
+
+    // Finish saveMemory: suspend succeeds, guest exits cleanly, shutdown completes without ever calling guest.stop().
+    const suspendRes = await suspendPromise;
+    expect(suspendRes.status).toBe(200);
+    await suspendRes.arrayBuffer();
+    await shutdownPromise;
+    expect(stopCalls).toBe(0);
   });
 });

@@ -19,6 +19,7 @@ import {
   newId,
   type BackgroundRunContext,
   type Bot,
+  type ScreenFrame,
   type BrowserProfileScope,
   type Conversation,
   type Message,
@@ -81,6 +82,7 @@ import {
   getBot,
   getConversation,
   getMessage,
+  handbackImagePart,
   listBots,
   listWaiting,
   mayRead,
@@ -107,6 +109,7 @@ import {
 export type { ChatOptions } from "./engine.ts";
 /** For the event stream (settings module): the same read rule as every conversation route. */
 import { conversationVisibleTo } from "./store.ts";
+import { conversationReader } from "./access.ts";
 export { conversationVisibleTo };
 
 const MAX_USER_MESSAGE_CHARS = 200_000;
@@ -266,6 +269,17 @@ function sameComputer(waiting: WaitingMessage[]): number {
   return end < 0 ? waiting.length : end;
 }
 
+/**
+ * The screen hub hands the same frame object to every viewer of a screen (`screen-hub.ts`), so each
+ * frame is encoded once and the same bytes go to all of them. Nothing writes to the bytes after.
+ */
+const encodedFrames = new WeakMap<ScreenFrame, Uint8Array>();
+export function encodedFrame(frame: ScreenFrame): Uint8Array {
+  let bytes = encodedFrames.get(frame);
+  if (!bytes) encodedFrames.set(frame, bytes = encodeScreenFrame(frame));
+  return bytes;
+}
+
 /** The latest messages with a tool call waiting for approval. */
 const awaitingApproval = async (ctx: AppContext, conversationId: string) =>
   (await recentMessages(ctx, conversationId, 5)).filter((message) => message.parts.some((part) => part.state === "approval-requested"));
@@ -373,7 +387,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
       });
       registerMcpClientCache(ctx, mcpClients);
       ctx.services.runner = engine.runner();
-      ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId) };
+      ctx.services.conversationAccess = { visibleTo: (viewer, conversationId) => conversationVisibleTo(ctx, viewer, conversationId), readerFor: (conversationId) => conversationReader(ctx, conversationId) };
       ctx.services.text = engine.text;
       const approvals = createApprovalsManager(ctx);
       ctx.services.approvals = approvals.service;
@@ -443,6 +457,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             return;
           }
           used++;
+          await engine.checkBudget(bot, viewer);
           const turn = await engine.startTurn({ conversation, bot, mode: "interactive", attached: false, useComputer, lock, group: { queue, used, from }, chain: [bot.id], ...(viewer ? { viewer } : {}) });
           const outcome = await turn.done;
           if (outcome.incomplete || outcome.pendingApproval) return;
@@ -515,7 +530,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
                 if (stopped && conversation.kind === "direct") await engine.settleStoppedHandoffs(conversation, stored, lock);
               }
               progressed = true;
-              if (!stopped) await answerWaiting(conversation, round, lock);
+              const answerable = round.filter((message) => !message.noReply);
+              if (!stopped && answerable.length) await answerWaiting(conversation, answerable, lock);
             }
           } catch (error) {
             failed = true;
@@ -770,7 +786,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
-              await stream.write(encodeScreenFrame(value));
+              await stream.write(encodedFrame(value));
             }
           } finally {
             reader.releaseLock();
@@ -822,13 +838,8 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           return c.json(session);
         }
 
-        // action === "return": acquire the conversation lock BEFORE returning control so handback
-        // observations/notes are never dropped after control is already released.
-        const handbackWaitMs = Math.min(engine.options.busyWaitMs, Math.max(engine.options.busyGraceMs, 1_000));
-        const lock = await engine.lockWhenFree(id, "handback", handbackWaitMs, c.req.raw.signal);
-        if (!lock) {
-          throw new HttpError(409, "busy", "This conversation is busy finishing a turn. Wait a moment and give control back again.");
-        }
+        // Take the lock if free, but never wait for a running command before releasing control.
+        let lock = await engine.lock(id, "handback");
 
         let handedOff = false;
         try {
@@ -845,20 +856,16 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           // to every other group member, undoing controller-only takeover privacy.
           const includePrivateSnapshot = conversation.kind === "direct";
           const obs = disclosure.observation;
-          let handbackImageDataUrl: string | undefined;
+          let attachImage = false;
           let handbackImageId: string | undefined;
           if (includePrivateSnapshot && obs?.screenshot && obs.screenshot.byteLength > 0) {
-            const botAcceptsImages = await engine.supportsImages(bot);
+            // An inline image would break subsequent turns for a model without vision.
+            attachImage = await engine.supportsImages(bot);
             handbackImageId = newId("img", ctx.now());
             await ctx.objects.put(keys.messageParts(id, handbackImageId), obs.screenshot, {
               contentType: "image/jpeg",
               ifAbsent: true,
             });
-            // Only attach an inline file image part when the bot's model accepts images; otherwise a non-vision bot
-            // would fail every subsequent turn trying to send the image part!
-            if (botAcceptsImages) {
-              handbackImageDataUrl = `data:image/jpeg;base64,${Buffer.from(obs.screenshot.buffer, obs.screenshot.byteOffset, obs.screenshot.byteLength).toString("base64")}`;
-            }
           }
 
           // Strip query strings and fragments (OAuth codes, magic-link tokens) from persisted handback URLs,
@@ -894,7 +901,6 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const handbackText = `[Botyard] ${safeActorName} gave the browser back.${noteSegment}${originSegment}${obsBlock}`;
           const handbackParts: Message["parts"] = [
             { type: "text", text: handbackText },
-            ...(handbackImageDataUrl ? [{ type: "file", mediaType: "image/jpeg", filename: `${handbackImageId}.jpg`, url: handbackImageDataUrl }] : []),
             {
               type: "data-handback",
               data: {
@@ -909,38 +915,65 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             },
           ];
 
-          const msg: Message = {
-            id: newId("msg", ctx.now()),
-            conversationId: id,
-            author: { type: "user" },
-            role: "user",
-            userId: viewer.userId,
-            parts: handbackParts,
-            meta: {},
-            createdAt: ctx.now(),
-          };
-          await recordMessage(ctx, msg, { lock });
-          if (shouldContinue) {
-            handedOff = true;
-            engine.track(async () => {
-              let stopped = false;
-              try {
-                await engine.checkBudget(bot, viewer);
-                const turn = await engine.startTurn({
-                  conversation,
-                  bot,
-                  mode: "interactive",
-                  attached: false,
-                  useComputer: true,
-                  lock,
-                  chain: [bot.id],
-                  viewer,
-                });
-                stopped = (await turn.done).aborted;
-              } finally {
-                await settle(id, lock, stopped);
-              }
-            });
+          const createdAt = ctx.now();
+          // acceptWaiting checks the lock atomically. If its holder finished during the
+          // handback, take the lock ourselves or leave the message for the next holder.
+          while (!lock) {
+            const waiting = {
+              id: newId("wait", createdAt),
+              clientId: newId("handback", createdAt),
+              parts: handbackParts,
+              ...(attachImage && handbackImageId ? { handbackImageId } : {}),
+              viewer,
+              mode: shouldContinue ? "steer" : "queue",
+              addressed: conversation.kind === "group" ? [bot.id] : [],
+              useComputer: true,
+              ...(!shouldContinue ? { noReply: true } : {}),
+              createdAt,
+            } satisfies WaitingMessage;
+            if (await acceptWaiting(ctx, id, waiting)) {
+              ctx.events.publish({ type: "message.created", conversationId: id, messageId: waiting.id });
+              break;
+            }
+            lock = await engine.lock(id, "handback");
+          }
+
+          if (lock) {
+            if (attachImage && handbackImageId && obs?.screenshot) handbackParts.push(handbackImagePart(handbackImageId, obs.screenshot));
+            const msg: Message = {
+              id: newId("msg", createdAt),
+              conversationId: id,
+              author: { type: "user" },
+              role: "user",
+              userId: viewer.userId,
+              parts: handbackParts,
+              meta: {},
+              createdAt,
+            };
+            await recordMessage(ctx, msg, { lock });
+            if (shouldContinue) {
+              const turnLock = lock;
+              handedOff = true;
+              engine.track(async () => {
+                let stopped = false;
+                try {
+                  await engine.checkBudget(bot, viewer);
+                  const turn = await engine.startTurn({
+                    conversation,
+                    bot,
+                    mode: "interactive",
+                    attached: false,
+                    useComputer: true,
+                    lock: turnLock,
+                    chain: [bot.id],
+                    viewer,
+                  });
+                  stopped = (await turn.done).aborted;
+                } finally {
+                  await settle(id, turnLock, stopped);
+                }
+              });
+            }
           }
 
           return c.json({
@@ -955,7 +988,11 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             },
           });
         } finally {
-          if (!handedOff) await lock.release();
+          if (lock && !handedOff) {
+            // A chat message may have queued behind this handback while the snapshot was taken.
+            const held = lock;
+            engine.track(() => settle(id, held, false));
+          }
         }
       });
 
@@ -1243,8 +1280,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
           const first = responders[0]!;
           await engine.checkBudget(first, viewer);
           // Messages still waiting (the bot was stopped, its server went away, or they wait with an approval) come before this one.
-          const leftover = await listWaiting(ctx, conversation.id);
-          const pending = await awaitingApproval(ctx, conversation.id);
+          const [leftover, pending] = await Promise.all([listWaiting(ctx, conversation.id), awaitingApproval(ctx, conversation.id)]);
           const isThis = (waiting: WaitingMessage) => waiting.clientId === clientId && waiting.viewer.userId === viewer.userId;
           // A message sent before finds the conversation as it left it: its client id is checked before a pending approval
           // is denied or anything waiting is stored (§2). A first send pays that read only when there is something to lose.
@@ -1704,6 +1740,7 @@ export function createChatModule(options: ChatOptions = {}): ChatModule {
             let continued = false;
             let stopped = false;
             try {
+              await engine.checkBudget(bot, viewer);
               const turn = await engine.startTurn({
                 conversation,
                 bot,

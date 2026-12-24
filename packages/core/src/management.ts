@@ -46,7 +46,7 @@ export type UserPicture = z.infer<typeof UserPicture>;
  */
 export const TimeFormat = z.enum(["12h", "24h", "auto"]);
 export type TimeFormat = z.infer<typeof TimeFormat>;
-export const DEFAULT_TIME_FORMAT: TimeFormat = "12h";
+export { DEFAULT_TIME_FORMAT } from "./rules.ts";
 
 /** A person's own display settings. Every field is optional; an absent one means its default. */
 export const UserPreferences = z.object({
@@ -498,6 +498,8 @@ export const PUBLIC_ROUTES: readonly RegExp[] = [
   /^\/api\/auth\/(config|login|setup|exchange)$/,
   /^\/api\/auth\/oidc\/(start|callback)$/,
   /^\/hooks\//,
+  // Signed by another server process with the secret key (see api.ts [internal]).
+  /^\/internal\/events\/wake$/,
   // A Library download link: its token is the authority (see api.ts [library]).
   /^\/api\/library\/download\/[^/]+$/,
 ];

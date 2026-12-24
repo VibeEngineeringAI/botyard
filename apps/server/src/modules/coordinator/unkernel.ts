@@ -6,9 +6,10 @@ import { CoordinatorError, type ComputerSpec, type ExecResult, type GuestProcess
 import { MAX_CPUS } from "unkernel/node";
 import { chromiumImageId, preparedChromiumImage, requireChromiumImage, stockImageId } from "./alpine-image.ts";
 import type { ChildEvent, ControlMessage, Reply, Request } from "./kernel-child.ts";
+import { parseMemorySavesEnabled } from "./memory-save.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
-import { deadline, monotonicMs, SpawnError, type CdpPipe, type ComputerProvider, type Guest, type GuestStats } from "./provider.ts";
+import { deadline, monotonicMs, SpawnError, type CdpPipe, type ComputerProvider, type Guest, type GuestStats, type MemorySaveResult, type RestoreMemoryOptions } from "./provider.ts";
 import { createGuestProcessController, type GuestProcessController } from "./stdio-pipe.ts";
 
 /**
@@ -313,11 +314,13 @@ export class UnkernelProvider implements ComputerProvider {
 
   async currentImage(distro: string) { return (await this.image(distro)).id; }
 
+  cpusFor(distro: string) { return distro === "alpine" ? this.alpineCpus : 1; }
+
   async boot(
     spec: ComputerSpec,
     disk: string,
     signal: AbortSignal,
-    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string } = {},
+    options: { keepFreeBytes?: number; computerId?: string; cold?: boolean; hostId?: string; ownerSession?: string; incarnation?: string; restore?: RestoreMemoryOptions } = {},
   ): Promise<Guest> {
     signal.throwIfAborted();
     const net = await this.resolveNetwork();
@@ -325,6 +328,7 @@ export class UnkernelProvider implements ComputerProvider {
     const { alpineImage, id: image } = await this.image(spec.distro);
     signal.throwIfAborted();
     const effectiveLauncher = this.launcher ?? workerLauncher(this.env);
+    const memorySaves = parseMemorySavesEnabled(this.env);
     const guardMessage = effectiveLauncher?.includes("landlock") ? landlockFailure : guardFailure;
     // Fall back to non-secret host lookup paths (CHILD_ENV) when provider env omits them
     // (e.g. tests with minimal config.env), so Debian workers still find /usr/sbin/mkfs.ext4 and UNKERNEL_CACHE_DIR.
@@ -507,18 +511,20 @@ export class UnkernelProvider implements ComputerProvider {
     }
     const cancelBoot = killGroup;
     signal.addEventListener("abort", cancelBoot, { once: true });
-    let prepared: PreparedDisk;
+    let prepared: PreparedDisk & { resumed?: boolean; resumeFallbackReason?: string };
     try {
       if (ready) await deadline(ready, bootTimeout, guardMessage);
-      prepared = await rpc<PreparedDisk>({
+      prepared = await rpc<PreparedDisk & { resumed?: boolean; resumeFallbackReason?: string }>({
         op: "boot",
         spec,
         disk,
         net,
         alpineImage,
         cpus: spec.distro === "alpine" ? this.alpineCpus : 1,
+        memorySaves,
         sentAt: performance.now(),
         ...(options.keepFreeBytes ? { keepFreeBytes: options.keepFreeBytes } : {}),
+        ...(options.restore ? { restore: options.restore } : {}),
       }, bootTimeout);
     } catch (error) {
       const stderrTail = stderrBuf.text();
@@ -530,9 +536,12 @@ export class UnkernelProvider implements ComputerProvider {
     } finally {
       signal.removeEventListener("abort", cancelBoot);
     }
+    const { resumed, resumeFallbackReason, ...preparedDisk } = prepared;
     return {
-      disk: prepared,
+      disk: preparedDisk,
       image,
+      ...(resumed ? { resumed: true } : {}),
+      ...(resumeFallbackReason ? { resumeFallbackReason } : {}),
       exited,
       kill,
       exec: (command, execOptions) => {
@@ -567,8 +576,9 @@ export class UnkernelProvider implements ComputerProvider {
         };
       },
       async cdp(cdpOptions?: { userDataDir?: string; signal?: AbortSignal }): Promise<CdpPipe> {
+        let opened: { ok: true; reused?: boolean };
         try {
-          await rpc<{ ok: true }>({ op: "cdp.open", ...(cdpOptions?.userDataDir ? { userDataDir: cdpOptions.userDataDir } : {}) }, cdpOpenTimeoutMs, cdpOptions?.signal, "cancel");
+          opened = await rpc<{ ok: true; reused?: boolean }>({ op: "cdp.open", ...(cdpOptions?.userDataDir ? { userDataDir: cdpOptions.userDataDir } : {}) }, cdpOpenTimeoutMs, cdpOptions?.signal, "cancel");
         } catch (error) {
           // A browser that opened just after the deadline must not linger unowned; the VM itself stays up.
           if (child.connected) await rpc({ op: "cdp.close" }, 10_000).catch(() => {});
@@ -580,6 +590,7 @@ export class UnkernelProvider implements ComputerProvider {
         cdpOpenState = true;
         return {
           get closed() { return !cdpOpenState || !child.connected; },
+          ...(opened.reused ? { reused: true } : {}),
           async write(data: Uint8Array) {
             if (!cdpOpenState || !child.connected) throw new CoordinatorError("not_running", "The browser CDP pipe is closed.");
             await rpc({ op: "cdp.write", data }, 15_000);
@@ -629,6 +640,12 @@ export class UnkernelProvider implements ComputerProvider {
           throw error;
         }
         return controller.process;
+      },
+      async saveMemory(target: string, saveOptions?: { signal?: AbortSignal }): Promise<MemorySaveResult> {
+        const result = await rpc<MemorySaveResult>({ op: "saveMemory", target }, 60_000, saveOptions?.signal, "cancel");
+        await exited;
+        if (child.exitCode !== 0) throw new Error("Guest memory save did not complete cleanly.");
+        return result;
       },
       async stop() {
         if (child.connected) await rpc({ op: "stop" });

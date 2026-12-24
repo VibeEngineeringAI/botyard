@@ -9,7 +9,7 @@
  */
 import { queryOptions, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useState } from "react";
-import type { Checkpoint, MemberCheckpoint, Message } from "@botyard/core";
+import type { Checkpoint, Conversation, MemberCheckpoint, Message } from "@botyard/core";
 
 /** What the server sends: admins get the full checkpoint, members `MemberCheckpoint` (no model, no token counts). */
 export type ViewCheckpoint = Checkpoint | MemberCheckpoint;
@@ -46,8 +46,9 @@ export const latestCheckpointOptions = (conversationId: string) =>
     retry: false,
   });
 
-export function useLatestCheckpoint(conversationId: string) {
-  return useQuery(latestCheckpointOptions(conversationId));
+/** The newest checkpoint, asked for only when the conversation records one (`latestCheckpointId`). */
+export function useLatestCheckpoint(conversationId: string, enabled = true) {
+  return useQuery({ ...latestCheckpointOptions(conversationId), enabled });
 }
 
 /**
@@ -72,6 +73,7 @@ export function useCompactNow(conversationId: string) {
     onSuccess: (cp) => {
       // Show the new marker right away; the refetch below brings the chain behind it.
       client.setQueryData(latestKey(conversationId), cp);
+      client.setQueryData<Conversation>(qk.conversations.detail(conversationId), (c) => c && { ...c, latestCheckpointId: cp.id });
       toast.success(`Summarised ${cp.messagesCovered} earlier ${cp.messagesCovered === 1 ? "message" : "messages"} for the bot. Nothing was removed.`);
       void client.invalidateQueries({ queryKey: qk.conversations.checkpoints(conversationId) });
     },

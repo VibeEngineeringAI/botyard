@@ -138,7 +138,46 @@ export const messageHistoryOptions = (conversationId: string) =>
     queryFn: ({ pageParam, signal }) => fetchHistoryPage(conversationId, pageParam, signal),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.cursor || undefined,
+    structuralSharing: keepMessagesById,
   });
+
+type HistoryPage = { items: Message[]; cursor?: string } & Record<string, unknown>;
+type HistoryData = InfiniteData<HistoryPage, string | undefined>;
+
+/**
+ * Structural sharing for message history that matches messages by id, not by position. Pages are
+ * a fixed size counted back from the newest message, so one new message shifts every page by one,
+ * and the default (by index) would hand all 50 messages of a page new objects and redraw each.
+ * A message keeps its object while its content is unchanged; anything else on a page (`waiting`,
+ * the cursor) is shared as usual.
+ */
+export function keepMessagesById(old: unknown, next: unknown): unknown {
+  const prev = old as HistoryData | undefined;
+  const fresh = next as HistoryData | undefined;
+  if (!prev?.pages || !fresh?.pages) return next;
+  const byId = new Map<string, Message>();
+  for (const page of prev.pages) for (const m of page.items) if (!byId.has(m.id)) byId.set(m.id, m);
+  const pageParams = replaceEqualDeep(prev.pageParams, fresh.pageParams);
+  let same = prev.pages.length === fresh.pages.length && pageParams === prev.pageParams;
+  const pages = fresh.pages.map((page, i) => {
+    const items = page.items.map((m) => {
+      const was = byId.get(m.id);
+      return was ? replaceEqualDeep(was, m) : m;
+    });
+    const { items: _items, ...rest } = page;
+    const before = prev.pages[i];
+    if (before) {
+      const { items: beforeItems, ...beforeRest } = before;
+      const sharedRest = replaceEqualDeep(beforeRest, rest);
+      if (sharedRest === beforeRest && beforeItems.length === items.length && items.every((m, j) => m === beforeItems[j])) return before;
+      same = false;
+      return { ...sharedRest, items } as HistoryPage;
+    }
+    same = false;
+    return { ...rest, items } as HistoryPage;
+  });
+  return same ? prev : { ...fresh, pages, pageParams };
+}
 
 export function useMessageHistory(conversationId: string) {
   const query = useInfiniteQuery(messageHistoryOptions(conversationId));

@@ -7,7 +7,8 @@ import { createTestApp } from "../../app.ts";
 import { MockProvider } from "./mock.ts";
 import { assertRunnerUrlsSecure, RemoteComputerProvider } from "./remote-provider.ts";
 import { createRunnerApp } from "./runner-server.ts";
-import { ScreenHub } from "./screen-hub.ts";
+import { forEachSeed, pickInt, pickOne, simulationParams } from "../../lib/seeded.ts";
+import { decodeScreenFrames, encodeScreenFrame, ScreenFrameDecoder, ScreenHub } from "./screen-hub.ts";
 import { BrowserDriverError } from "./browser.ts";
 import type { GuestBrowser } from "./provider.ts";
 
@@ -619,6 +620,38 @@ describe("ScreenHub", () => {
     ac.abort();
   });
 
+  it("maps BrowserDriverError(input_timeout) from browser.input to HTTP 504 input_timeout", async () => {
+    const { ctx } = await createTestApp({ modules: [] });
+    const browser = {
+      control: async () => ({ mode: "human-control" as const, epoch: 1, origin: "https://example.com", url: "https://example.com/", title: "Ex" }),
+      info: async () => ({ mode: "human-control" as const, epoch: 1 }),
+      input: async () => {
+        throw new BrowserDriverError("input_timeout", "The page was busy and didn't accept that input. Try again.");
+      },
+    } as unknown as GuestBrowser;
+    const hub = new ScreenHub(ctx, {
+      getBrowser: () => browser,
+      acquireLease: async () => ({ computerId: "cmp_timeout", leaseId: "l1", release: async () => {} } as unknown as ComputerHandle),
+      getTakeoverMaxMs: async () => 30 * 60_000,
+      heartbeatMs: 60_000,
+    });
+    const session = await hub.claim("cmp_timeout", "bot_1", "conv-to", {
+      userId: "u1",
+      name: "Alice",
+      controllerSession: "s1",
+      profile: "conversation",
+    });
+    await expect(
+      hub.input("cmp_timeout", "conv-to", {
+        userId: "u1",
+        controllerSession: "s1",
+        epoch: session.epoch,
+        events: [{ t: "down", b: 0, x: 0.5, y: 0.5 }],
+      }),
+    ).rejects.toMatchObject({ status: 504, code: "input_timeout" });
+    await hub.onComputerStopped("cmp_timeout");
+  });
+
   it("closes a controller viewer when the upstream stream ends mid-takeover even if browser.info() still reports human-control", async () => {
     const { ctx } = await createTestApp({ modules: [] });
     let endUpstream: (() => void) | undefined;
@@ -676,5 +709,122 @@ describe("ScreenHub", () => {
     expect(session?.mode).toBe("human-control");
     ac.abort();
     await hub.onComputerStopped("cmp_ctl");
+  });
+});
+
+/** The straightforward decoder the streaming one must agree with: whole input in one buffer, records in order. */
+function referenceDecode(bytes: Uint8Array): { frames: ScreenFrame[]; error?: string } {
+  const frames: ScreenFrame[] = [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+  while (bytes.byteLength - offset >= 4) {
+    const headerLen = view.getUint32(offset, false);
+    if (headerLen > 64 * 1024) return { frames, error: "Frame header too large." };
+    if (bytes.byteLength - offset < 8 + headerLen) break;
+    const jpegLen = view.getUint32(offset + 4 + headerLen, false);
+    if (jpegLen > 8 * 1024 * 1024) return { frames, error: "Frame payload too large." };
+    if (bytes.byteLength - offset < 8 + headerLen + jpegLen) break;
+    const header = JSON.parse(Buffer.from(bytes.subarray(offset + 4, offset + 4 + headerLen)).toString("utf8")) as ScreenFrame;
+    const jpeg = bytes.slice(offset + 8 + headerLen, offset + 8 + headerLen + jpegLen);
+    frames.push({ ...header, ...(jpegLen > 0 ? { jpeg } : {}) });
+    offset += 8 + headerLen + jpegLen;
+  }
+  return { frames };
+}
+
+function streamOf(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  let i = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (i < chunks.length) controller.enqueue(chunks[i++]!);
+      else controller.close();
+    },
+  });
+}
+
+async function readAll(stream: ReadableStream<ScreenFrame>): Promise<{ frames: ScreenFrame[]; error?: string }> {
+  const frames: ScreenFrame[] = [];
+  const reader = stream.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { frames };
+      frames.push(value);
+    }
+  } catch (error) {
+    return { frames, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const normalize = (frames: ScreenFrame[]) => frames.map((f) => ({ ...f, ...(f.jpeg ? { jpeg: Buffer.from(f.jpeg).toString("hex") } : {}) }));
+
+describe("screen frame encoding", () => {
+  // Random frame sequences cut into random chunks (single bytes, header-splitting cuts, many records per chunk,
+  // empty chunks), sometimes ending in a truncated record or an oversized length. The streaming decoder must
+  // produce exactly what the reference decoder produces from the whole input at once.
+  // BOTYARD_BROWSER_DECODE_SEED / _RUNS / _STEPS replay or widen it.
+  const decodeSim = simulationParams("BOTYARD_BROWSER_DECODE", { runs: 150, steps: 12 });
+  it("decodes any chunking of a frame stream exactly like the reference decoder", async () => {
+    await forEachSeed("BOTYARD_BROWSER_DECODE", decodeSim, async (_seed, random) => {
+      const modes = ["idle", "bot-active", "human-control"] as const;
+      const parts: Uint8Array[] = [];
+      for (let i = 0, n = pickInt(random, decodeSim.steps + 1); i < n; i++) {
+        const jpegLen = pickOne(random, [0, 1, 3, 17, 200, 70_000]);
+        const jpeg = new Uint8Array(jpegLen);
+        for (let b = 0; b < jpegLen; b += 97) jpeg[b] = pickInt(random, 256);
+        parts.push(encodeScreenFrame({
+          seq: i + 1,
+          w: 960,
+          h: 600,
+          ts: 1_000 + i,
+          mode: pickOne(random, modes),
+          ...(random() < 0.7 ? { url: `https://example.com/${"é".repeat(pickInt(random, 4))}${i}` } : {}),
+          ...(random() < 0.5 ? { title: "Ünïcode title" } : {}),
+          ...(random() < 0.2 ? { heartbeat: true } : {}),
+          ...(jpegLen > 0 ? { jpeg } : {}),
+        }));
+      }
+      const tail = random();
+      if (tail < 0.1) parts.push(new Uint8Array([0, 0, 0, 5, 123]));
+      else if (tail < 0.15) parts.push(new Uint8Array([0, 1, 0, 1, 0]));
+      else if (tail < 0.2) parts.push(new Uint8Array([0, 0, 0, 2, 123, 125, 0x7f, 0, 0, 0]));
+      const bytes = Buffer.concat(parts);
+      const chunks: Uint8Array[] = [];
+      for (let offset = 0; offset < bytes.byteLength;) {
+        const pick = random();
+        const size = pick < 0.2 ? 1 : pick < 0.35 ? pickInt(random, 9) : pick < 0.7 ? 1 + pickInt(random, 64) : 1 + pickInt(random, 100_000);
+        chunks.push(bytes.subarray(offset, offset + size));
+        offset += size;
+      }
+      const expected = referenceDecode(bytes);
+      const actual = await readAll(decodeScreenFrames(streamOf(chunks)));
+      expect(normalize(actual.frames)).toEqual(normalize(expected.frames));
+      expect(actual.error).toBe(expected.error);
+    });
+  });
+
+  it("decodes a long stream in linear time, however finely it is chunked", () => {
+    const frame = encodeScreenFrame({ seq: 1, w: 960, h: 600, ts: 1, mode: "idle", jpeg: new Uint8Array(60_000) });
+    const decoder = new ScreenFrameDecoder();
+    let decoded = 0;
+    const started = performance.now();
+    for (let i = 0; i < 100; i++) {
+      for (let offset = 0; offset < frame.byteLength; offset += 1_024) {
+        decoder.push(frame.subarray(offset, offset + 1_024));
+        while (decoder.next()) decoded++;
+      }
+    }
+    expect(decoded).toBe(100);
+    // Quadratic re-concatenation took tens of milliseconds per frame here; linear decoding takes well under one.
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
+  it("encodes a frame object once however many viewers it is fanned out to", () => {
+    const frame: ScreenFrame = { seq: 1, w: 960, h: 600, ts: 1, mode: "idle", url: "https://example.com/", jpeg: new Uint8Array([1, 2, 3]) };
+    const first = encodeScreenFrame(frame);
+    expect(encodeScreenFrame(frame)).toBe(first);
+    const copy = encodeScreenFrame({ ...frame });
+    expect(copy).not.toBe(first);
+    expect(Buffer.from(copy).equals(Buffer.from(first))).toBe(true);
   });
 });

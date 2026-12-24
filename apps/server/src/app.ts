@@ -14,7 +14,8 @@ import {
 } from "@botyard/core";
 import { HttpError, type AppContext, type AuthenticatedSession, type Config, type ServerModule, type ShutdownPhase } from "./context.ts";
 import { createAuditLog } from "./lib/audit.ts";
-import { createEventBus, createSharedEventBus } from "./lib/events.ts";
+import { createEventBus, createSharedEventBus, type SharedEventBus } from "./lib/events.ts";
+import { handleWake, peerUrl, WAKE_PATH, wakeBodyLimit, wakeSender } from "./lib/event-wake.ts";
 import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./lib/auth.ts";
 import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
@@ -22,7 +23,7 @@ import { createLogger, updateLogContext } from "./lib/logger.ts";
 import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
 import { loadOrCreateSecretKey } from "./lib/secret-file.ts";
 import { createSecretsFromEnv, parseSecretKeyring, type SecretKeyring } from "./lib/secrets.ts";
-import { createStaticWebMiddleware, resolveStaticWebDir } from "./lib/static-web.ts";
+import { compressJsonResponses, createStaticWebMiddleware, resolveStaticWebDir } from "./lib/static-web.ts";
 import { createTelemetry, instrumentDocumentStore, instrumentObjectStore, observabilityMiddleware } from "./lib/telemetry.ts";
 import { openStorage } from "./storage.ts";
 
@@ -169,6 +170,12 @@ export interface CreateAppOptions {
   testDefaultViewer?: Viewer | null;
   /** Overrides `usesSharedEvents(config)`. */
   sharedEvents?: boolean;
+  /**
+   * Shared events only: find the other server processes, write nothing while there are none, and wake
+   * them directly after each write (see createSharedEventBus). Default true; `createTestApp` turns it off
+   * so tests see every event in the store.
+   */
+  eventPresence?: boolean;
 }
 
 export interface BotyardApp {
@@ -194,6 +201,7 @@ export function createTestApp(options: CreateAppOptions = {}): Promise<BotyardAp
   const env = options.config?.env ?? process.env;
   return createApp({
     sharedEvents: env.BOTYARD_SHARED_EVENTS === undefined ? true : undefined,
+    eventPresence: false,
     docs: new MemoryDocumentStore(options.now ? { now: options.now } : {}),
     objects: new MemoryObjectStore(options.now ? { now: options.now } : {}),
     silent: true,
@@ -256,11 +264,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     await rawObjects!.close();
   }, "store");
   let events: AppContext["events"];
+  let sharedBus: SharedEventBus | undefined;
   if (options.sharedEvents ?? usesSharedEvents(config)) {
-    const shared = createSharedEventBus({ docs, hostId: config.hostId, now, log });
+    const url = (options.eventPresence ?? true) ? peerUrl(config.env, config.port) : undefined;
+    const shared = createSharedEventBus({
+      docs,
+      hostId: config.hostId,
+      now,
+      log,
+      ...((options.eventPresence ?? true) ? { presence: { ...(url ? { url } : {}), sendWake: wakeSender(secrets, now) } } : {}),
+    });
     onShutdown(() => shared.stop(), "store");
     shared.start();
     events = shared;
+    sharedBus = shared;
   } else {
     events = createEventBus();
   }
@@ -291,7 +308,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
   const auth = loadAuthSettings(config);
   app.use("*", observabilityMiddleware({ logger: log, telemetry, pathSanitizer: loggedPath, logRequests: !options.silent }));
   app.use("*", securityHeaders());
+  // Signed by the other server process, not by a user, so it is answered before sign-in.
+  const bus = sharedBus;
+  if (bus) app.post(WAKE_PATH, wakeBodyLimit, (c) => handleWake(c, bus, secrets, now));
   app.use("/api/*", corsMiddleware(auth));
+  // JSON answers only; event streams and downloads pass untouched (see compressJsonResponses).
+  app.use("/api/*", compressJsonResponses());
   // Before sign-in, so nobody can make the server read a large body. Webhook ingest (/hooks) has its own limit.
   // So does a Library upload, which streams its body to the object store only once the caller is signed in.
   const apiBodyLimit = bodyLimit({

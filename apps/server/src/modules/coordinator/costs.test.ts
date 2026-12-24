@@ -8,6 +8,7 @@ import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
 import { coordinatorModule } from "./index.ts";
 import { MockProvider } from "./mock.ts";
+import { deliveriesSettled } from "./records.ts";
 
 const apps: BotyardApp[] = [];
 const dirs: string[] = [];
@@ -47,9 +48,12 @@ async function setup() {
   const bot = (id: string) => docs.put(keys.workspace, keys.bot(id), { id, name: id, computer: ComputerSpec.parse({}), createdBy: "usr_owner" });
   /** Counts the calls `work` makes. */
   const measure = async (work: () => Promise<unknown>) => {
+    // Event delivery runs after a transition returns; settle it so each measurement counts only its own work.
+    await deliveriesSettled(server.ctx);
     for (const counts of [docCalls, objectCalls]) for (const key of Object.keys(counts)) delete counts[key];
     broadcasts.length = 0;
     await work();
+    await deliveriesSettled(server.ctx);
     return { docs: { ...docCalls }, objects: { ...objectCalls }, broadcasts: [...broadcasts] };
   };
   const exec = (computerId: string) => server.app.request(`/api/computers/${computerId}/exec`, {
@@ -63,13 +67,15 @@ it("runs a command under a held lease without writing, and records activity at m
   const t = await setup();
   await t.bot("a");
   const lease = await t.service.acquire("a", { holder: "chat:c" });
-  // Before: 2 gets, 2 transactions and 2 computer.changed broadcasts per command.
+  // Before: 2 gets, 2 transactions and 2 computer.changed broadcasts per command; then one get to check the lease.
+  // The lease is now checked from this host's own record of it.
   const command = await t.measure(() => lease.exec("true"));
-  expect(command).toEqual({ docs: { get: 1 }, objects: {}, broadcasts: [] });
+  expect(command).toEqual({ docs: {}, objects: {}, broadcasts: [] });
   const tenMore = await t.measure(async () => { for (let i = 0; i < 10; i++) await lease.exec("true"); });
-  expect(tenMore.docs).toEqual({ get: 10 });
+  expect(tenMore.docs).toEqual({});
   t.advance(30_000);
-  expect((await t.measure(() => lease.exec("true"))).docs).toEqual({ get: 1, transact: 1 });
+  // After 30 s the wall clock says the host lease ran out, so the command renews it (put) and records activity (transact).
+  expect((await t.measure(() => lease.exec("true"))).docs).toEqual({ put: 1, transact: 1 });
   await lease.release();
 });
 
@@ -81,7 +87,7 @@ it("costs a whole exec request fewer store calls than before", async () => {
   // Before: 11 gets, 4 transactions, 10 puts and 3 deletes. Each published event is a put (the fan-out between
   // server processes): two fewer change broadcasts, and three more puts for writing each event to its computer's log.
   // The policy is read from memory, not the store, once per acquire, release and the route itself.
-  expect(request.docs).toEqual({ get: 7, transact: 2, put: 11, delete: 3 });
+  expect(request.docs).toEqual({ get: 5, transact: 2, put: 11, delete: 3 });
   expect(request.broadcasts.filter(type => type === "computer.changed")).toEqual(["computer.changed", "computer.changed"]);
 });
 

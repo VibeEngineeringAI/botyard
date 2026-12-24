@@ -551,7 +551,7 @@ it("deletes a transcript even when a pin lands after the page was read", async (
   expect(await docs.get(pk, sk)).toBeNull();
 });
 
-it("drains new work scheduled after the last empty query and keeps chat idle waiting", async () => {
+it("drains new work scheduled after the last query and keeps chat idle waiting", async () => {
   h = await startHarness();
   const { id } = await createConversation(h.ctx, { kind: "direct", ownerId: "service", botIds: [] });
   await h.idle();
@@ -562,7 +562,8 @@ it("drains new work scheduled after the last empty query and keeps chat idle wai
   const query = h.ctx.docs.query.bind(h.ctx.docs);
   vi.spyOn(h.ctx.docs, "query").mockImplementation(async (pk, opt) => {
     const page = await query(pk, opt);
-    if (opt?.prefix === workPrefix + id + "#" && !page.items.length) {
+    // The last page: fewer than the two items a drain asks for, so it will not query again by itself.
+    if (opt?.prefix === workPrefix + id + "#" && page.items.length < 2) {
       reached();
       await resume;
     }

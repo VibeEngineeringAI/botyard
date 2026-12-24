@@ -1,7 +1,7 @@
 import type { Experimental_DownloadFunction, UIMessage } from "ai";
 import type { Bot, Conversation, InstalledSkill, Message, PublicDestination } from "@botyard/core";
 import { messageText } from "./store.ts";
-import { promptJson } from "./attachmentCost.ts";
+import { promptChars } from "./attachmentCost.ts";
 
 /** Roughly 4 characters per token: ~24k tokens of history, leaving room for the system prompt, tools and the answer. */
 export const HISTORY_CHAR_BUDGET = 96_000;
@@ -462,7 +462,7 @@ export function transcriptFor(bot: Bot, messages: Message[], names: Map<string, 
  * a photo would fill the budget and be dropped on the very next turn.
  */
 function historySize(parts: Part[]): number {
-  return promptJson(parts).length;
+  return promptChars(parts);
 }
 
 /**

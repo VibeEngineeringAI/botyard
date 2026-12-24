@@ -5,7 +5,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, statfs } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { serve, type ServerType } from "@hono/node-server";
 import { Hono, type Context } from "hono";
@@ -20,14 +20,18 @@ import { requireChromiumImage } from "./alpine-image.ts";
 import { BrowserDriver, BrowserDriverError } from "./browser.ts";
 import { MiB } from "./disk.ts";
 import { clearDiskStamp, readDiskStamp, writeDiskStamp, type DiskStamp } from "./disk-stamp.ts";
+import {
+  clearKwsnapSidecar, fileStampOf, MAX_MEMORY_SAVE_BYTES, memorySaveEncoding,
+  packMemoryFile, readKwsnapSidecar, unpackMemoryStream, writeKwsnapSidecar,
+} from "./memory-save.ts";
 import { MockProvider } from "./mock.ts";
 import { localAddresses, parseNetAllow, type NetPolicySpec } from "./netfilter.ts";
 import {
   DEFAULT_DETACH_GRACE_MS, MAX_DETACH_GRACE_MS, ExportError, ImportError, SpawnError, parseDetachGraceMsValue,
-  deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats, type RunnerDiskInfo, type RunningGuestInfo,
+  deadline, guestFileLimit, type ComputerProvider, type Guest, type GuestBrowser, type GuestStats, type RestoreMemoryOptions, type RunnerDiskInfo, type RunningGuestInfo,
 } from "./provider.ts";
 import { encodeScreenFrame } from "./screen-hub.ts";
-import { packImage, snapshotEncoding, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
+import { isSnapshotEncoding, packImage, stallTimer, transferStallMs, unpackImage } from "./snapshot.ts";
 import {
   MAX_GUEST_STDIO_SESSIONS, STDIO_FRAME_CLOSED, STDIO_FRAME_HEARTBEAT, STDIO_FRAME_STDERR, STDIO_FRAME_STDOUT,
   STDIO_MAX_BUFFER_BYTES, encodeStdioChunks, encodeStdioFrame,
@@ -35,6 +39,8 @@ import {
 import { parseAlpineVcpus, UnkernelProvider, workerLauncher } from "./unkernel.ts";
 
 const COMPUTER_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const DISK_UID_RE = /^[0-9a-zA-Z_-]{1,128}$/;
+const DEFAULT_MAX_STAGED_MEMORIES = 8;
 /** Enough room for a 5 MiB binary file base64-encoded (~6.67 MiB) plus JSON framing, and over-limit checks. */
 const RUNNER_BODY_LIMIT = 16 * 1024 * 1024;
 /** Generous upper bound for logical disk size declared on snapshot import (100 GiB). */
@@ -87,6 +93,7 @@ export interface RunningGuestEntry {
   bootedAt: number;
   incarnation: string;
   ownerSession?: string;
+  suspending?: { done: Promise<void>; abort(): void };
 }
 
 interface OwnerAssignableProvider extends ComputerProvider {
@@ -109,6 +116,8 @@ export interface RunnerAppOptions {
   detachGraceMs?: number;
   /** Tests: reads the free space of the data volume. Default: statfs. */
   statfs?: (path: string) => Promise<{ bavail: number; bsize: number }>;
+  /** Maximum number of staged memory saves kept on this runner at once. Default 8. */
+  maxStagedMemories?: number;
 }
 
 export interface RunnerApp {
@@ -150,6 +159,13 @@ const bootBodySchema = z.object({
   cold: z.boolean().optional(),
   ownerSession: z.string().min(1).max(256).optional(),
   incarnation: z.string().trim().min(1).max(256).optional(),
+  restoreMemory: z.object({
+    token: z.string().min(1).max(256),
+    diskUid: z.string().regex(DISK_UID_RE),
+    diskGen: z.number().int().nonnegative(),
+    cdpSessionId: z.string().min(1).max(256).optional(),
+    cdpUserDataDir: z.string().min(1).max(1024).optional(),
+  }).optional(),
 });
 
 const attachBodySchema = z.object({
@@ -510,9 +526,53 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     }
   }
   const shutdownController = new AbortController();
-  /** Files being staged for a guest (`file/import`), and the bytes held for them on the data volume. */
+  /** Files being staged for a guest (`file/import`, `memory/import`, `memory/suspend`), and the bytes held for them on the data volume. */
   const staging = new Set<string>();
   let stagingHeld = 0;
+  /** Disk stamps captured right after a verified snapshot unpack for a cross-runner memory resume. */
+  const restoredDiskStamps = new Map<string, { uid: string; gen: number; stamp: string }>();
+  /** Memory saves staged by `memory/import` waiting to be consumed by `boot`. */
+  const stagedMemories = new Map<string, { computerId: string; path: string; timer: ReturnType<typeof setTimeout>; releaseSpace: () => void }>();
+  const STAGED_MEMORY_TTL_MS = 5 * 60_000;
+  const maxStagedMemories = Math.max(1, options.maxStagedMemories ?? DEFAULT_MAX_STAGED_MEMORIES);
+  function discardStagedMemory(memToken: string): Promise<void> {
+    const entry = stagedMemories.get(memToken);
+    if (!entry) return Promise.resolve();
+    stagedMemories.delete(memToken);
+    clearTimeout(entry.timer);
+    return rm(entry.path, { force: true }).catch(() => {}).finally(() => {
+      staging.delete(entry.path);
+      entry.releaseSpace();
+    });
+  }
+  async function discardStagedMemoriesForComputer(computerId: string): Promise<void> {
+    const removals: Promise<void>[] = [];
+    for (const [memToken, entry] of stagedMemories) {
+      if (entry.computerId === computerId) removals.push(discardStagedMemory(memToken));
+    }
+    if (removals.length) await Promise.all(removals);
+  }
+  async function enforceStagedMemoryCap(reserveSlots = 0): Promise<void> {
+    const limit = Math.max(0, maxStagedMemories - reserveSlots);
+    const evicted: Promise<void>[] = [];
+    while (stagedMemories.size > limit) {
+      const oldest = stagedMemories.keys().next().value;
+      if (oldest === undefined) break;
+      evicted.push(discardStagedMemory(oldest));
+    }
+    if (evicted.length) await Promise.all(evicted);
+  }
+  async function removeTempSiblings(targetPath: string): Promise<void> {
+    await rm(targetPath, { force: true }).catch(() => {});
+    const dir = dirname(targetPath);
+    const prefix = basename(targetPath) + ".";
+    const names = await readdir(dir).catch(() => [] as string[]);
+    for (const name of names) {
+      if (name.startsWith(prefix) && name.endsWith(".tmp")) {
+        await rm(join(dir, name), { force: true }).catch(() => {});
+      }
+    }
+  }
   /**
    * Holds `bytes` of the data volume for a file on its way into a guest, or refuses (507) when the
    * volume would then have less than `keepFree` left, counting the other files being staged.
@@ -555,7 +615,8 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       }
       for (const name of names) {
         const full = join(root, computerId, name);
-        if (!/^data\.img\.file-(import|export)-[0-9a-f]{16}$/.test(name) || staging.has(full)) continue;
+        const baseStaging = full.replace(/\.[0-9a-f]+\.tmp$/, "");
+        if (!/^data\.img\.(file|mem)-(import|export)-[0-9a-f]{16}(\.[0-9a-f]+\.tmp)?$/.test(name) || staging.has(full) || staging.has(baseStaging)) continue;
         await rm(full, { force: true });
         removed++;
       }
@@ -636,7 +697,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     },
   });
   app.use("/v1/*", async (c, next) => {
-    if (c.req.method === "POST" && /^\/v1\/guests\/[^/]+\/(snapshot\/import|file\/import)$/.test(c.req.path)) {
+    if (c.req.method === "POST" && /^\/v1\/guests\/[^/]+\/(snapshot\/import|memory\/import|file\/import)$/.test(c.req.path)) {
       return next();
     }
     return rpcBodyLimit(c, next);
@@ -696,6 +757,9 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       if (error.code === "insufficient_memory") {
         throw new HttpError(422, error.code, error.message);
       }
+      if (error.code === "input_timeout") {
+        throw new HttpError(504, error.code, error.message);
+      }
       if (error.code === "not_running") {
         throw new HttpError(404, error.code, error.message);
       }
@@ -728,6 +792,9 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     const entry = guests.get(computerId);
     if (!entry) {
       throw new HttpError(404, "not_running", `Guest ${computerId} is not running.`);
+    }
+    if (entry.suspending) {
+      throw new HttpError(409, "suspending", `Guest ${computerId} is currently suspending.`);
     }
     return entry;
   }
@@ -850,16 +917,50 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     });
     const combinedSignal = AbortSignal.any([c.req.raw.signal, bootController.signal, shutdownController.signal]);
 
+    let stagedMemoryPath: string | undefined;
+    let releaseStagedSpace: (() => void) | undefined;
     try {
       const localDisk = await withDiskLock(computerId, async () => {
         const resolvedDisk = await resolveLocalDiskPath(dataDir, computerId, body.disk);
         if (body.cold) {
           await rm(resolvedDisk, { force: true });
+          await clearKwsnapSidecar(resolvedDisk);
+          restoredDiskStamps.delete(computerId);
         }
         // Booting mounts and mutates localDisk, so replace any cached snapshot stamp with a dirty generation stamp.
         await writeDiskStamp(resolvedDisk, { dirty: true, generation: incarnation });
         return resolvedDisk;
       });
+      let restore: RestoreMemoryOptions | undefined;
+      let missingTokenReason: string | undefined;
+      const diskStampEntry = restoredDiskStamps.get(computerId);
+      restoredDiskStamps.delete(computerId);
+      if (body.restoreMemory && !body.cold) {
+        const staged = stagedMemories.get(body.restoreMemory.token);
+        if (staged && staged.computerId === computerId) {
+          stagedMemories.delete(body.restoreMemory.token);
+          clearTimeout(staged.timer);
+          stagedMemoryPath = staged.path;
+          releaseStagedSpace = staged.releaseSpace;
+          const restoredDiskStamp = diskStampEntry
+            && diskStampEntry.uid === body.restoreMemory.diskUid
+            && diskStampEntry.gen === body.restoreMemory.diskGen
+            ? diskStampEntry.stamp
+            : undefined;
+          restore = {
+            path: staged.path,
+            diskUid: body.restoreMemory.diskUid,
+            diskGen: body.restoreMemory.diskGen,
+            ...(restoredDiskStamp ? { restoredDiskStamp } : {}),
+            ...(body.restoreMemory.cdpSessionId ? { cdpSessionId: body.restoreMemory.cdpSessionId } : {}),
+            ...(body.restoreMemory.cdpUserDataDir ? { cdpUserDataDir: body.restoreMemory.cdpUserDataDir } : {}),
+          };
+        } else {
+          missingTokenReason = "The staged memory save expired before boot.";
+        }
+      }
+      // Drop any unused staged memory save for this computer now that it is booting.
+      await discardStagedMemoriesForComputer(computerId);
       const guest = await provider.boot(body.spec, localDisk, combinedSignal, {
         ...(body.keepFreeBytes !== undefined ? { keepFreeBytes: body.keepFreeBytes } : {}),
         computerId,
@@ -867,6 +968,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
         hostId,
         ...(ownerSession !== undefined ? { ownerSession } : {}),
         incarnation,
+        ...(restore ? { restore } : {}),
       });
 
       if (shuttingDown || bootController.signal.aborted) {
@@ -898,8 +1000,17 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
         incarnation,
         detachGraceMs,
         ...(guest.disk ? { disk: guest.disk } : {}),
+        ...(guest.resumed ? { resumed: true } : {}),
+        ...(guest.resumeFallbackReason
+          ? { resumeFallbackReason: guest.resumeFallbackReason }
+          : missingTokenReason ? { resumeFallbackReason: missingTokenReason } : {}),
       });
     } finally {
+      if (stagedMemoryPath) {
+        await rm(stagedMemoryPath, { force: true }).catch(() => {});
+        staging.delete(stagedMemoryPath);
+      }
+      releaseStagedSpace?.();
       if (booting.get(computerId)?.controller === bootController) {
         booting.delete(computerId);
       }
@@ -1246,7 +1357,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
         headers: {
           "Content-Type": "application/octet-stream",
           "x-botyard-bytes": String(bytes),
-          "x-botyard-encoding": snapshotEncoding,
+          "x-botyard-encoding": packed.encoding,
         },
       });
     } catch (error) {
@@ -1285,8 +1396,8 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     let encoding: string | undefined;
     if (!rawEncoding || rawEncoding === "raw") {
       encoding = undefined;
-    } else if (rawEncoding === snapshotEncoding) {
-      encoding = snapshotEncoding;
+    } else if (isSnapshotEncoding(rawEncoding)) {
+      encoding = rawEncoding;
     } else {
       throw new HttpError(400, "invalid_encoding", `Unsupported snapshot encoding "${rawEncoding}".`);
     }
@@ -1303,6 +1414,19 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     const expectedSha256 = rawSha256 ? rawSha256.toLowerCase() : undefined;
     const key = c.req.header("x-botyard-key")?.trim() || undefined;
     const etag = c.req.header("x-botyard-etag")?.trim() || undefined;
+    const rawDiskUid = c.req.header("x-botyard-disk-uid")?.trim();
+    const rawDiskGen = c.req.header("x-botyard-disk-gen")?.trim();
+    let diskSeal: { uid: string; gen: number } | undefined;
+    if (rawDiskUid !== undefined || rawDiskGen !== undefined) {
+      if (!rawDiskUid || !DISK_UID_RE.test(rawDiskUid) || !rawDiskGen || !/^\d+$/.test(rawDiskGen)) {
+        throw new HttpError(400, "invalid_request", "Headers x-botyard-disk-uid and x-botyard-disk-gen must both be valid when set.");
+      }
+      const gen = Number(rawDiskGen);
+      if (!Number.isSafeInteger(gen) || gen < 0) {
+        throw new HttpError(400, "invalid_request", "Header x-botyard-disk-gen is out of range.");
+      }
+      diskSeal = { uid: rawDiskUid, gen };
+    }
 
     importing.add(computerId);
     const dir = computerDirectory(dataDir, computerId);
@@ -1327,6 +1451,18 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
         if (existing?.isFile() && existing.size === imageBytes && expectedSha256) {
           const stamp = await readDiskStamp(diskPath);
           if (stamp && stamp.sha256 === expectedSha256 && (!key || !stamp.key || stamp.key === key)) {
+            if (diskSeal) {
+              const existingKwsnap = await readKwsnapSidecar(diskPath);
+              if (!existingKwsnap || existingKwsnap.uid !== diskSeal.uid || existingKwsnap.gen !== diskSeal.gen) {
+                // Never synthesize .kwsnap or restoredDiskStamps on the fast path without verifying
+                // the disk bytes; fall through to the full SHA-256-verified unpack.
+                return false;
+              }
+              // Keep unkernel's untouched .kwsnap and mtime check on a local disk.
+              restoredDiskStamps.delete(computerId);
+            } else {
+              restoredDiskStamps.delete(computerId);
+            }
             if (stamp.dirty) {
               await writeDiskStamp(diskPath, {
                 ...(key ? { key } : {}),
@@ -1387,21 +1523,245 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       }
 
       await withDiskLock(computerId, async () => {
-        // Unlink any previous stamp BEFORE replacing data.img so a crash between rename
-        // and writeDiskStamp can never leave a stale stamp pointing at the new image.
+        // Unlink any previous stamp and .kwsnap BEFORE replacing data.img so a crash between rename
+        // and writeDiskStamp can never leave a stale seal pointing at the new image.
         await clearDiskStamp(diskPath);
+        await clearKwsnapSidecar(diskPath);
+        restoredDiskStamps.delete(computerId);
         await rename(tmpPath, diskPath);
         await writeDiskStamp(diskPath, {
           ...(key ? { key } : {}),
           sha256,
           ...(etag ? { etag } : {}),
         });
+        if (diskSeal) {
+          await writeKwsnapSidecar(diskPath, diskSeal.uid, diskSeal.gen);
+          restoredDiskStamps.set(computerId, { uid: diskSeal.uid, gen: diskSeal.gen, stamp: await fileStampOf(diskPath) });
+        }
       });
 
       return c.json({ ok: true, hostId });
     } finally {
       stall.stop();
       await rm(tmpPath, { force: true }).catch(() => {});
+      importing.delete(computerId);
+    }
+  });
+
+  app.post("/v1/guests/:computerId/memory/suspend", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    if (shuttingDown) {
+      throw new HttpError(503, "shutting_down", "Runner is shutting down and not accepting memory suspends.");
+    }
+    const rawKeepFree = c.req.header("x-botyard-keep-free-bytes")?.trim();
+    if (rawKeepFree !== undefined && !/^\d+$/.test(rawKeepFree)) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-keep-free-bytes must be a non-negative integer.");
+    }
+    const keepFree = rawKeepFree === undefined ? 0 : Number(rawKeepFree);
+    if (!Number.isSafeInteger(keepFree) || keepFree < 0) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-keep-free-bytes is out of range.");
+    }
+    const body = await readOptionalJsonBody(c, fenceBodySchema);
+    if (shuttingDown) {
+      throw new HttpError(503, "shutting_down", "Runner is shutting down and not accepting memory suspends.");
+    }
+    const entry = requireRunning(computerId);
+    assertFenceMatch(c, entry.computerId, entry.incarnation, entry.ownerSession, body);
+    if (!entry.guest.saveMemory) {
+      throw new HttpError(501, "unsupported", "This runner does not support memory saves.");
+    }
+    let finishSuspend!: () => void;
+    const suspendDone = new Promise<void>((resolve) => { finishSuspend = resolve; });
+    const suspendAbort = new AbortController();
+    const suspendToken = {
+      done: suspendDone,
+      abort: () => suspendAbort.abort(new Error("Runner shutting down.")),
+    };
+    entry.suspending = suspendToken;
+    const clearSuspending = () => {
+      if (entry.suspending === suspendToken) entry.suspending = undefined;
+      finishSuspend();
+    };
+    const dir = computerDirectory(dataDir, computerId);
+    const tempMemPath = join(dir, `data.img.mem-export-${randomBytes(8).toString("hex")}`);
+    let releaseSpace: (() => void) | undefined;
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      releaseSpace = await holdStagingSpace(entry.spec.memoryMiB * MiB, keepFree);
+      staging.add(tempMemPath);
+      await entry.browser?.fenceLifecycle?.("suspend").catch(() => {});
+      await closeGuestStdio(entry, "suspending");
+      const saveSignal = AbortSignal.any([c.req.raw.signal, suspendAbort.signal]);
+      const saved = await entry.guest.saveMemory(tempMemPath, { signal: saveSignal });
+      // The guest has already committed its memory save and exited; unregister before streaming so
+      // the subsequent stopped disk export sees the guest as stopped immediately.
+      if (guests.get(entry.computerId)?.guest === entry.guest) {
+        guests.delete(entry.computerId);
+      }
+      clearSuspending();
+      const packed = packMemoryFile(tempMemPath);
+      const reader = packed.body.getReader();
+      const heldSpace = releaseSpace;
+      releaseSpace = undefined;
+      let cleanupPromise: Promise<void> | undefined;
+      const cleanup = (): Promise<void> => {
+        if (!cleanupPromise) {
+          c.req.raw.signal.removeEventListener("abort", onAbort);
+          packed.destroy();
+          cleanupPromise = removeTempSiblings(tempMemPath).finally(() => {
+            staging.delete(tempMemPath);
+            heldSpace?.();
+          });
+        }
+        return cleanupPromise;
+      };
+      const onAbort = () => {
+        void reader.cancel().catch(() => {});
+        void cleanup();
+      };
+      c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              await cleanup();
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (error) {
+            await cleanup();
+            controller.error(error);
+          }
+        },
+        async cancel(reason) {
+          await reader.cancel(reason).catch(() => {});
+          await cleanup();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "x-botyard-encoding": packed.encoding,
+          "x-botyard-bytes": String(saved.bytes),
+          "x-botyard-cpus": String(saved.cpus),
+          "x-botyard-disk-uid": saved.diskUid,
+          "x-botyard-disk-gen": String(saved.diskGen),
+          ...(saved.cdpSessionId ? { "x-botyard-cdp-session-id": saved.cdpSessionId } : {}),
+          ...(saved.cdpUserDataDir ? { "x-botyard-cdp-user-data-dir": encodeURIComponent(saved.cdpUserDataDir) } : {}),
+        },
+      });
+    } catch (error) {
+      clearSuspending();
+      await removeTempSiblings(tempMemPath);
+      if (guests.get(entry.computerId) === entry) {
+        // If saveMemory failed or timed out while the child was still writing a temp sibling, clean up again on exit.
+        void entry.guest.exited.finally(() => { void removeTempSiblings(tempMemPath); });
+      }
+      staging.delete(tempMemPath);
+      releaseSpace?.();
+      throw error;
+    }
+  });
+
+  app.post("/v1/guests/:computerId/memory/import", async (c) => {
+    const computerId = validateComputerId(c.req.param("computerId"));
+    if (shuttingDown) {
+      throw new HttpError(503, "shutting_down", "Runner is shutting down and not accepting memory imports.");
+    }
+    if (guests.has(computerId)) {
+      throw new HttpError(409, "already_running", `Guest ${computerId} is currently running.`);
+    }
+    if (booting.has(computerId)) {
+      throw new HttpError(409, "already_booting", `Guest ${computerId} is currently booting.`);
+    }
+    if (importing.has(computerId)) {
+      throw new HttpError(409, "already_importing", `An import for ${computerId} is already in progress.`);
+    }
+
+    const rawBytes = c.req.header("x-botyard-bytes")?.trim();
+    if (!rawBytes || !/^\d+$/.test(rawBytes)) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-bytes must be a positive integer.");
+    }
+    const bytes = Number(rawBytes);
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MAX_MEMORY_SAVE_BYTES) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-bytes is out of range.");
+    }
+    const rawKeepFree = c.req.header("x-botyard-keep-free-bytes")?.trim();
+    if (rawKeepFree !== undefined && !/^\d+$/.test(rawKeepFree)) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-keep-free-bytes must be a non-negative integer.");
+    }
+    const keepFree = rawKeepFree === undefined ? 0 : Number(rawKeepFree);
+    if (!Number.isSafeInteger(keepFree) || keepFree < 0) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-keep-free-bytes is out of range.");
+    }
+    const rawEncoding = c.req.header("x-botyard-encoding")?.trim().toLowerCase();
+    if (rawEncoding !== memorySaveEncoding) {
+      throw new HttpError(400, "invalid_encoding", `Unsupported memory save encoding "${rawEncoding ?? ""}".`);
+    }
+    const rawSha256 = c.req.header("x-botyard-sha256")?.trim().toLowerCase();
+    if (!rawSha256 || !/^[0-9a-f]{64}$/.test(rawSha256)) {
+      throw new HttpError(400, "invalid_request", "Header x-botyard-sha256 must be a valid SHA-256 hex digest.");
+    }
+    const rawBody = c.req.raw.body;
+    if (!rawBody) {
+      throw new HttpError(400, "invalid_request", "Memory import requires a request body.");
+    }
+
+    importing.add(computerId);
+    const dir = computerDirectory(dataDir, computerId);
+    const tempPath = join(dir, `data.img.mem-import-${randomBytes(8).toString("hex")}`);
+    const stall = stallTimer(transferStallMs, "Importing the memory save timed out.");
+    const signal = AbortSignal.any([c.req.raw.signal, shutdownController.signal, stall.signal]);
+    let releaseSpace: (() => void) | undefined;
+    try {
+      await discardStagedMemoriesForComputer(computerId);
+      await enforceStagedMemoryCap(1);
+      releaseSpace = await holdStagingSpace(bytes, keepFree);
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      staging.add(tempPath);
+      await unpackMemoryStream(rawBody, tempPath, {
+        expectedBytes: bytes,
+        encoding: memorySaveEncoding,
+        expectedSha256: rawSha256,
+        signal,
+        onProgress: stall.touch,
+      });
+      if (shuttingDown) {
+        throw new HttpError(503, "shutting_down", "Runner is shutting down.");
+      }
+      await discardStagedMemoriesForComputer(computerId);
+      await enforceStagedMemoryCap(1);
+      const heldSpace = releaseSpace;
+      releaseSpace = undefined;
+      const memToken = randomUUID();
+      const timer = setTimeout(() => { void discardStagedMemory(memToken); }, STAGED_MEMORY_TTL_MS);
+      timer.unref?.();
+      stagedMemories.set(memToken, { computerId, path: tempPath, timer, releaseSpace: heldSpace });
+      return c.json({ ok: true, token: memToken });
+    } catch (error) {
+      await rm(tempPath, { force: true }).catch(() => {});
+      staging.delete(tempPath);
+      releaseSpace?.();
+      if (error instanceof HttpError) {
+        throw error;
+      }
+      if (shutdownController.signal.aborted) {
+        throw new HttpError(503, "shutting_down", "Runner is shutting down.");
+      }
+      if (stall.signal.aborted) {
+        const msg = stall.signal.reason instanceof Error ? stall.signal.reason.message : "Memory import timed out.";
+        throw new HttpError(408, "aborted", msg);
+      }
+      if (c.req.raw.signal.aborted || isAbortError(error)) {
+        throw new HttpError(408, "aborted", "Memory import was aborted.");
+      }
+      throw new HttpError(422, "invalid_memory_save", error instanceof Error ? error.message : "Memory save could not be unpacked.");
+    } finally {
+      stall.stop();
       importing.delete(computerId);
     }
   });
@@ -1654,12 +2014,16 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
       if (
         shuttingDown
         || guests.get(computerId) !== entry
+        || entry.suspending
         || entry.incarnation !== expectedIncarnation
         || entry.ownerSession !== expectedOwnerSession
       ) {
         await proc.close().catch(() => {});
         if (guests.get(computerId) !== entry) {
           throw new HttpError(404, "not_running", `Guest ${computerId} is not running.`);
+        }
+        if (entry.suspending) {
+          throw new HttpError(409, "suspending", `Guest ${computerId} is currently suspending.`);
         }
         throw new HttpError(409, "stale_incarnation", `Guest ${computerId} ownership changed while opening stdio.`);
       }
@@ -1932,29 +2296,43 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     for (const entry of booting.values()) {
       entry.controller.abort(new Error("Runner shutting down."));
     }
+    const discardPromises = [...stagedMemories.keys()].map((memToken) => discardStagedMemory(memToken));
+    restoredDiskStamps.clear();
     shutdownPromise = (async () => {
       const running = [...guests.values()];
-      await Promise.allSettled(running.map(async (entry) => {
-        try {
-          await deadline(entry.guest.stop(), poweroffMs, `Guest ${entry.computerId} did not power off in time.`);
-        } catch (error) {
-          log("runner", "Guest did not stop cleanly during shutdown; killing it.", {
-            computerId: entry.computerId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-          try {
-            await entry.guest.kill();
-          } catch (killError) {
-            // Still registered: `guest.exited` unregisters it once the process really ends.
-            log("runner", "Could not kill a guest during shutdown.", {
-              computerId: entry.computerId,
-              error: killError instanceof Error ? killError.message : String(killError),
-            });
-            return;
+      await Promise.allSettled([
+        ...discardPromises,
+        ...running.map(async (entry) => {
+          if (entry.suspending) {
+            const suspending = entry.suspending;
+            try {
+              await deadline(suspending.done, poweroffMs, `Guest ${entry.computerId} did not finish suspending in time.`);
+            } catch {
+              suspending.abort();
+            }
+            if (guests.get(entry.computerId) !== entry) return;
           }
-        }
-        forget(entry);
-      }));
+          try {
+            await deadline(entry.guest.stop(), poweroffMs, `Guest ${entry.computerId} did not power off in time.`);
+          } catch (error) {
+            log("runner", "Guest did not stop cleanly during shutdown; killing it.", {
+              computerId: entry.computerId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            try {
+              await entry.guest.kill();
+            } catch (killError) {
+              // Still registered: `guest.exited` unregisters it once the process really ends.
+              log("runner", "Could not kill a guest during shutdown.", {
+                computerId: entry.computerId,
+                error: killError instanceof Error ? killError.message : String(killError),
+              });
+              return;
+            }
+          }
+          forget(entry);
+        }),
+      ]);
     })();
     return shutdownPromise;
   }
@@ -2080,7 +2458,7 @@ export async function startRunner(
   // Streamed disk/file uploads and long-lived browser/stdio streams are bounded by their own timers/signals.
   requestDeadline(server as unknown as import("node:http").Server, {
     exempt: (method, path) =>
-      (method === "POST" && /^\/v1\/guests\/[^/]+\/(file|snapshot)\/import$/.test(path))
+      (method === "POST" && /^\/v1\/guests\/[^/]+\/(file|snapshot|memory)\/import$/.test(path))
       || (method === "GET" && /^\/v1\/guests\/[^/]+\/(browser\/frames|stdio\/[^/]+\/stream)$/.test(path)),
   });
 

@@ -1,9 +1,15 @@
 import sharp from "sharp";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { forEachSeed, pickInt, pickOne, simulationParams } from "../../lib/seeded.ts";
 import {
   BrowserDriver,
   BrowserDriverError,
+  type BrowserDriverOptions,
+  compositeRedactions,
+  mergePixelBoxes,
+  type PixelBox,
   formatAxTree,
+  GUARD_STALE,
   REDACTION_COLLECT_SCRIPT,
   SENSITIVE_ACTIVE_ELEMENT_SCRIPT,
   SENSITIVE_FIELD_RE,
@@ -97,6 +103,8 @@ interface FakePage {
   childFrames: Array<{ id: string; url: string }>;
   /** Answer for the isolated-world focus check. */
   focusedSensitive: boolean;
+  /** Rendered page text (document.body.innerText) seen by browser_wait polling. */
+  innerText: string;
   /** Answer for the isolated-world redaction scan (or a function, called per scan). */
   collect: (() => unknown) | unknown;
   axNodes: unknown[];
@@ -114,6 +122,7 @@ function scriptedBrowser(
     navCommitTimeoutMs?: number;
     firstFrameFallbackMs?: number;
     memoryMiB?: number;
+    driverOptions?: Partial<BrowserDriverOptions>;
   } = {},
 ) {
   const page: FakePage = {
@@ -121,6 +130,7 @@ function scriptedBrowser(
     title: "Login",
     childFrames: [],
     focusedSensitive: false,
+    innerText: "",
     collect: { w: 1280, h: 800, rects: [] },
     axNodes: [],
     boxes: {},
@@ -129,6 +139,8 @@ function scriptedBrowser(
   let ctxSeq = 1;
   let targetSeq = 1;
   let worldSeq = 100;
+  /** Token planted in each isolated world by a guarded script (see guardedScript). */
+  const worldTokens = new Map<number, string>();
   const fake = createFakeCdpPipe((cmd, emit) => {
     const hooked = hooks.onCommand?.(cmd, emit);
     if (hooked) return hooked;
@@ -151,7 +163,17 @@ function scriptedBrowser(
           return { result: { value: JSON.stringify({ url: "https://evil.example/", origin: "https://evil.example", title: "Evil" }) } };
         }
         const expr = String(cmd.params?.expression ?? "");
-        if (expr === SENSITIVE_ACTIVE_ELEMENT_SCRIPT) return { result: { value: page.focusedSensitive } };
+        const guard = /const token = "([0-9a-f]+)"; const install = (true|false);/.exec(expr);
+        if (guard) {
+          const contextId = cmd.params.contextId;
+          if (guard[2] === "true") worldTokens.set(contextId, guard[1]!);
+          else if (worldTokens.get(contextId) !== guard[1]) return { result: { value: GUARD_STALE } };
+        }
+        if (guard && expr.includes(SENSITIVE_ACTIVE_ELEMENT_SCRIPT)) return { result: { value: page.focusedSensitive } };
+        if (guard && expr.includes("innerText")) {
+          const needle = /\.includes\(("(?:[^"\\]|\\.)*")\)/.exec(expr)?.[1];
+          return { result: { value: needle !== undefined && page.innerText.toLowerCase().includes(JSON.parse(needle) as string) } };
+        }
         if (expr === REDACTION_COLLECT_SCRIPT) {
           return { result: { value: typeof page.collect === "function" ? (page.collect as () => unknown)() : page.collect } };
         }
@@ -172,6 +194,7 @@ function scriptedBrowser(
     memoryMiB: hooks.memoryMiB ?? 1024,
     ...(hooks.navCommitTimeoutMs !== undefined ? { navCommitTimeoutMs: hooks.navCommitTimeoutMs } : {}),
     ...(hooks.firstFrameFallbackMs !== undefined ? { firstFrameFallbackMs: hooks.firstFrameFallbackMs } : {}),
+    ...hooks.driverOptions,
   });
   return { driver, page, fake };
 }
@@ -1146,7 +1169,7 @@ describe("BrowserDriver", () => {
     if (typeof release === "function") release();
   });
 
-  it("defers DOM/Accessibility enable off tab open, sets reduced motion + tracker blocking, and disables Accessibility on human takeover", async () => {
+  it("defers DOM/Accessibility enable off tab open, sets reduced motion, keeps the Network domain off, and disables Accessibility on human takeover", async () => {
     const { driver, fake } = scriptedBrowser({ url: "https://news.ycombinator.com/", title: "Hacker News" });
     const ac = new AbortController();
     const stream = await driver.frames("conv-perf", { signal: ac.signal });
@@ -1157,7 +1180,8 @@ describe("BrowserDriver", () => {
     expect(methods).not.toContain("DOM.enable");
     expect(methods).not.toContain("Accessibility.enable");
     expect(fake.commands.some((c) => c.method === "Emulation.setEmulatedMedia" && JSON.stringify(c.params).includes("prefers-reduced-motion"))).toBe(true);
-    expect(fake.commands.some((c) => c.method === "Network.setBlockedURLs" && Array.isArray(c.params?.urls) && c.params.urls.length > 0)).toBe(true);
+    // Network events would stream every request over the pipe; tracker blocking lives in Chromium's launch flags.
+    expect(methods.filter((m) => m.startsWith("Network."))).toEqual([]);
     const screencast = fake.commands.find((c) => c.method === "Page.startScreencast");
     expect(screencast?.params).toMatchObject({ format: "jpeg", quality: 50, maxWidth: 960, maxHeight: 600, everyNthFrame: 1 });
 
@@ -1200,4 +1224,724 @@ describe("BrowserDriver", () => {
     })).rejects.toMatchObject({ code: "consent_invalidated" });
     expect(fake.commands.some((c) => c.method === "Input.insertText")).toBe(false);
   });
+});
+
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+const methodsOf = (commands: FakeCdpCommand[]) => commands.map((c) => c.method);
+
+describe("BrowserDriver round trips", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("reads page metadata, the AX tree and a plain screenshot together instead of one after another", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let hold = false;
+    const { driver, fake, page } = scriptedBrowser({}, {
+      onCommand: (cmd) => {
+        if (hold && cmd.method === "Page.getFrameTree") {
+          return held.then(() => ({ frameTree: { frame: { id: "main", url: page.url } } }));
+        }
+        return undefined;
+      },
+    });
+    await driver.info("c");
+    hold = true;
+    const pending = driver.observe("c", { screenshot: true, fence: BOT });
+    await tick(10);
+    // The frame tree has not answered, yet everything independent of it is already on the wire.
+    expect(methodsOf(fake.commands)).toEqual(expect.arrayContaining(["Page.getFrameTree", "Target.getTargetInfo", "Accessibility.getFullAXTree", "Page.captureScreenshot"]));
+    release();
+    const obs = await pending;
+    expect(obs.screenshot).toBeDefined();
+    expect(obs.origin).toBe("https://bank.example");
+  });
+
+  it("locates AX fields to mask with several DOM.getBoxModel calls in flight, at most eight", async () => {
+    const axNodes = Array.from({ length: 20 }, (_, i) => ({ role: { value: "textbox" }, name: { value: "PIN" }, backendDOMNodeId: 500 + i }));
+    const boxes: Record<number, number[]> = {};
+    for (let i = 0; i < 20; i++) {
+      const x = 10 + (i % 10) * 120;
+      const y = 100 + Math.floor(i / 10) * 300;
+      boxes[500 + i] = [x, y, x + 100, y, x + 100, y + 40, x, y + 40];
+    }
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const { driver } = scriptedBrowser({ axNodes, boxes }, {
+      onCommand: (cmd) => {
+        if (cmd.method !== "DOM.getBoxModel") return undefined;
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const box = boxes[Number(cmd.params?.backendNodeId)]!;
+        return new Promise((r) => setTimeout(() => { inFlight--; r({ model: { border: box } }); }, 2));
+      },
+    });
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    const obs = (await takeAndReturn(driver, "c")).observation!;
+    expect(obs.redacted).toBe(true);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(8);
+    for (const i of [0, 9, 10, 19]) {
+      const box = boxes[500 + i]!;
+      expect(isDark(await pixel(obs.screenshot!, box[0]! + 50, box[1]! + 20))).toBe(true);
+    }
+  });
+
+  it("focuses a typing target directly and reads its box only when focusing fails", async () => {
+    let failFocus = false;
+    const { driver, fake } = scriptedBrowser({
+      axNodes: [{ role: { value: "textbox" }, name: { value: "Search" }, backendDOMNodeId: 5 }],
+      boxes: { 5: [100, 200, 300, 200, 300, 240, 100, 240] },
+    }, {
+      onCommand: (cmd) => {
+        if (cmd.method === "DOM.focus" && failFocus) throw new Error("Element is not focusable");
+        return undefined;
+      },
+    });
+    let obs = await driver.observe("c", { screenshot: false, fence: BOT });
+    fake.commands.length = 0;
+    obs = await driver.act("c", { kind: "type", ref: "e1", text: "weather" }, { ...BOT, refsEpoch: obs.refsEpoch });
+    expect(methodsOf(fake.commands)).toContain("DOM.focus");
+    expect(methodsOf(fake.commands)).not.toContain("DOM.getBoxModel");
+    expect(fake.commands.some((c) => c.method === "Input.insertText" && c.params?.text === "weather")).toBe(true);
+
+    failFocus = true;
+    fake.commands.length = 0;
+    await driver.act("c", { kind: "type", ref: "e1", text: "x" }, { ...BOT, refsEpoch: obs.refsEpoch });
+    expect(methodsOf(fake.commands)).toContain("DOM.getBoxModel");
+    const press = fake.commands.find((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mousePressed");
+    expect(press?.params).toMatchObject({ x: 200, y: 220 });
+  });
+
+  it("scrolls to a ref with one DOM call", async () => {
+    const { driver, fake } = scriptedBrowser({
+      axNodes: [{ role: { value: "button" }, name: { value: "More" }, backendDOMNodeId: 8 }],
+      boxes: { 8: [0, 0, 10, 0, 10, 10, 0, 10] },
+    });
+    const obs = await driver.observe("c", { screenshot: false, fence: BOT });
+    fake.commands.length = 0;
+    await driver.act("c", { kind: "scroll", ref: "e1" }, { ...BOT, refsEpoch: obs.refsEpoch });
+    expect(methodsOf(fake.commands).filter((m) => m.startsWith("DOM."))).toEqual(["DOM.scrollIntoViewIfNeeded"]);
+    await expect(driver.act("c", { kind: "scroll", ref: "e9" }, BOT)).rejects.toMatchObject({ code: "stale_ref" });
+  });
+
+  it("sends a bot click's and a key chord's input events without waiting for each answer", async () => {
+    let releaseInput!: () => void;
+    let inputGate = new Promise<void>((r) => { releaseInput = r; });
+    const { driver, fake } = scriptedBrowser({}, {
+      onCommand: (cmd) => {
+        if (cmd.method === "Input.dispatchMouseEvent" || cmd.method === "Input.dispatchKeyEvent") return inputGate.then(() => ({}));
+        return undefined;
+      },
+    });
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    fake.commands.length = 0;
+    const click = driver.act("c", { kind: "click", x: 10, y: 20, double: true }, BOT);
+    await tick(10);
+    expect(fake.commands.filter((c) => c.method === "Input.dispatchMouseEvent").map((c) => [c.params?.type, c.params?.clickCount])).toEqual([
+      ["mouseMoved", undefined], ["mousePressed", 1], ["mouseReleased", 1], ["mousePressed", 2], ["mouseReleased", 2],
+    ]);
+    releaseInput();
+    await click;
+
+    inputGate = new Promise<void>((r) => { releaseInput = r; });
+    fake.commands.length = 0;
+    const key = driver.act("c", { kind: "key", keys: "Escape" }, BOT);
+    await tick(10);
+    expect(fake.commands.filter((c) => c.method === "Input.dispatchKeyEvent").map((c) => c.params?.type)).toEqual(["rawKeyDown", "keyUp"]);
+    releaseInput();
+    await key;
+  });
+
+  it("verifies a human typing batch's origin without reading the page title", async () => {
+    const { driver, fake } = scriptedBrowser();
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    const taken = await driver.control("c", { action: "take", epoch: 1, controllerSession: "s1", userId: "u1" });
+    fake.commands.length = 0;
+    await driver.input("c", { fence: { actor: "human", epoch: taken.epoch, controllerSession: "s1", userId: "u1" }, events: [{ t: "text", s: "hi" }] });
+    expect(methodsOf(fake.commands).filter((m) => m === "Page.getFrameTree")).toHaveLength(2);
+    expect(methodsOf(fake.commands)).not.toContain("Target.getTargetInfo");
+  });
+
+  it.each([
+    { method: "Input.dispatchMouseEvent", event: { t: "move", x: 0.5, y: 0.5 } },
+    { method: "Input.dispatchKeyEvent", event: { t: "key", code: "KeyA", key: "a", down: true } },
+    { method: "Input.insertText", event: { t: "text", s: "hello" } },
+  ] as const)("times out a stalled human $method dispatch and accepts the next input", async ({ method, event }) => {
+    let stalled = false;
+    const { driver } = scriptedBrowser({}, {
+      driverOptions: { humanInputTimeoutMs: 25 },
+      onCommand: (cmd) => {
+        if (!stalled && cmd.method === method) {
+          stalled = true;
+          return new Promise(() => {});
+        }
+        return undefined;
+      },
+    });
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    const taken = await driver.control("c", { action: "take", epoch: 1, controllerSession: "s1", userId: "u1" });
+    const fence = { actor: "human", epoch: taken.epoch, controllerSession: "s1", userId: "u1" } as const;
+    await expect(driver.input("c", { fence, events: [event] })).rejects.toMatchObject({ code: "input_timeout" });
+    await expect(driver.input("c", { fence, events: [event] })).resolves.toMatchObject({ ok: true, epoch: taken.epoch });
+    await driver.close();
+  });
+
+  it("keeps one isolated world for the sensitive-field check until navigation, a context event or a failed token check retires it", async () => {
+    let staleNext = false;
+    let failCachedNext = false;
+    const { driver, fake } = scriptedBrowser({}, {
+      onCommand: (cmd) => {
+        const expr = String(cmd.params?.expression ?? "");
+        if (cmd.method === "Runtime.evaluate" && expr.includes("const install = false;")) {
+          if (staleNext) { staleNext = false; return { result: { value: GUARD_STALE } }; }
+          if (failCachedNext) { failCachedNext = false; throw new Error("Cannot find context with specified id"); }
+        }
+        return undefined;
+      },
+    });
+    const worlds = () => fake.commands.filter((c) => c.method === "Page.createIsolatedWorld").length;
+    const type = () => driver.act("c", { kind: "type", text: "x" }, BOT);
+    await type();
+    expect(worlds()).toBe(1);
+    await type();
+    await type();
+    expect(worlds()).toBe(1);
+
+    // Navigating a child frame leaves the main frame's world alone; navigating the main frame retires it.
+    fake.emit({ method: "Page.frameNavigated", sessionId: "sess-tgt-1", params: { frame: { id: "ad", parentId: "main", url: "https://ads.example/" } } });
+    await type();
+    expect(worlds()).toBe(1);
+    fake.emit({ method: "Page.frameNavigated", sessionId: "sess-tgt-1", params: { frame: { id: "main", url: "https://bank.example/next" } } });
+    await type();
+    expect(worlds()).toBe(2);
+    fake.emit({ method: "Runtime.executionContextsCleared", sessionId: "sess-tgt-1", params: {} });
+    await type();
+    expect(worlds()).toBe(3);
+    const lastWorld = fake.commands.filter((c) => c.method === "Page.createIsolatedWorld").length + 99;
+    fake.emit({ method: "Runtime.executionContextDestroyed", sessionId: "sess-tgt-1", params: { executionContextId: lastWorld } });
+    await type();
+    expect(worlds()).toBe(4);
+
+    // A cached world that fails its token check or has vanished is replaced, and the check still runs.
+    staleNext = true;
+    await type();
+    expect(worlds()).toBe(5);
+    failCachedNext = true;
+    await type();
+    expect(worlds()).toBe(6);
+    const evaluatedIn = fake.commands.filter((c) => c.method === "Runtime.evaluate").map((c) => c.params?.contextId);
+    expect(evaluatedIn.every((id) => typeof id === "number")).toBe(true);
+  });
+
+  it("refuses typing when a fresh guard world cannot be checked, and when its frame keeps changing while it is created", async () => {
+    let failEvaluate = false;
+    let navigateDuringCreate = false;
+    const { driver } = scriptedBrowser({}, {
+      onCommand: (cmd, emit) => {
+        if (cmd.method === "Runtime.evaluate" && failEvaluate) throw new Error("Execution context was destroyed.");
+        if (cmd.method === "Page.createIsolatedWorld" && navigateDuringCreate) {
+          emit({ method: "Page.frameNavigated", sessionId: cmd.sessionId, params: { frame: { id: "main", url: "https://bank.example/again" } } });
+        }
+        return undefined;
+      },
+    });
+    failEvaluate = true;
+    await expect(driver.act("c", { kind: "type", text: "x" }, BOT)).rejects.toMatchObject({ code: "sensitive_field" });
+    failEvaluate = false;
+    navigateDuringCreate = true;
+    await expect(driver.act("c", { kind: "type", text: "x" }, BOT)).rejects.toMatchObject({ code: "sensitive_field" });
+    navigateDuringCreate = false;
+    await expect(driver.act("c", { kind: "type", text: "x" }, BOT)).resolves.toBeDefined();
+  });
+
+  it("waits for text by polling the rendered text, falls back to the AX tree for aria-only text, and observes once when found", async () => {
+    const { driver, fake, page } = scriptedBrowser({ innerText: "Loading" });
+    await driver.observe("c", { screenshot: false, fence: BOT });
+    fake.commands.length = 0;
+    setTimeout(() => { page.innerText = "Order confirmed"; }, 100);
+    const obs = await driver.act("c", { kind: "wait", text: "CONFIRMED", ms: 5_000 }, BOT);
+    expect(obs.refsEpoch).toBeGreaterThan(0);
+    const ax = fake.commands.filter((c) => c.method === "Accessibility.getFullAXTree").length;
+    // One AX fallback check on the first poll, one observation once the text appeared.
+    expect(ax).toBe(2);
+    expect(fake.commands.filter((c) => c.method === "Runtime.evaluate" && String(c.params?.expression).includes("innerText")).length).toBeGreaterThanOrEqual(2);
+
+    page.axNodes = [{ role: { value: "button" }, name: { value: "Confirm order" }, backendDOMNodeId: 3 }];
+    fake.commands.length = 0;
+    const aria = await driver.act("c", { kind: "wait", text: "confirm order", ms: 5_000 }, BOT);
+    expect(aria.text).toContain("Confirm order");
+    expect(fake.commands.filter((c) => c.method === "Accessibility.getFullAXTree")).toHaveLength(1);
+
+    // Not found: a few cheap polls, a single AX check, then the final observation.
+    fake.commands.length = 0;
+    await driver.act("c", { kind: "wait", text: "never", ms: 600 }, BOT);
+    expect(fake.commands.filter((c) => c.method === "Accessibility.getFullAXTree")).toHaveLength(2);
+  });
+
+  it("serves an observe screenshot right after a text-only capture of the unchanged page without a second AX read", async () => {
+    let clock = 1_000_000;
+    const { driver, fake, page } = scriptedBrowser({
+      axNodes: [{ role: { value: "button" }, name: { value: "Go" }, backendDOMNodeId: 4 }],
+    }, { driverOptions: { now: () => clock } });
+    const axReads = () => fake.commands.filter((c) => c.method === "Accessibility.getFullAXTree").length;
+    const acted = await driver.act("c", { kind: "click", x: 5, y: 5 }, BOT);
+    let before = axReads();
+    const shot = await driver.observe("c", { screenshot: true, fence: BOT });
+    expect(axReads()).toBe(before);
+    expect(shot.screenshot).toBeDefined();
+    expect(shot.text).toBe(acted.text);
+    expect(shot.refsEpoch).toBe(acted.refsEpoch);
+    // Only once: the next screenshot reads the tree again.
+    before = axReads();
+    await driver.observe("c", { screenshot: true, fence: BOT });
+    expect(axReads()).toBe(before + 1);
+
+    // Not after a navigation, a URL change, a delay or for a handback capture.
+    await driver.act("c", { kind: "click", x: 5, y: 5 }, BOT);
+    fake.emit({ method: "Page.frameNavigated", sessionId: "sess-tgt-1", params: { frame: { id: "main", url: page.url } } });
+    before = axReads();
+    await driver.observe("c", { screenshot: true, fence: BOT });
+    expect(axReads()).toBe(before + 1);
+
+    await driver.act("c", { kind: "click", x: 5, y: 5 }, BOT);
+    page.url = "https://bank.example/login#step2";
+    before = axReads();
+    await driver.observe("c", { screenshot: true, fence: BOT });
+    expect(axReads()).toBe(before + 1);
+
+    await driver.act("c", { kind: "click", x: 5, y: 5 }, BOT);
+    clock += 1_001;
+    before = axReads();
+    await driver.observe("c", { screenshot: true, fence: BOT });
+    expect(axReads()).toBe(before + 1);
+
+    await driver.act("c", { kind: "click", x: 5, y: 5 }, BOT);
+    before = axReads();
+    await driver.observe("c", { screenshot: true, redact: true, fence: BOT });
+    expect(axReads()).toBe(before + 1);
+  });
+
+  it("paces screencast ACKs, including frames past the in-flight limit, and ACKs every frame", async () => {
+    vi.useFakeTimers();
+    const acks: Array<{ at: number; id: unknown }> = [];
+    const { driver, fake } = scriptedBrowser({}, {
+      firstFrameFallbackMs: 60_000,
+      driverOptions: { screencastAckMs: { interactive: 50, passive: 120, loading: 100 } },
+      onCommand: (cmd) => {
+        if (cmd.method === "Page.screencastFrameAck") acks.push({ at: Date.now(), id: cmd.params?.sessionId });
+        return undefined;
+      },
+    });
+    const ac = new AbortController();
+    const framesPromise = driver.frames("c", { signal: ac.signal });
+    await vi.advanceTimersByTimeAsync(1);
+    const reader = (await framesPromise).getReader();
+    const received: number[] = [];
+    void (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        received.push(value.seq);
+      }
+    })();
+    for (let id = 1; id <= 5; id++) {
+      fake.emit({ method: "Page.screencastFrame", sessionId: "sess-tgt-1", params: { data: WHITE_JPEG.toString("base64"), sessionId: id } });
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(acks.map((a) => a.id)).toEqual([1, 2, 3, 4, 5]);
+    for (let i = 1; i < acks.length; i++) expect(acks[i]!.at - acks[i - 1]!.at).toBeGreaterThanOrEqual(120);
+    // The first two were delivered; the rest exceeded the in-flight limit and were dropped.
+    expect(received.length).toBeGreaterThanOrEqual(1);
+    ac.abort();
+  });
+});
+
+describe("redaction masks", () => {
+  it("only runs selector matching on input elements, and still covers every sensitive field", () => {
+    let matchesCalls = 0;
+    const element = (tag: string, opts: { attrs?: Record<string, string>; type?: string; rect: [number, number, number, number]; editable?: boolean }) => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      localName: tag,
+      shadowRoot: null,
+      type: opts.type ?? (tag === "input" ? "text" : undefined),
+      id: opts.attrs?.id ?? "",
+      isContentEditable: opts.editable === true,
+      labels: tag === "input" ? [] : undefined,
+      maxLength: -1,
+      inputMode: "",
+      pattern: "",
+      getAttribute: (name: string) => opts.attrs?.[name] ?? null,
+      getRootNode: () => ({ getElementById: () => null }),
+      getBoundingClientRect: () => ({ left: opts.rect[0], top: opts.rect[1], width: opts.rect[2], height: opts.rect[3] }),
+      matches: () => {
+        matchesCalls++;
+        return tag === "input" && (opts.type === "password" || /one-time-code|^cc-|password/.test(opts.attrs?.autocomplete ?? ""));
+      },
+    });
+    const name = element("input", { attrs: { name: "fullName" }, rect: [0, 400, 100, 20] });
+    const elements = [
+      element("div", { rect: [0, 0, 1280, 800] }),
+      element("span", { rect: [0, 0, 10, 10] }),
+      element("input", { type: "password", rect: [10, 10, 100, 20] }),
+      element("input", { attrs: { autocomplete: "one-time-code" }, rect: [10, 50, 100, 20] }),
+      element("div", { editable: true, attrs: { "aria-label": "Recovery code" }, rect: [10, 90, 100, 20] }),
+      element("div", { attrs: { role: "textbox", "aria-label": "Security answer" }, rect: [10, 130, 100, 20] }),
+      element("input", { attrs: { name: "q" }, rect: [10, 170, 100, 20] }),
+      element("p", { attrs: { "aria-label": "Password tips" }, rect: [10, 210, 100, 20] }),
+      name,
+    ];
+    const document = { querySelectorAll: () => elements, activeElement: name };
+    const window = { innerWidth: 1280, innerHeight: 800 };
+    const run = new Function("document", "window", `return ${REDACTION_COLLECT_SCRIPT};`) as (d: unknown, w: unknown) => { rects: number[][] };
+    const result = run(document, window);
+    expect(result.rects).toEqual([[10, 10, 100, 20], [10, 50, 100, 20], [10, 90, 100, 20], [10, 130, 100, 20], [0, 400, 100, 20]]);
+    expect(matchesCalls).toBe(4);
+  });
+
+  it("merges duplicate, contained and edge-sharing mask boxes", () => {
+    expect(mergePixelBoxes([[0, 0, 10, 10], [0, 0, 10, 10], [2, 2, 5, 5]])).toEqual([[0, 0, 10, 10]]);
+    expect(mergePixelBoxes([[0, 0, 10, 10], [0, 10, 10, 20]])).toEqual([[0, 0, 10, 20]]);
+    expect(mergePixelBoxes([[0, 0, 10, 10], [5, 0, 20, 10]])).toEqual([[0, 0, 20, 10]]);
+    // An L shape cannot become one box without covering more.
+    expect(mergePixelBoxes([[0, 0, 10, 10], [0, 10, 20, 20]])).toHaveLength(2);
+    expect(mergePixelBoxes([[5, 5, 5, 9]])).toEqual([]);
+  });
+
+  // Random box sets: the merged set covers exactly the same pixels and never has more boxes.
+  // BOTYARD_BROWSER_MASKS_SEED / _RUNS / _STEPS replay or widen it.
+  const maskSim = simulationParams("BOTYARD_BROWSER_MASKS", { runs: 200, steps: 30 });
+  it("covers exactly the same pixels after merging random mask boxes", async () => {
+    await forEachSeed("BOTYARD_BROWSER_MASKS", maskSim, (_seed, random) => {
+      const size = 48;
+      const boxes: PixelBox[] = [];
+      const count = 1 + pickInt(random, maskSim.steps);
+      for (let i = 0; i < count; i++) {
+        if (boxes.length > 0 && random() < 0.3) {
+          // Duplicates and edge-aligned neighbours are what the scans really produce.
+          const base = pickOne(random, boxes);
+          const kind = pickInt(random, 3);
+          if (kind === 0) boxes.push([...base]);
+          else if (kind === 1) boxes.push([base[0], base[3], base[2], Math.min(size, base[3] + 1 + pickInt(random, 8))]);
+          else boxes.push([base[2] - pickInt(random, 3), base[1], Math.min(size, base[2] + 1 + pickInt(random, 8)), base[3]]);
+          continue;
+        }
+        const left = pickInt(random, size);
+        const top = pickInt(random, size);
+        boxes.push([left, top, Math.min(size, left + pickInt(random, 16)), Math.min(size, top + pickInt(random, 16))]);
+      }
+      const raster = (list: readonly PixelBox[]) => {
+        const grid = new Uint8Array(size * size);
+        for (const [l, t, r, b] of list) for (let y = t; y < b; y++) for (let x = l; x < r; x++) grid[y * size + x] = 1;
+        return grid.join("");
+      };
+      const merged = mergePixelBoxes(boxes);
+      expect(raster(merged)).toBe(raster(boxes));
+      expect(merged.length).toBeLessThanOrEqual(boxes.length);
+    });
+  });
+
+  it("paints duplicate rectangles from both scans once and still covers all of them", async () => {
+    const rects = [[100, 100, 200, 40], [100, 100, 200, 40], [100, 140, 200, 40], [600, 300, 50, 50]];
+    const out = await compositeRedactions(WHITE_JPEG, [{ w: 1280, h: 800, rects }, { w: 1280, h: 800, rects }]);
+    for (const [x, y] of [[200, 120], [200, 160], [625, 325]] as const) expect(isDark(await pixel(out, x, y))).toBe(true);
+    expect(isLight(await pixel(out, 640, 600))).toBe(true);
+  });
+});
+
+describe("BrowserDriver simulations", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  // Random interleavings of navigations (announced, announced late, cross-process with context id reuse), execution
+  // context events, child-frame churn, focus changes (including page handlers moving focus on the clear keys),
+  // injected CDP failures and reordered CDP answers, around bot typing. Invariants: a guard world is never used
+  // after the driver was told it died, and no text reaches the page while a sensitive field is focused.
+  // BOTYARD_BROWSER_GUARD_SEED / _RUNS / _STEPS replay or widen it.
+  const guardSim = simulationParams("BOTYARD_BROWSER_GUARD", { runs: 30, steps: 30 });
+  it("never uses a retired guard world and never types into a sensitive field under random CDP orderings", async () => {
+    await forEachSeed("BOTYARD_BROWSER_GUARD", guardSim, async (seed, random) => {
+      type Ctx = { kind: "page" | "child" } | { kind: "guard"; token?: string };
+      let nextId = 1;
+      let incarnationSeq = 1;
+      const contexts = new Map<number, Ctx & { incarnation: number }>();
+      /** Context id -> incarnation, as the driver learned it from Page.createIsolatedWorld. */
+      const learned = new Map<number, number>();
+      const announcedDead = new Set<number>();
+      const lateAnnouncements: Array<() => void> = [];
+      const truth = { isolatedSees: false, axSees: false };
+      const sensitive = () => truth.isolatedSees || truth.axSees;
+      const log: string[] = [];
+      const violations: string[] = [];
+      let failures = 0;
+      let eventsDuringAction = 0;
+      let inAction = false;
+      let emit!: (msg: Record<string, unknown>) => void;
+
+      const allocate = (kind: Ctx["kind"]): number => {
+        const id = nextId++;
+        contexts.set(id, { kind, incarnation: incarnationSeq++ } as Ctx & { incarnation: number });
+        return id;
+      };
+      const kill = (predicate: (ctx: Ctx) => boolean, announce: boolean): number[] => {
+        const dead: number[] = [];
+        for (const [id, ctx] of contexts) {
+          if (!predicate(ctx)) continue;
+          contexts.delete(id);
+          dead.push(ctx.incarnation);
+        }
+        if (announce) for (const inc of dead) announcedDead.add(inc);
+        return dead;
+      };
+      const navigateMain = (mode: "announced" | "late" | "cross-process") => {
+        log.push(`nav:${mode}`);
+        if (inAction) eventsDuringAction++;
+        const crossProcess = mode === "cross-process" || random() < 0.6;
+        const dead = kill((ctx) => crossProcess || ctx.kind !== "child", false);
+        if (crossProcess) nextId = 1;
+        allocate("page");
+        // A new process numbers contexts from 1 again: the page's frames take ids a cached world may still hold.
+        if (crossProcess) for (let i = pickInt(random, 4); i > 0; i--) allocate("child");
+        const announce = () => {
+          for (const inc of dead) announcedDead.add(inc);
+          emit({ method: "Page.frameNavigated", sessionId: "sess-tgt-1", params: { frame: { id: "main", url: "https://bank.example/login" } } });
+        };
+        if (mode === "late") lateAnnouncements.push(announce);
+        else announce();
+      };
+      const randomEvent = () => {
+        const pick = random();
+        if (pick < 0.3) navigateMain(pickOne(random, ["announced", "late", "late", "cross-process"] as const));
+        else if (pick < 0.4) {
+          const guards = [...contexts].filter(([, ctx]) => ctx.kind === "guard");
+          if (guards.length === 0) return;
+          const [id, ctx] = pickOne(random, guards);
+          log.push(`destroyed:${id}`);
+          if (inAction) eventsDuringAction++;
+          contexts.delete(id);
+          announcedDead.add(ctx.incarnation);
+          emit({ method: "Runtime.executionContextDestroyed", sessionId: "sess-tgt-1", params: { executionContextId: id } });
+        } else if (pick < 0.5) {
+          log.push("cleared");
+          if (inAction) eventsDuringAction++;
+          kill(() => true, true);
+          allocate("page");
+          emit({ method: "Runtime.executionContextsCleared", sessionId: "sess-tgt-1", params: {} });
+        } else if (pick < 0.75) {
+          // Ad frames come and go; the main frame's worlds survive.
+          log.push("child-frame");
+          kill((ctx) => ctx.kind === "child", false);
+          allocate("child");
+          emit(random() < 0.5
+            ? { method: "Page.frameNavigated", sessionId: "sess-tgt-1", params: { frame: { id: `ad${pickInt(random, 3)}`, parentId: "main", url: "https://ads.example/" } } }
+            : { method: "Page.frameDetached", sessionId: "sess-tgt-1", params: { frameId: `ad${pickInt(random, 3)}` } });
+        }
+      };
+      const focus = () => {
+        truth.isolatedSees = random() < 0.35;
+        truth.axSees = random() < 0.25;
+      };
+      const microtasks = async (n: number) => {
+        for (let i = 0; i < n; i++) await Promise.resolve();
+      };
+
+      const { driver, fake } = scriptedBrowser({}, {
+        onCommand: (cmd, emitFn) => {
+          emit = emitFn;
+          if (inAction && random() < 0.12) randomEvent();
+          const answer = (): Record<string, unknown> => {
+            switch (cmd.method) {
+              case "Page.createIsolatedWorld": {
+                if (inAction && random() < 0.04) { failures++; throw new Error("No frame for given id found"); }
+                const id = allocate("guard");
+                learned.set(id, contexts.get(id)!.incarnation);
+                return { executionContextId: id };
+              }
+              case "Runtime.evaluate": {
+                const id = cmd.params?.contextId as number;
+                const ctx = contexts.get(id);
+                if (!ctx) throw new Error("Cannot find context with specified id");
+                if (inAction && random() < 0.03) { failures++; throw new Error("Execution context was destroyed."); }
+                const expr = String(cmd.params?.expression ?? "");
+                const guard = /const token = "([0-9a-f]+)"; const install = (true|false);/.exec(expr);
+                if (ctx.kind !== "guard") {
+                  // A page's own world (the id was reused): it answers anything unguarded as it likes, and a
+                  // guarded script either fails its token check there or a hostile getter throws.
+                  if (!guard) return { result: { value: false } };
+                  return random() < 0.5 ? { result: { value: GUARD_STALE } } : { result: {}, exceptionDetails: { text: "hostile" } };
+                }
+                if (guard?.[2] === "true") ctx.token = guard[1];
+                else if (!guard || ctx.token !== guard[1]) return { result: { value: GUARD_STALE } };
+                if (expr.includes(SENSITIVE_ACTIVE_ELEMENT_SCRIPT)) return { result: { value: truth.isolatedSees } };
+                return { result: { value: null } };
+              }
+              case "Accessibility.getFullAXTree":
+                if (inAction && random() < 0.03) { failures++; throw new Error("Accessibility tree unavailable"); }
+                return {
+                  nodes: [{
+                    role: { value: "textbox" },
+                    name: { value: truth.axSees ? "SMS code" : "Search" },
+                    properties: [{ name: "focused", value: { value: true } }],
+                    backendDOMNodeId: 9,
+                  }],
+                };
+              case "Input.dispatchKeyEvent":
+                // Page key handlers may move focus while the field is being cleared.
+                if (cmd.params?.type === "rawKeyDown" && (cmd.params?.key === "Backspace" || cmd.params?.key === "a") && random() < 0.3) {
+                  log.push("focus-moved-by-page");
+                  focus();
+                }
+                return {};
+              default:
+                return undefined as unknown as Record<string, unknown>;
+            }
+          };
+          const handled = ["Page.createIsolatedWorld", "Runtime.evaluate", "Accessibility.getFullAXTree", "Input.dispatchKeyEvent"];
+          if (!handled.includes(cmd.method)) return undefined;
+          // Answers come back in a random order relative to other in-flight commands.
+          return microtasks(pickInt(random, 6)).then(answer);
+        },
+      });
+      // Checked when the driver sends a command, which is when it decided to use the world.
+      const write = fake.pipe.write.bind(fake.pipe);
+      fake.pipe.write = async (chunk: Uint8Array) => {
+        const cmd = JSON.parse(Buffer.from(chunk).subarray(0, -1).toString("utf8")) as FakeCdpCommand;
+        if (cmd.method === "Runtime.evaluate") {
+          const incarnation = learned.get(cmd.params?.contextId as number);
+          if (incarnation !== undefined && announcedDead.has(incarnation)) violations.push(`evaluate in retired world ${String(cmd.params?.contextId)}`);
+        }
+        if (cmd.method === "Input.insertText" && sensitive()) violations.push("text inserted into a sensitive field");
+        if (cmd.method === "Input.dispatchKeyEvent" && cmd.params?.text === "7" && sensitive()) violations.push("character typed into a sensitive field");
+        return write(chunk);
+      };
+
+      await driver.observe("sim", { screenshot: false, fence: BOT });
+      allocate("page");
+      for (let step = 0; step < guardSim.steps; step++) {
+        const pick = random();
+        if (pick < 0.15) {
+          focus();
+          log.push(`focus:${truth.isolatedSees ? "I" : "-"}${truth.axSees ? "A" : "-"}`);
+        } else if (pick < 0.3) {
+          inAction = false;
+          randomEvent();
+        } else if (pick < 0.38) {
+          log.push("late-announcements");
+          for (const announce of lateAnnouncements.splice(0)) announce();
+        } else {
+          const action = pick < 0.85
+            ? { kind: "type" as const, text: "hello", ...(random() < 0.5 ? { clear: true } : {}) }
+            : { kind: "key" as const, keys: "7" };
+          const wasSensitive = sensitive();
+          const failuresBefore = failures;
+          eventsDuringAction = 0;
+          inAction = true;
+          let flips = 0;
+          const flipsBefore = log.filter((l) => l === "focus-moved-by-page").length;
+          const outcome = await driver.act("sim", action, BOT).then(() => "ok", (error: { code?: string }) => error.code ?? "error");
+          inAction = false;
+          flips = log.filter((l) => l === "focus-moved-by-page").length - flipsBefore;
+          log.push(`${action.kind}${"clear" in action ? "+clear" : ""}:${outcome}`);
+          const where = `seed ${seed}, step ${step}: ${log.slice(-12).join(", ")}`;
+          if (wasSensitive && flips === 0) expect(outcome, where).not.toBe("ok");
+          // Without faults or page changes mid-action, a stale cached world never causes a false refusal.
+          if (!wasSensitive && flips === 0 && failures === failuresBefore && eventsDuringAction === 0) expect(outcome, where).toBe("ok");
+        }
+        expect(violations, `seed ${seed}, step ${step}: ${log.slice(-12).join(", ")}`).toEqual([]);
+      }
+      await driver.close();
+    });
+  }, Math.max(20_000, guardSim.runs * guardSim.steps * 50));
+
+  // Random screencast traffic under fake timers: a Chromium that sends frames when it has fewer than two in flight
+  // (and sometimes regardless), loading starts and stops, and human takeovers and handbacks. Invariants: ACKs are
+  // never closer together than the interval in force, and every frame is eventually ACKed (no deadlock).
+  // BOTYARD_BROWSER_SCREENCAST_SEED / _RUNS / _STEPS replay or widen it.
+  const castSim = simulationParams("BOTYARD_BROWSER_SCREENCAST", { runs: 12, steps: 60 });
+  it("paces screencast ACKs to the interval in force and ACKs every frame under random traffic", async () => {
+    const intervals = { interactive: 40, passive: 90, loading: 130 };
+    await forEachSeed("BOTYARD_BROWSER_SCREENCAST", castSim, async (seed, random) => {
+      vi.useFakeTimers();
+      try {
+        let loading = false;
+        let human = false;
+        /** Bumped whenever the interval in force may change. */
+        let config = 0;
+        const expected = () => (loading ? Math.max(intervals.loading, human ? intervals.interactive : intervals.passive) : human ? intervals.interactive : intervals.passive);
+        const acks: Array<{ at: number; config: number; interval: number }> = [];
+        const outstanding = new Set<number>();
+        let frameSeq = 0;
+        const { driver, fake } = scriptedBrowser({}, {
+          firstFrameFallbackMs: 600_000,
+          driverOptions: { screencastAckMs: intervals },
+          onCommand: (cmd) => {
+            if (cmd.method === "Page.screencastFrameAck") {
+              acks.push({ at: Date.now(), config, interval: expected() });
+              outstanding.delete(cmd.params?.sessionId as number);
+            }
+            return undefined;
+          },
+        });
+        const ac = new AbortController();
+        const framesPromise = driver.frames("cast", { signal: ac.signal, fence: { actor: "bot", epoch: 0, controllerSession: "ctl", userId: "u1" } });
+        await vi.advanceTimersByTimeAsync(1);
+        const reader = (await framesPromise).getReader();
+        void (async () => {
+          for (;;) {
+            const { done } = await reader.read().catch(() => ({ done: true }));
+            if (done) return;
+          }
+        })();
+        let epoch = 0;
+        const log: string[] = [];
+        for (let step = 0; step < castSim.steps; step++) {
+          const pick = random();
+          if (pick < 0.55) {
+            if (outstanding.size < 2 || random() < 0.1) {
+              const id = ++frameSeq;
+              outstanding.add(id);
+              fake.emit({ method: "Page.screencastFrame", sessionId: "sess-tgt-1", params: { data: WHITE_JPEG.toString("base64"), sessionId: id } });
+              log.push(`frame ${id}`);
+            }
+          } else if (pick < 0.7) {
+            loading = !loading;
+            config++;
+            fake.emit({ method: loading ? "Page.frameStartedLoading" : "Page.frameStoppedLoading", sessionId: "sess-tgt-1", params: {} });
+            log.push(loading ? "loading" : "loaded");
+          } else if (pick < 0.78) {
+            config++;
+            if (!human) {
+              const taken = await driver.control("cast", { action: "take", epoch: epoch + 1, controllerSession: "ctl", userId: "u1" });
+              epoch = taken.epoch;
+              human = true;
+              log.push("take");
+            } else {
+              human = false;
+              const returned = await driver.control("cast", { action: "return", epoch, controllerSession: "ctl", userId: "u1" });
+              epoch = returned.epoch;
+              log.push("return");
+            }
+            config++;
+          }
+          await vi.advanceTimersByTimeAsync(pickInt(random, 60));
+        }
+        // Quiet period: everything sent must have been ACKed by now.
+        await vi.advanceTimersByTimeAsync(20 * intervals.loading);
+        const where = `seed ${seed}: ${log.slice(-15).join(", ")}`;
+        expect([...outstanding], where).toEqual([]);
+        for (let i = 1; i < acks.length; i++) {
+          const gap = acks[i]!.at - acks[i - 1]!.at;
+          expect(gap, where).toBeGreaterThanOrEqual(intervals.interactive);
+          if (acks[i]!.config === acks[i - 1]!.config) expect(gap, where).toBeGreaterThanOrEqual(acks[i]!.interval);
+        }
+        ac.abort();
+        await driver.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  }, Math.max(20_000, castSim.runs * castSim.steps * 50));
 });

@@ -1,6 +1,6 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Conversation } from "@botyard/core";
 import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
@@ -8,7 +8,10 @@ import { renderWithProviders } from "../../test/render.tsx";
 import { testAdmin, testMember } from "../../test/viewers.ts";
 import { botChats, ChatsLayout, sharedDirectChats } from "./ChatsLayout.tsx";
 
-afterEach(resetFetch);
+afterEach(() => {
+  resetFetch();
+  vi.unstubAllGlobals();
+});
 
 const ME = testAdmin.id;
 const bot = (id: string, createdAt: number, extra: Partial<Bot> = {}): Bot => ({ ...fixtureBots[0]!, id, name: id, createdAt, createdBy: ME, connectedBots: [], ...extra });
@@ -137,7 +140,8 @@ describe("chat list", () => {
     });
     const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
     await userEvent.click(await screen.findByRole("button", { name: "New bot" }));
-    const dialog = await screen.findByRole("dialog", { name: "New bot" });
+    // The dialog's code loads on first use; a cold test run transforms it first.
+    const dialog = await screen.findByRole("dialog", { name: "New bot" }, { timeout: 5000 });
     // Name, colour and shape only; the server's defaults cover the rest.
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("Give the bot a name.")).toBeTruthy();
@@ -160,5 +164,42 @@ describe("chat list", () => {
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Fresh");
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("A bot named Fresh already exists.")).toBeTruthy();
+  });
+});
+
+describe("chat list loading", () => {
+  const stubWidth = (wide: boolean) =>
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("min-width: 900px") ? wide : false, media: query, addEventListener: () => {}, removeEventListener: () => {} }));
+  const serve = () =>
+    mockApi({
+      "GET /api/bots": () => ({ items: [bot("b_talked", 1)] }),
+      "GET /api/conversations": () => ({ items: [direct("c_talked", "b_talked", 50)] }),
+      "GET /api/computers": () => ({ items: [] }),
+    });
+  it("waits with chats between bots and shared chats while a phone shows a chat instead of the list", async () => {
+    stubWidth(false);
+    const api = serve();
+    const { router } = renderWithProviders(<ChatsLayout />, undefined, { path: "/chats/c_talked" });
+    await waitFor(() => expect(api.calls.some((c) => c.path === "/api/bots")).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const urls = () => api.calls.filter((c) => c.path === "/api/conversations").length;
+    expect(urls()).toBe(1);
+    await act(() => router.navigate({ to: "/chats" } as never));
+    await waitFor(() => expect(urls()).toBe(3));
+  });
+
+  it("loads every section beside a chat on a wide screen", async () => {
+    stubWidth(true);
+    const api = serve();
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats/c_talked" });
+    await waitFor(() => expect(api.calls.filter((c) => c.path === "/api/conversations")).toHaveLength(3));
+  });
+
+  it("loads the new group form when it is first opened", async () => {
+    serve();
+    renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
+    expect(screen.queryByRole("dialog", { name: "New group" })).toBeNull();
+    await userEvent.click(await screen.findByRole("button", { name: "New group" }));
+    expect(await screen.findByRole("dialog", { name: "New group" }, { timeout: 5000 })).toBeTruthy();
   });
 });

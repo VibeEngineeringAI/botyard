@@ -18,6 +18,7 @@ import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { BotAvatar, Button, Icon, IconButton, Input, Pill, Select, Spinner } from "../../ui/index.ts";
+import { preloadVoiceTransport } from "./loadTransport.ts";
 import type { VoiceCallState } from "./types.ts";
 import type { UseVoiceCallResult } from "./useVoiceCall.ts";
 
@@ -109,6 +110,12 @@ export function VoiceCallPanel({
   const badge = statusDisplay(voice.callState, voice.activeTool, voice.muted);
   const voicePresets = voice.status?.voices ?? [];
   const effectiveVoice = voice.selectedVoice || voice.status?.voice || "";
+
+  // An open panel means a call is near: fetch the code of the transport the status names.
+  const transportKind = voice.status?.available ? voice.status.transport : undefined;
+  useEffect(() => {
+    if (transportKind) preloadVoiceTransport(transportKind);
+  }, [transportKind]);
 
   // Auto-scroll live captions to the newest words as the bot speaks.
   useEffect(() => {

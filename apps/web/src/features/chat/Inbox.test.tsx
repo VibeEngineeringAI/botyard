@@ -183,7 +183,8 @@ it.each([{ providers: [] }, { providers: [{ kind: "mock" }] }])("offers setup an
   const create = screen.getByRole("button", { name: "Create your first bot" }) as HTMLButtonElement;
   await waitFor(() => expect(create.disabled).toBe(false));
   fireEvent.click(create);
-  expect(await screen.findByText(/canned demo replies/)).toBeTruthy();
+  // The new-chat dialog's code loads on first use; a cold test run transforms it first.
+  expect(await screen.findByText(/canned demo replies/, undefined, { timeout: 5000 })).toBeTruthy();
 });
 
 // The server seeds "Standard" with no tasks while only the demo provider exists; adding a provider does not fill it.

@@ -599,8 +599,8 @@ export const Computer = z.object({
   diskAllocatedBytes: z.number().optional(),
   /** Active browser screen sessions on this computer (responses only; conversation ids hidden for members). */
   screenSessions: z.array(ComputerScreenSummary).optional(),
-  /** Whether the latest boot started fresh or restored a snapshot. */
-  bootKind: z.enum(["cold", "warm"]).optional(),
+  /** Whether the latest boot started fresh, booted from its saved disk, or resumed from saved memory. */
+  bootKind: z.enum(["cold", "warm", "resumed"]).optional(),
   lastSnapshot: z.object({
     key: z.string(),
     at: z.number(),

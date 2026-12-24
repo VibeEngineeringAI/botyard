@@ -328,3 +328,32 @@ describe("an older page that fails", () => {
     expect(document.activeElement).toBe(document.body);
   });
 });
+
+describe("while following the bottom", () => {
+  const measured = () => vi.mocked(Element.prototype.getBoundingClientRect).mock.calls.length;
+
+  it("measures no rows for each streamed chunk, and anchors again as soon as the reader scrolls up", () => {
+    let observed: (() => void) | undefined;
+    vi.stubGlobal("ResizeObserver", class { constructor(cb: () => void) { observed = cb; } observe() {} disconnect() {} });
+    try {
+      const { rerender } = render(view({ hasOlder: false, rows: 200 }));
+      const before = measured();
+      for (let i = 1; i <= 20; i++) {
+        rerender(view({ hasOlder: false, rows: 200, live: live("x".repeat(i)), tail: 100 + i * 20 }));
+        act(() => observed!());
+        fireEvent.scroll(scroller());
+      }
+      expect(measured() - before).toBe(0);
+      expect(scroller().scrollTop).toBe(contentHeight(scroller()) - VIEWPORT);
+
+      // Scrolling up takes the anchor: an image decoding above the reader then leaves them in place.
+      userScroll(scroller().scrollTop - 1000);
+      const reading = topOf("Reply 150");
+      rerender(view({ hasOlder: false, rows: 200, live: live("done"), tail: 500, heights: { 100: 600 } }));
+      expect(topOf("Reply 150")).toBe(reading);
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});

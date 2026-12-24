@@ -154,9 +154,9 @@ describe("opening a chat", () => {
     await screen.findAllByRole("article", { name: "Atlas said" });
     await settle();
     log("warm direct (admin)", s);
+    // The list row says this chat has no checkpoint, so none is asked for.
     expect(s.keys()).toEqual([
       "GET /api/conversations/c_atlas",
-      "GET /api/conversations/c_atlas/checkpoints?limit=1",
       "GET /api/conversations/c_atlas/messages?latest=1&limit=50",
       "GET /api/conversations/c_atlas/turn",
       "POST /api/conversations/c_atlas/read",

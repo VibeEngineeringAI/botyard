@@ -1,9 +1,11 @@
 import { convertToModelMessages, type UIMessage } from "ai";
 import { describe, expect, it, vi } from "vitest";
-import { computerIdForBot, keys, newId, type Bot, type Conversation, type Message, type User } from "@botyard/core";
+import { computerIdForBot, keys, newId, type Bot, type ComputerCoordinator, type ComputerHandle, type Conversation, type Message, type User } from "@botyard/core";
 import { createTestApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
+import { BrowserDriver } from "../coordinator/browser.ts";
 import { coordinatorModule } from "../coordinator/index.ts";
+import type { CdpPipe } from "../coordinator/provider.ts";
 import { MockProvider } from "../coordinator/mock.ts";
 import { createSettingsModule } from "../settings/index.ts";
 import { promptJson } from "./attachmentCost.ts";
@@ -21,7 +23,8 @@ import {
 } from "./browser-tools.ts";
 import { createChatModule } from "./index.ts";
 import { shortenSettledToolOutputs } from "./prompt.ts";
-import { scripted, startHarness } from "./test-helpers.ts";
+import { readChunks, scripted, startHarness } from "./test-helpers.ts";
+import { listWaiting } from "./store.ts";
 import { LeaseManager } from "./tools.ts";
 
 function runTool(tool: { execute?: (...args: never[]) => unknown } | undefined, input: unknown, callId: string): Promise<Record<string, unknown>> {
@@ -369,7 +372,7 @@ describe("browser HTTP route authorization matrix and logging hygiene", () => {
     expect(imgRes.headers.get("content-type")).toBe("image/jpeg");
   });
 
-  it("omits AX tree & screenshot on group-chat handback, fails closed with 409 when handback lock is busy, and enforces requireOpenGroup on /browser/input", async () => {
+  it("omits AX tree & screenshot on group-chat handback, queues handback without 409 when busy, and enforces requireOpenGroup on /browser/input", async () => {
     const mock = new MockProvider();
     const chat = createChatModule({ busyWaitMs: 50, busyGraceMs: 20 });
     const { app, ctx } = await createTestApp({
@@ -446,7 +449,9 @@ describe("browser HTTP route authorization matrix and logging hygiene", () => {
     });
     expect(closedInput.status).toBe(409);
 
-    // 3. Handback acquires conversation lock BEFORE calling returnControl: if busy, returns 409 and keeps human control.
+    // 3. Handback while a turn holds the conversation lock releases control immediately (200) and
+    // enqueues the handback message in the waiting list so the user is never trapped in human-control
+    // and no handback observation/note is ever dropped.
     const lockTake = await app.request(`/api/conversations/${directConv.id}/browser/control`, {
       method: "POST",
       headers: { ...viewerHeader(owner), "content-type": "application/json" },
@@ -461,8 +466,33 @@ describe("browser HTTP route authorization matrix and logging hygiene", () => {
         headers: { ...viewerHeader(owner), "content-type": "application/json" },
         body: JSON.stringify({ action: "return", note: "Must not drop", continue: false }),
       });
-      expect(busyReturn.status).toBe(409);
-      expect(ctx.services.coordinator!.screens!.isHumanControlled(computerIdForBot(botA.id), directConv.id)).toBe(true);
+      expect(busyReturn.status).toBe(200);
+      expect(ctx.services.coordinator!.screens!.isHumanControlled(computerIdForBot(botA.id), directConv.id)).toBe(false);
+      const queued = await listWaiting(ctx, directConv.id);
+      expect(queued).toHaveLength(1);
+      expect(queued[0]!.noReply).toBe(true);
+      expect(queued[0]!.mode).toBe("queue");
+      const queuedText = queued[0]!.parts.find((p) => p.type === "text") as { text: string };
+      expect(queuedText.text).toContain("Must not drop");
+
+      // With continue: true while busy, it queues as a steerable handback (noReply omitted).
+      const lockTake2 = await app.request(`/api/conversations/${directConv.id}/browser/control`, {
+        method: "POST",
+        headers: { ...viewerHeader(owner), "content-type": "application/json" },
+        body: JSON.stringify({ action: "take" }),
+      });
+      expect(lockTake2.status).toBe(200);
+      const busyContinue = await app.request(`/api/conversations/${directConv.id}/browser/control`, {
+        method: "POST",
+        headers: { ...viewerHeader(owner), "content-type": "application/json" },
+        body: JSON.stringify({ action: "return", note: "Resume now", continue: true }),
+      });
+      expect(busyContinue.status).toBe(200);
+      expect(ctx.services.coordinator!.screens!.isHumanControlled(computerIdForBot(botA.id), directConv.id)).toBe(false);
+      const queuedAfter = await listWaiting(ctx, directConv.id);
+      expect(queuedAfter).toHaveLength(2);
+      expect(queuedAfter[1]!.noReply).toBeUndefined();
+      expect(queuedAfter[1]!.mode).toBe("steer");
     } finally {
       await held!.release();
     }
@@ -701,5 +731,224 @@ describe("browser security hardening (URL/title scrubbing, credential guard, LRU
     } finally {
       await h2.close();
     }
+  });
+});
+
+/** A minimal Chromium over the CDP pipe protocol: one page whose AX tree never changes. Counts each method. */
+function staticPageCdp(): { pipe: CdpPipe; calls: Map<string, number> } {
+  const calls = new Map<string, number>();
+  const listeners = new Set<(chunk: Uint8Array) => void>();
+  const answer = (method: string, params: Record<string, unknown> | undefined): Record<string, unknown> => {
+    switch (method) {
+      case "Target.createBrowserContext": return { browserContextId: "ctx-1" };
+      case "Target.createTarget": return { targetId: "tgt-1" };
+      case "Target.attachToTarget": return { sessionId: "sess-1" };
+      case "Target.getTargetInfo": return { targetInfo: { targetId: params?.targetId, title: "Docs" } };
+      case "Page.getFrameTree": return { frameTree: { frame: { id: "main", url: "https://docs.example/start" } } };
+      case "Accessibility.getFullAXTree":
+        return { nodes: [{ role: { value: "button" }, name: { value: "A button with a label long enough to skip the empty-page shot" }, backendDOMNodeId: 1 }] };
+      case "Page.captureScreenshot": return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64") };
+      default: return {};
+    }
+  };
+  const pipe: CdpPipe = {
+    closed: false,
+    async write(chunk) {
+      const cmd = JSON.parse(Buffer.from(chunk).subarray(0, -1).toString("utf8")) as { id: number; method: string; params?: Record<string, unknown> };
+      calls.set(cmd.method, (calls.get(cmd.method) ?? 0) + 1);
+      const reply = Buffer.from(`${JSON.stringify({ id: cmd.id, result: answer(cmd.method, cmd.params) })}\0`, "utf8");
+      queueMicrotask(() => { for (const l of listeners) l(reply); });
+    },
+    async close() {},
+    onData(l) { listeners.add(l); return () => listeners.delete(l); },
+    onClose() { return () => {}; },
+  };
+  return { pipe, calls };
+}
+
+describe("browser tools fallback screenshot", () => {
+  it("attaches a screenshot to an action that changed no page text without reading the AX tree a second time", async () => {
+    clearBrowserShotCache();
+    const { ctx } = await createTestApp({ modules: [] });
+    const { pipe, calls } = staticPageCdp();
+    const driver = new BrowserDriver({ openPipe: async () => pipe, memoryMiB: 1024 });
+    const lease = {
+      withComputer: <T>(fn: (computer: ComputerHandle) => Promise<T>) => fn({ browser: driver } as unknown as ComputerHandle),
+    } as unknown as LeaseManager;
+    const tools = browserTools({
+      ctx,
+      coordinator: {} as ComputerCoordinator,
+      lease,
+      bot: makeBot(),
+      conversationId: "conv_fb",
+      profile: "conversation",
+      unattended: false,
+      supportsVision: true,
+    });
+    const first = await runTool(tools.browser_click, { x: 10, y: 10 }, "c1");
+    expect(first.shot).toBeUndefined();
+    const axBefore = calls.get("Accessibility.getFullAXTree") ?? 0;
+    const shotsBefore = calls.get("Page.captureScreenshot") ?? 0;
+    const second = await runTool(tools.browser_click, { x: 10, y: 10 }, "c2");
+    expect(second.shot).toBeDefined();
+    expect(second.text).toBe(first.text);
+    expect((calls.get("Accessibility.getFullAXTree") ?? 0) - axBefore).toBe(1);
+    expect((calls.get("Page.captureScreenshot") ?? 0) - shotsBefore).toBe(1);
+    await driver.close();
+  });
+});
+
+describe("human browser control vs turn stop condition", () => {
+  it("does not abort a multi-step turn when the user already held browser control before the turn started", async () => {
+    const mock = new MockProvider();
+    let model = scripted([
+      { tool: "computer_exec", input: { command: "echo ok" } },
+      { text: "Ran the shell command and here is why." },
+    ]);
+    const h = await startHarness(
+      { resolveModel: () => model, busyGraceMs: 0 },
+      {},
+      undefined,
+      [coordinatorModule(mock), createSettingsModule()],
+    );
+    await h.addProvider({ id: "p1", kind: "openai", name: "Test" }, "key");
+    const owner = await h.addUser("u_ctrl", "admin");
+    const bot = await h.addBot("HNBot", {
+      createdBy: owner.userId,
+      computer: { enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 2048, distro: "alpine", network: true },
+      routing: { primary: { provider: "p1", model: "m1" }, fallbacks: [] },
+    });
+    const conv = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, owner);
+
+    // Human takes control of the browser BEFORE sending a chat message.
+    await h.call("POST", `conversations/${conv.id}/browser/control`, { action: "take" }, 200, owner);
+    expect(h.ctx.services.coordinator!.screens!.isHumanControlled(computerIdForBot(bot.id), conv.id)).toBe(true);
+
+    // 1. A turn using computer_exec must finish step 2 and write its text reply (no data-takeover).
+    const res1 = await h.send(conv.id, "Why did we open that page?", {}, owner);
+    expect(res1.status).toBe(200);
+    await res1.text();
+    const msgs1 = await h.messages(conv.id, owner);
+    const reply1 = msgs1.at(-1)!;
+    expect(reply1.role).toBe("assistant");
+    expect(reply1.parts.some((p) => p.type === "text" && typeof p.text === "string" && p.text.includes("Ran the shell command"))).toBe(true);
+    expect(reply1.parts.some((p) => p.type === "data-takeover")).toBe(false);
+
+    // 2. Even if the bot calls a browser tool while pre-existing control is held, it gets paused_for_human
+    // and can still write a text reply rather than silently terminating.
+    model = scripted([
+      { tool: "browser_snapshot", input: { screenshot: false } },
+      { text: "You still have control of the browser; hand it back whenever you are ready." },
+    ]);
+    const res2 = await h.send(conv.id, "Check the browser", {}, owner);
+    expect(res2.status).toBe(200);
+    await res2.text();
+    const msgs2 = await h.messages(conv.id, owner);
+    const reply2 = msgs2.at(-1)!;
+    expect(reply2.parts.some((p) => p.type === "text" && typeof p.text === "string" && p.text.includes("hand it back"))).toBe(true);
+    expect(reply2.parts.some((p) => p.type === "data-takeover")).toBe(false);
+
+    // 3. After handing control back, a NEW takeover mid-turn DOES stop the turn after step 1 and streams+stores data-takeover.
+    await h.call("POST", `conversations/${conv.id}/browser/control`, { action: "return", continue: false }, 200, owner);
+    expect(h.ctx.services.coordinator!.screens!.isHumanControlled(computerIdForBot(bot.id), conv.id)).toBe(false);
+
+    let tookMidTurn = false;
+    model = scripted(
+      [
+        { tool: "computer_exec", input: { command: "echo step1" } },
+        { text: "Should not run after mid-turn takeover" },
+      ],
+      {
+        before: async (callIndex) => {
+          if (callIndex === 0 && !tookMidTurn) {
+            tookMidTurn = true;
+            await h.call("POST", `conversations/${conv.id}/browser/control`, { action: "take" }, 200, owner);
+          }
+        },
+      },
+    );
+    const res3 = await h.send(conv.id, "Do work while I take over", {}, owner);
+    const chunks = await readChunks(res3);
+    const types = chunks.map((c) => c.type);
+    expect(types.filter((type) => type === "data-takeover")).toHaveLength(1);
+    expect(types.indexOf("data-takeover")).toBeLessThan(types.indexOf("finish"));
+    const msgs3 = await h.messages(conv.id, owner);
+    const reply3 = msgs3.at(-1)!;
+    expect(reply3.parts.some((p) => p.type === "data-takeover")).toBe(true);
+    expect(reply3.parts.some((p) => p.type === "text" && typeof p.text === "string" && p.text.includes("Should not run"))).toBe(false);
+  });
+
+  it.each([false, true])("releases control during an active command and preserves a large handback with continue=%s", async (resume) => {
+    const mock = new MockProvider();
+    let releaseExec!: () => void;
+    let execStarted!: () => void;
+    const execReady = new Promise<void>((r) => { execStarted = r; });
+    const execGate = new Promise<void>((r) => { releaseExec = r; });
+    const model = scripted([
+      { tool: "computer_exec", input: { command: "sleep" } },
+      { text: "Finished the original turn." },
+    ]);
+    const h = await startHarness(
+      { resolveModel: () => model, busyGraceMs: 0, busyWaitMs: 25 },
+      {},
+      undefined,
+      [coordinatorModule(mock), createSettingsModule()],
+    );
+    // Gate exec on the mock computer so the turn stays in flight while the user releases control.
+    const origAcquire = h.ctx.services.coordinator!.acquire.bind(h.ctx.services.coordinator!);
+    h.ctx.services.coordinator!.acquire = async (botId, opts) => {
+      const handle = await origAcquire(botId, opts);
+      const origExec = handle.exec.bind(handle);
+      handle.exec = async (cmd, execOpts) => {
+        execStarted();
+        await execGate;
+        return origExec(cmd, execOpts);
+      };
+      return handle;
+    };
+
+    await h.addProvider({ id: "p1", kind: "openai", name: "Test" }, "key");
+    const owner = await h.addUser("u_busy_rel", "admin");
+    const bot = await h.addBot("BusyBot", {
+      createdBy: owner.userId,
+      computer: { enabled: true, autoStart: false, memoryMiB: 1024, diskMiB: 2048, distro: "alpine", network: true },
+      routing: { primary: { provider: "p1", model: "m1" }, fallbacks: [] },
+    });
+    const conv = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, owner);
+
+    // User already holds browser control before sending a message.
+    await h.call("POST", `conversations/${conv.id}/browser/control`, { action: "take" }, 200, owner);
+    const turnPromise = h.send(conv.id, "Run something", {}, owner);
+    await execReady;
+
+    // A 220 KiB JPEG exceeds the document limit once encoded for an image-capable model.
+    const screens = h.ctx.services.coordinator!.screens!;
+    const returnControl = screens.returnControl.bind(screens);
+    const jpeg = Buffer.alloc(220 * 1024, 1);
+    vi.spyOn(screens, "returnControl").mockImplementationOnce(async (...args) => {
+      const result = await returnControl(...args);
+      result.disclosure.observation!.screenshot = jpeg;
+      return result;
+    });
+    try {
+      const released = await h.call("POST", `conversations/${conv.id}/browser/control`, { action: "return", note: "Done looking", continue: resume }, 200, owner);
+      expect(released.mode).toBe("idle");
+      expect(screens.isHumanControlled(computerIdForBot(bot.id), conv.id)).toBe(false);
+    } finally {
+      releaseExec();
+    }
+    const chunks = await readChunks(await turnPromise);
+    await h.idle();
+
+    expect(model.doStreamCalls).toHaveLength(2);
+    expect(chunks.some((c) => c.type === "steering-message")).toBe(resume);
+    expect(JSON.stringify(model.doStreamCalls[1]!.prompt).includes("Done looking")).toBe(resume);
+    const allMsgs = await h.messages(conv.id, owner);
+    expect(allMsgs.some((m) => m.role === "assistant" && m.parts.some((p) => p.type === "text" && typeof p.text === "string" && p.text.includes("Finished the original turn.")))).toBe(true);
+    const handbacks = allMsgs.filter((m) => m.role === "user" && m.parts.some((p) => p.type === "data-handback"));
+    expect(handbacks).toHaveLength(1);
+    expect(handbacks[0]!.parts.find((p) => p.type === "text")?.text).toContain("Done looking");
+    expect(handbacks[0]!.parts.find((p) => p.type === "file")?.url).toBe(`data:image/jpeg;base64,${jpeg.toString("base64")}`);
+    expect(await listWaiting(h.ctx, conv.id)).toHaveLength(0);
   });
 });

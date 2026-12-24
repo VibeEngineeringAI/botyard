@@ -85,6 +85,7 @@
  * pictures/<userId>/<pictureId>                    a person's profile picture
  */
 import { WORKSPACE_ID } from "./domain.ts";
+import { ID_TIME_ALPHABET } from "./rules.ts";
 
 export const keys = {
   workspace: `ws#${WORKSPACE_ID}`,
@@ -149,6 +150,11 @@ export const keys = {
   /** Live events published by each server process, tailed by the others. */
   workspaceEvents: "workspace-events",
   workspaceEvent: (id: string) => `evt#${id}`,
+  /** One record per live server process that shares events: its address for wake-ups and its protocol version. */
+  workspacePeers: "workspace-peers",
+  workspacePeer: (hostId: string) => `peer#${hostId}`,
+  /** A process from before presence that another process saw writing events (written by the one that saw it). */
+  workspaceLegacyPeer: (hostId: string) => `legacy#${hostId}`,
   routine: (id: string) => `routine#${id}`,
   routineRuns: (routineId: string) => `routine#${routineId}`,
   routineRun: (id: string) => `run#${id}`,
@@ -280,7 +286,7 @@ export function computerIdForBot(botId: string): string {
   return `cmp_${botId}`;
 }
 
-const CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz";
+const CROCKFORD = ID_TIME_ALPHABET;
 let lastTime = 0;
 let lastRandom: number[] = [];
 
@@ -295,13 +301,7 @@ export function idTimePart(time: number): string {
   return timePart;
 }
 
-/** The epoch milliseconds encoded in an id made by `newId`. */
-export function idTime(id: string): number {
-  const timePart = id.slice(id.lastIndexOf("_") + 1, id.lastIndexOf("_") + 11);
-  let time = 0;
-  for (const char of timePart) time = time * 32 + CROCKFORD.indexOf(char);
-  return time;
-}
+export { idTime } from "./rules.ts";
 
 /**
  * A time-sortable id: `<prefix>_<10 chars of time><16 chars of randomness>`,

@@ -1,11 +1,7 @@
 import { CoordinatorError, type GuestProcess } from "@botyard/core";
+import { MAX_GUEST_STDIO_SESSIONS, STDIO_MAX_BUFFER_BYTES, STDIO_MAX_STDERR_BYTES } from "./guest-values.ts";
 
-/** Maximum queued bytes waiting for an initial stdout listener or pending write. */
-export const STDIO_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
-/** Maximum buffered/forwarded stderr bytes per stdio process to prevent OOM on noisy processes. */
-export const STDIO_MAX_STDERR_BYTES = 64 * 1024;
-/** Maximum concurrent stdio processes per guest VM. */
-export const MAX_GUEST_STDIO_SESSIONS = 16;
+export { MAX_GUEST_STDIO_SESSIONS, STDIO_MAX_BUFFER_BYTES, STDIO_MAX_STDERR_BYTES };
 /** Maximum single wire frame payload on the runner HTTP stdio stream (2 MiB). */
 export const STDIO_MAX_FRAME_BYTES = 2 * 1024 * 1024;
 

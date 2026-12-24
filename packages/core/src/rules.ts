@@ -10,6 +10,20 @@ export * from "./pricing.ts";
 export * from "./presets.ts";
 export * from "./usage.ts";
 
+/** How the web app shows clock times when a person has not chosen (see `TimeFormat`). */
+export const DEFAULT_TIME_FORMAT = "12h" as const;
+
+/** The alphabet of the time part of ids made by `newId` (keys.ts). */
+export const ID_TIME_ALPHABET = "0123456789abcdefghjkmnpqrstvwxyz";
+
+/** The epoch milliseconds encoded in an id made by `newId`. */
+export function idTime(id: string): number {
+  const timePart = id.slice(id.lastIndexOf("_") + 1, id.lastIndexOf("_") + 11);
+  let time = 0;
+  for (const char of timePart) time = time * 32 + ID_TIME_ALPHABET.indexOf(char);
+  return time;
+}
+
 /** Data disk size of a bot that has none set: bots saved before the setting existed, and new ones. */
 export const DEFAULT_COMPUTER_DISK_MIB = 2048;
 

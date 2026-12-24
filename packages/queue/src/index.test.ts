@@ -484,3 +484,57 @@ it("leaves no renewal timer when the worker stops while a failure handler is sti
   await Promise.all([draining, stopping]);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it("does not poll again right after a job when its poll found every due job", async () => {
+  vi.useFakeTimers();
+  const docs = new MemoryDocumentStore();
+  const queue = createJobQueue({ docs });
+  const remote = createJobQueue({ docs });
+  const polls = vi.spyOn(docs, "query");
+  const work = vi.fn(async () => {});
+  const worker = queue.process("q", work, { pollMs: 1000 });
+  try {
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(polls).toHaveBeenCalledTimes(1);
+    // Enqueued by another process, so nothing wakes this worker: its next poll finds the job.
+    await remote.enqueue("q", {});
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(work).toHaveBeenCalledTimes(1);
+    const after = polls.mock.calls.length;
+    // The job ran; the next poll waits for the poll interval instead of coming at once.
+    await vi.advanceTimersByTimeAsync(999);
+    expect(polls.mock.calls.length).toBe(after);
+  } finally { await worker.stop(); }
+});
+
+it("keeps polling at once while a backlog of due jobs exceeds the free slots", async () => {
+  vi.useFakeTimers();
+  const docs = new MemoryDocumentStore();
+  const queue = createJobQueue({ docs });
+  const remote = createJobQueue({ docs });
+  for (let i = 0; i < 30; i++) await remote.enqueue("q", {});
+  const done: number[] = [];
+  const worker = queue.process("q", async () => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    done.push(Date.now());
+  }, { pollMs: 1000, concurrency: 2 });
+  try {
+    await vi.advanceTimersByTimeAsync(1000 + 15 * 10 + 50);
+    // Two at a time, 10 ms each: no poll interval between batches.
+    expect(done).toHaveLength(30);
+  } finally { await worker.stop(); }
+});
+
+it("backs off to a minute when idle by default", async () => {
+  vi.useFakeTimers();
+  const docs = new MemoryDocumentStore();
+  const queue = createJobQueue({ docs });
+  const polls = vi.spyOn(docs, "query");
+  const worker = queue.process("q", async () => {}, { pollMs: 1000 });
+  try {
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    const before = polls.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(polls.mock.calls.length - before).toBe(10);
+  } finally { await worker.stop(); }
+});

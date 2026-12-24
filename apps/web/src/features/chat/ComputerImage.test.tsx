@@ -351,3 +351,17 @@ it("enlarges images in MediaViewer with single-layer scaling and a Download butt
   expect(enlargedImg.parentElement!.style.zoom).toBe("");
   expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
 });
+
+it("shows the loaded picture lazily decoded, at the size it will take, never taller than 320px", async () => {
+  const sized = toToolView({
+    type: "dynamic-tool", toolCallId: "call", toolName: "computer_show_image", state: "output-available",
+    input: { path: "plot.png" }, output: { imageId, alt: "Wide plot", width: 1280, height: 640 },
+  })!;
+  setFetch(async () => png());
+  renderWithProviders(<ToolCall view={sized} ctx={ctx} />);
+  const img = await screen.findByRole("img", { name: "Wide plot" });
+  expect(img.getAttribute("loading")).toBe("lazy");
+  expect(img.getAttribute("decoding")).toBe("async");
+  expect(img.getAttribute("width")).toBe("640");
+  expect(img.getAttribute("height")).toBe("320");
+});

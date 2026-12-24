@@ -45,7 +45,7 @@ const ACCESS_CACHE_MS = 5_000;
 const ACCESS_CACHE_SCOPES = 5_000;
 
 export interface SettingsOptions {
-  /** How often an open event stream re-checks that its session is still valid. */
+  /** How often a session with open event streams is re-checked (once for all its streams in this process). */
   sessionCheckMs?: number;
   pingMs?: number;
   /** A stream whose reader has fallen this many events behind is closed (the client reconnects and refetches). */
@@ -142,6 +142,22 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     const doc = await cache.get(`doc:${sk}`, "", () => ctx.docs.get<{ createdBy?: string }>(keys.workspace, sk));
     return Boolean(doc && mayManage(viewer, doc.data.createdBy));
   };
+  /**
+   * The chat module owns the read rule (owners, members, runs, bot-to-bot chats). Its reader reads the
+   * conversation once for every viewer; a service without one is asked once per viewer. Without the
+   * chat module, fall back to plain participation, the record read once for every viewer.
+   */
+  const conversationVisible = async (conversationId: string): Promise<boolean> => {
+    const scope = `conv:${conversationId}`;
+    const access = ctx.services.conversationAccess;
+    if (access?.readerFor) {
+      const reader = await cache.get(scope, "reader", () => access.readerFor!(conversationId));
+      return reader(viewer);
+    }
+    if (access) return cache.get(scope, viewerKey, () => access.visibleTo(viewer, conversationId));
+    const doc = await cache.get(scope, "record", () => ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversationId)));
+    return Boolean(doc && isParticipant(doc.data, viewer));
+  };
   return async (event) => {
     if (viewer.role !== "admin" && ADMIN_EVENT_TYPES.includes(event.type)) return false;
     if (event.type === "routine.changed" || event.type === "routine.run") return safely(() => ownedBy(keys.routine(event.routineId)));
@@ -150,12 +166,7 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     // Pending approval updates are strictly scoped to the authorized userIds AND live conversation visibility.
     if (event.type === "approval.changed") {
       if (!event.userIds.includes(viewer.userId)) return false;
-      return safely(() => cache.get(`conv:${event.conversationId}`, viewerKey, async () => {
-        const access = ctx.services.conversationAccess;
-        if (access) return access.visibleTo(viewer, event.conversationId);
-        const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(event.conversationId));
-        return Boolean(doc && isParticipant(doc.data, viewer));
-      }));
+      return safely(() => conversationVisible(event.conversationId));
     }
     // A Library is private to its owner, admins included.
     if (event.type === "library.changed") return event.ownerId === viewer.userId;
@@ -163,13 +174,7 @@ export function eventFilter(ctx: AppContext, viewer: Viewer): (event: WorkspaceE
     if (event.type === "memory.changed") return event.scope === "user" ? event.ownerId === viewer.userId : true;
     if (!CONVERSATION_EVENTS.has(event.type)) return true;
     const conversationId = (event as { conversationId: string }).conversationId;
-    return safely(() => cache.get(`conv:${conversationId}`, viewerKey, async () => {
-      // The chat module owns the read rule (owners, members, runs, bot-to-bot chats). Without it, fall back to plain participation.
-      const access = ctx.services.conversationAccess;
-      if (access) return access.visibleTo(viewer, conversationId);
-      const doc = await ctx.docs.get<Conversation>(keys.workspace, keys.conversation(conversationId));
-      return Boolean(doc && isParticipant(doc.data, viewer));
-    }));
+    return safely(() => conversationVisible(conversationId));
   };
 }
 
@@ -180,6 +185,27 @@ function forViewer(viewer: Viewer, event: WorkspaceEvent): WorkspaceEvent {
   }
   if (viewer.role === "admin" || event.type !== "computer.event") return event;
   return { ...event, event: forMemberComputerEvent(event.event) };
+}
+
+/** Which `forViewer` variant a viewer gets: viewers with the same shape get the same text. Keep in step with `forViewer`. */
+function shapeFor(viewer: Viewer, event: WorkspaceEvent): string {
+  if (event.type === "approval.changed") return `user:${viewer.userId}`;
+  return viewer.role === "admin" || event.type !== "computer.event" ? "" : "member";
+}
+
+/**
+ * Events as sent, once per shape, shared by every stream in the process. The bus hands the same
+ * event object to every listener, so it keys the cache and drops the text once the event is gone.
+ */
+const serialized = new WeakMap<WorkspaceEvent, Map<string, string>>();
+
+function serializeFor(viewer: Viewer, event: WorkspaceEvent): string {
+  let shapes = serialized.get(event);
+  if (!shapes) serialized.set(event, (shapes = new Map()));
+  const shape = shapeFor(viewer, event);
+  let text = shapes.get(shape);
+  if (text === undefined) shapes.set(shape, (text = JSON.stringify(forViewer(viewer, event))));
+  return text;
 }
 
 /** A positive whole number from the environment, or the fallback when unset. */
@@ -205,6 +231,53 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
     const maxTotalStreams = options.maxStreams ?? positiveInt(ctx.config.env, "BOTYARD_MAX_SSE_STREAMS", 256);
     /** Open event streams by session, oldest first: each entry closes its stream. */
     const streams = new Map<string, Set<() => void>>();
+    /**
+     * Sessions with open streams in this process, each checked once per sessionCheckMs for all its
+     * streams together, so a session in many tabs costs one store read per interval. A session ended
+     * in this process is announced by `onSessionEnded` at once; this check notices one ended in
+     * another process (or expired) within sessionCheckMs plus one read.
+     */
+    const sessionChecks = new Map<string, { streams: Set<(outcome: "signed-out" | "unknown") => void>; timer: ReturnType<typeof setInterval> }>();
+    const checkSession = (sessionId: string, ended: (outcome: "signed-out" | "unknown") => void): (() => void) => {
+      let watch = sessionChecks.get(sessionId);
+      if (!watch) {
+        let checking = false;
+        const created = {
+          streams: new Set<(outcome: "signed-out" | "unknown") => void>(),
+          timer: setInterval(() => {
+            // One check at a time: a slow store does not pile up reads.
+            if (checking) return;
+            checking = true;
+            void Promise.resolve()
+              .then(() => ctx.services.auth?.isSessionActive(sessionId))
+              .then(
+                (active) => {
+                  if (!active) for (const end of [...created.streams]) end("signed-out");
+                },
+                (error: unknown) => {
+                  // Not a sign-out: the session may well be valid. Ending the streams makes the clients reconnect, which checks it again.
+                  ctx.log("events", "Could not check whether a session is still active; its live events streams were closed.", { error: String(error) });
+                  for (const end of [...created.streams]) end("unknown");
+                },
+              )
+              .finally(() => {
+                checking = false;
+              });
+          }, sessionCheckMs),
+        };
+        // Open streams must not keep the process alive on their own.
+        created.timer.unref?.();
+        sessionChecks.set(sessionId, (watch = created));
+      }
+      const current = watch;
+      current.streams.add(ended);
+      return () => {
+        current.streams.delete(ended);
+        if (current.streams.size) return;
+        clearInterval(current.timer);
+        if (sessionChecks.get(sessionId) === current) sessionChecks.delete(sessionId);
+      };
+    };
     /** Every open event stream in this process: `drop` ends it, `done` settles once it has cleaned up. */
     const live = new Set<{ drop: () => void; done: Promise<void> }>();
     // Subscribe the cache's invalidation before any stream subscribes.
@@ -473,71 +546,68 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
               resolve();
             };
           });
-        // Events are checked one at a time so they reach the client in the order they happened.
-        let queue = Promise.resolve();
-        let pending = 0;
+        // Events wait here and are checked and written one at a time, so they reach the client in the
+        // order they happened. A reader that stops reading lets this fill up: at maxPending events the
+        // stream is dropped, and the client reconnects and refetches.
+        const backlog: WorkspaceEvent[] = [];
+        let draining = false;
+        let drained = Promise.resolve();
+        const drain = async () => {
+          try {
+            while (open && backlog.length) {
+              const event = backlog[0]!;
+              if ((await allowed(event)) && open) await stream.writeSSE({ data: serializeFor(viewer, event) }).catch(close);
+              backlog.shift();
+            }
+          } finally {
+            draining = false;
+          }
+        };
         let signedOut = false;
         let unsubscribe: (() => void) | undefined;
         let stopWatching: (() => void) | undefined;
+        let stopChecking: (() => void) | undefined;
         try {
           unsubscribe = ctx.events.subscribe((event) => {
             if (!open) return;
-            // A reader that stopped reading would keep every later event here.
-            if (pending >= maxPending) return drop();
-            pending++;
-            queue = queue.then(async () => {
-              try {
-                if (!open || !(await allowed(event))) return;
-                await stream.writeSSE({ data: JSON.stringify(forViewer(viewer, event)) }).catch(close);
-              } finally {
-                pending--;
-              }
+            if (backlog.length >= maxPending) return drop();
+            backlog.push(event);
+            if (draining) return;
+            draining = true;
+            drained = drain().catch((error: unknown) => {
+              ctx.log("events", "Could not send a live event; the live events stream was closed.", { error: String(error) });
+              drop();
             });
           });
-          stopWatching = sessionId
-            ? ctx.services.auth?.onSessionEnded((ended) => {
-                if (ended !== sessionId) return;
-                signedOut = true;
-                close();
-              })
-            : undefined;
+          if (sessionId) {
+            const ended = (outcome: "signed-out" | "unknown") => {
+              if (outcome === "signed-out") signedOut = true;
+              close();
+            };
+            stopWatching = ctx.services.auth?.onSessionEnded((id) => {
+              if (id === sessionId) ended("signed-out");
+            });
+            stopChecking = checkSession(sessionId, ended);
+          }
           stream.onAbort(close);
           // Shutdown may have begun between the request check and here.
           if (ctx.isClosing()) close();
           await stream.writeSSE({ event: "ready", data: "{}" });
-          let sincePing = 0;
           while (open) {
-            await sleep(Math.min(sessionCheckMs, pingMs));
+            await sleep(pingMs);
             if (!open) break;
-            if (sessionId) {
-              let active: boolean | undefined;
-              try {
-                active = await ctx.services.auth?.isSessionActive(sessionId);
-              } catch (error) {
-                // Not a sign-out: the session may well be valid. Ending the stream makes the client reconnect, which checks it again.
-                ctx.log("events", "Could not check whether a session is still active; the live events stream was closed.", { error: String(error) });
-                break;
-              }
-              if (!active) {
-                signedOut = true;
-                break;
-              }
-            }
-            sincePing += Math.min(sessionCheckMs, pingMs);
-            if (sincePing >= pingMs) {
-              sincePing = 0;
-              await stream.writeSSE({ event: "ping", data: "{}" }).catch(close);
-            }
+            await stream.writeSSE({ event: "ping", data: "{}" }).catch(close);
           }
         } finally {
           open = false;
           unsubscribe?.();
           stopWatching?.();
+          stopChecking?.();
           if (sessionId && mine) {
             mine.delete(drop);
             if (!mine.size && streams.get(sessionId) === mine) streams.delete(sessionId);
           }
-          await queue.catch(() => undefined);
+          await drained;
           // Tells the client to sign in again instead of reconnecting in a loop.
           if (signedOut) await stream.writeSSE({ event: "signed-out", data: "{}" }).catch(() => undefined);
           live.delete(entry);

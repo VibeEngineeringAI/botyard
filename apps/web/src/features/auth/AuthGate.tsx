@@ -92,9 +92,8 @@ function AuthGate({ children }: { children: ReactNode }) {
     // subscription in this browser. Nothing to report if it can't be dropped: turning push on replaces it anyway.
     if (userId) void releaseForeignPush({ server: getApiBaseUrl(), userId }).catch(() => undefined);
   }, [userId]);
-  const href = useRouterState({ select: (s) => s.location.href });
   if (me.data) return <ViewerProvider user={me.data}>{children}</ViewerProvider>;
-  if (me.error instanceof ApiError && me.error.isUnauthorized) return <Navigate to="/sign-in" search={{ redirect: href }} replace />;
+  if (me.error instanceof ApiError && me.error.isUnauthorized) return <SignInRedirect />;
   if (me.error) {
     return (
       <AuthLayout title="Botyard" footer={<ServerAddress />}>
@@ -107,4 +106,10 @@ function AuthGate({ children }: { children: ReactNode }) {
       <ListSkeleton rows={2} label="Loading Botyard" />
     </div>
   );
+}
+
+/** Only this needs the address (to come back to it after signing in), so only it re-renders when it changes. */
+function SignInRedirect() {
+  const href = useRouterState({ select: (s) => s.location.href });
+  return <Navigate to="/sign-in" search={{ redirect: href }} replace />;
 }

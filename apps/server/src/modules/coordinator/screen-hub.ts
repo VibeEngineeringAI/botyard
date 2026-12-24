@@ -61,8 +61,16 @@ function withoutPrivatePage(session: ScreenSession): ScreenSession {
   return safe;
 }
 
-/** Encodes one ScreenFrame record: u32BE headerLen | JSON header | u32BE jpegLen | jpeg bytes. */
+/** Encoded bytes per frame object: the hub hands one frame object to every viewer, so it is encoded once. */
+const encodedFrames = new WeakMap<ScreenFrame, Uint8Array>();
+
+/**
+ * Encodes one ScreenFrame record: u32BE headerLen | JSON header | u32BE jpegLen | jpeg bytes.
+ * Frames are treated as immutable once sent, and the returned bytes must not be modified.
+ */
 export function encodeScreenFrame(frame: ScreenFrame): Uint8Array {
+  const cached = encodedFrames.get(frame);
+  if (cached) return cached;
   const headerObj: Record<string, unknown> = {
     seq: frame.seq,
     w: frame.w,
@@ -83,15 +91,78 @@ export function encodeScreenFrame(frame: ScreenFrame): Uint8Array {
   out.set(headerBytes, 4);
   view.setUint32(4 + headerBytes.byteLength, jpeg.byteLength, false);
   if (jpeg.byteLength > 0) out.set(jpeg, 8 + headerBytes.byteLength);
+  encodedFrames.set(frame, out);
   return out;
+}
+
+const MAX_FRAME_HEADER_BYTES = 64 * 1024;
+const MAX_FRAME_JPEG_BYTES = 8 * 1024 * 1024;
+const INITIAL_DECODE_BUFFER_BYTES = 64 * 1024;
+const MAX_IDLE_DECODE_BUFFER_BYTES = 256 * 1024;
+
+/**
+ * Incremental decoder for encoded ScreenFrame records. Input accumulates in one growable buffer with read and
+ * write offsets (capacity doubles; unread bytes move to the front only when space runs out), so decoding is
+ * linear in the stream length however the bytes are chunked.
+ */
+export class ScreenFrameDecoder {
+  private buf = new Uint8Array(INITIAL_DECODE_BUFFER_BYTES);
+  private readOffset = 0;
+  private writeOffset = 0;
+
+  push(chunk: Uint8Array): void {
+    const len = chunk.byteLength;
+    if (len === 0) return;
+    if (this.writeOffset + len > this.buf.byteLength) {
+      const unread = this.writeOffset - this.readOffset;
+      const needed = unread + len;
+      if (needed <= this.buf.byteLength) {
+        this.buf.copyWithin(0, this.readOffset, this.writeOffset);
+      } else {
+        let capacity = this.buf.byteLength * 2;
+        while (capacity < needed) capacity *= 2;
+        const next = new Uint8Array(capacity);
+        next.set(this.buf.subarray(this.readOffset, this.writeOffset), 0);
+        this.buf = next;
+      }
+      this.readOffset = 0;
+      this.writeOffset = unread;
+    }
+    this.buf.set(chunk, this.writeOffset);
+    this.writeOffset += len;
+  }
+
+  /** The next complete frame, or undefined until more bytes arrive. Throws on a record over the size limits. */
+  next(): ScreenFrame | undefined {
+    const available = this.writeOffset - this.readOffset;
+    if (available < 4) return undefined;
+    const view = new DataView(this.buf.buffer, this.buf.byteOffset, this.buf.byteLength);
+    const headerLen = view.getUint32(this.readOffset, false);
+    if (headerLen > MAX_FRAME_HEADER_BYTES) throw new Error("Frame header too large.");
+    if (available < 8 + headerLen) return undefined;
+    const jpegLen = view.getUint32(this.readOffset + 4 + headerLen, false);
+    if (jpegLen > MAX_FRAME_JPEG_BYTES) throw new Error("Frame payload too large.");
+    const total = 8 + headerLen + jpegLen;
+    if (available < total) return undefined;
+    const start = this.readOffset;
+    const headerJson = Buffer.from(this.buf.buffer, this.buf.byteOffset + start + 4, headerLen).toString("utf8");
+    // Copied out: the buffer is reused for later input.
+    const jpeg = jpegLen > 0 ? this.buf.slice(start + 8 + headerLen, start + total) : undefined;
+    this.readOffset += total;
+    if (this.readOffset === this.writeOffset) {
+      this.readOffset = 0;
+      this.writeOffset = 0;
+      if (this.buf.byteLength > MAX_IDLE_DECODE_BUFFER_BYTES) this.buf = new Uint8Array(INITIAL_DECODE_BUFFER_BYTES);
+    }
+    const header = JSON.parse(headerJson) as Omit<ScreenFrame, "jpeg">;
+    return { ...header, ...(jpeg ? { jpeg } : {}) };
+  }
 }
 
 /** Decodes a stream of encoded binary ScreenFrame records (used by RemoteGuest and tests). */
 export function decodeScreenFrames(source: ReadableStream<Uint8Array>, signal?: AbortSignal): ReadableStream<ScreenFrame> {
-  let buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
+  const decoder = new ScreenFrameDecoder();
   const reader = source.getReader();
-  const MAX_HEADER = 64 * 1024;
-  const MAX_JPEG = 8 * 1024 * 1024;
   const onAbort = () => {
     void reader.cancel().catch(() => {});
   };
@@ -105,33 +176,18 @@ export function decodeScreenFrames(source: ReadableStream<Uint8Array>, signal?: 
   return new ReadableStream<ScreenFrame>({
     async pull(controller) {
       for (;;) {
-        if (buf.byteLength >= 4) {
-          const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-          const headerLen = view.getUint32(0, false);
-          if (headerLen > MAX_HEADER) {
-            cleanup();
-            controller.error(new Error("Frame header too large."));
-            await reader.cancel().catch(() => {});
-            return;
-          }
-          if (buf.byteLength >= 8 + headerLen) {
-            const jpegLen = view.getUint32(4 + headerLen, false);
-            if (jpegLen > MAX_JPEG) {
-              cleanup();
-              controller.error(new Error("Frame payload too large."));
-              await reader.cancel().catch(() => {});
-              return;
-            }
-            const total = 8 + headerLen + jpegLen;
-            if (buf.byteLength >= total) {
-              const headerJson = Buffer.from(buf.buffer, buf.byteOffset + 4, headerLen).toString("utf8");
-              const jpeg = jpegLen > 0 ? buf.slice(8 + headerLen, total) : undefined;
-              buf = total >= buf.byteLength ? new Uint8Array(0) : buf.slice(total);
-              const header = JSON.parse(headerJson) as Omit<ScreenFrame, "jpeg">;
-              controller.enqueue({ ...header, ...(jpeg ? { jpeg } : {}) });
-              return;
-            }
-          }
+        let frame: ScreenFrame | undefined;
+        try {
+          frame = decoder.next();
+        } catch (error) {
+          cleanup();
+          controller.error(error);
+          await reader.cancel().catch(() => {});
+          return;
+        }
+        if (frame) {
+          controller.enqueue(frame);
+          return;
         }
         const { done, value } = await reader.read();
         if (done) {
@@ -139,12 +195,7 @@ export function decodeScreenFrames(source: ReadableStream<Uint8Array>, signal?: 
           controller.close();
           return;
         }
-        if (value && value.byteLength > 0) {
-          const merged = new Uint8Array(buf.byteLength + value.byteLength);
-          merged.set(buf, 0);
-          merged.set(value, buf.byteLength);
-          buf = merged;
-        }
+        if (value) decoder.push(value);
       }
     },
     async cancel(reason) {
@@ -893,6 +944,9 @@ export class ScreenHub implements ScreenService {
       }
       if (error instanceof BrowserDriverError && (error.code === "stale_fence" || error.code === "lifecycle_fenced")) {
         throw new HttpError(409, "stale_epoch", error.message);
+      }
+      if (error instanceof BrowserDriverError && error.code === "input_timeout") {
+        throw new HttpError(504, "input_timeout", error.message);
       }
       throw error;
     }

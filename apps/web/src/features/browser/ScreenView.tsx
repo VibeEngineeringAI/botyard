@@ -45,7 +45,12 @@ export interface ScreenViewProps {
   onExpandedConsumed?: () => void;
   /** Incrementing this counter requests fullscreen expansion (e.g. mobile TakeoverCard or header chip tap). */
   expandRequestId?: number;
+  /** A group chat: giving control back shares less, and everyone in the group sees it. */
+  groupChat?: boolean;
 }
+
+/** How long a batch of input may wait for the server before the status line says so. */
+const SLOW_INPUT_MS = 800;
 
 type StreamState = "idle" | "connecting" | "live" | "off" | "private" | "reconnecting" | "error";
 type StreamGate = "connect" | "booting" | "off";
@@ -146,6 +151,43 @@ function createTouchState(): TouchGestureState {
   };
 }
 
+type ControlStatus = { tone: "ready" | "busy" | "neutral"; text: string };
+
+/** The one line under the address that says who has the browser and whether your input will reach it. */
+function controlStatusLine(s: {
+  botName: string;
+  isController: boolean;
+  otherControllerName: string | null;
+  mode: ScreenSession["mode"] | undefined;
+  streamState: StreamState;
+  wakeRevalidating: boolean;
+  originConfirmNeeded: boolean;
+  handbackOpen: boolean;
+  navPending: boolean;
+  textSending: boolean;
+  inputSlow: boolean;
+}): ControlStatus | null {
+  if (!s.isController) {
+    if (s.otherControllerName) return { tone: "neutral", text: `${s.otherControllerName} has control.` };
+    if (s.mode === "returning-to-bot") return { tone: "neutral", text: `Giving control back to ${s.botName}…` };
+    if (s.mode === "bot-active") return { tone: "neutral", text: `${s.botName} is using the browser.` };
+    return null;
+  }
+  if (s.streamState === "connecting") return { tone: "busy", text: "Connecting. Input starts once the picture appears." };
+  if (s.streamState === "reconnecting") {
+    // The server hands control back after a minute with neither a stream nor a heartbeat from you.
+    return { tone: "busy", text: `Connection lost. Input is paused until the picture is back. If it stays down, control may go back to ${s.botName}.` };
+  }
+  if (s.streamState !== "live") return { tone: "busy", text: "The browser isn't available, so input is paused." };
+  if (s.wakeRevalidating) return { tone: "busy", text: "Checking you still have control…" };
+  if (s.originConfirmNeeded) return { tone: "busy", text: "Input is paused until you confirm the new address." };
+  if (s.handbackOpen) return { tone: "neutral", text: "Input is paused while you review what will be shared." };
+  if (s.navPending) return { tone: "busy", text: "Waiting for the page to load…" };
+  if (s.textSending) return { tone: "busy", text: "Sending text…" };
+  if (s.inputSlow) return { tone: "busy", text: "Slow connection: your last input has not reached the browser yet." };
+  return { tone: "ready", text: "You have control. Input is ready." };
+}
+
 export function ScreenView({
   conversationId,
   botId,
@@ -157,6 +199,7 @@ export function ScreenView({
   defaultExpanded = false,
   onExpandedConsumed,
   expandRequestId,
+  groupChat = false,
 }: ScreenViewProps) {
   const { user } = useViewer();
   const toast = useToast();
@@ -201,6 +244,8 @@ export function ScreenView({
   const fallbackUrlRef = useRef<string | null>(null);
   const decodingRef = useRef(false);
   const pendingJpegRef = useRef<Uint8Array | null>(null);
+  /** Frames that arrived while a picture was being drawn, in order; their metadata waits for it. */
+  const pendingMetaRef = useRef<DecodedScreenFrame[]>([]);
   const inputInFlightRef = useRef(false);
   const mountedRef = useRef(true);
   const inputChainRef = useRef<Promise<void>>(Promise.resolve());
@@ -245,12 +290,23 @@ export function ScreenView({
   const [continueBot, setContinueBot] = useState(true);
   const [lastDisclosure, setLastDisclosure] = useState<HandbackDisclosureView | null>(null);
   const [controlLostNotice, setControlLostNotice] = useState<string | null>(null);
-  const [zoom, setZoom] = useState<ZoomTransform>(IDENTITY_TRANSFORM);
+  const [zoom, setZoomState] = useState<ZoomTransform>(IDENTITY_TRANSFORM);
+  /**
+   * The transform as it is now. A pinch or pan moves it on every pointer move and draws it straight
+   * onto the stage once per frame (`previewZoom`); React's `zoom` (the % label, the buttons) catches
+   * up when the fingers lift (`commitZoom`), so a gesture does not re-render the whole view per move.
+   */
   const zoomRef = useRef<ZoomTransform>(IDENTITY_TRANSFORM);
-  zoomRef.current = zoom;
+  const zoomFrame = useRef<number | undefined>(undefined);
+  const setZoom = useCallback((next: ZoomTransform | ((cur: ZoomTransform) => ZoomTransform)) => {
+    const value = typeof next === "function" ? next(zoomRef.current) : next;
+    if (zoomFrame.current !== undefined) cancelAnimationFrame(zoomFrame.current);
+    zoomFrame.current = undefined;
+    zoomRef.current = value;
+    setZoomState(value);
+  }, []);
   const [tapRipple, setTapRipple] = useState<{ x: number; y: number; right?: boolean; id: number } | null>(null);
   const [touchMode, setTouchMode] = useState<TouchControlMode>("direct");
-  const [cursorPos, setCursorPos] = useState<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
   const [dragMode, setDragMode] = useState(false);
   const [rightClickNext, setRightClickNext] = useState(false);
   const [typeBarOpen, setTypeBarOpen] = useState(false);
@@ -261,6 +317,10 @@ export function ScreenView({
   const [navPending, setNavPending] = useState(false);
   const navPendingRef = useRef(false);
   navPendingRef.current = navPending;
+  /** Paste or typed text is on its way and the server has not accepted it yet. */
+  const [textSending, setTextSending] = useState(false);
+  /** A batch of pointer or key input has waited longer than `SLOW_INPUT_MS` for the server. */
+  const [inputSlow, setInputSlow] = useState(false);
 
   const isController = Boolean(session?.mode === "human-control" && session.controller?.userId === user.id);
   const otherController = session?.mode === "human-control" && session.controller && session.controller.userId !== user.id
@@ -272,8 +332,13 @@ export function ScreenView({
   isControllerRef.current = isController;
   const touchModeRef = useRef<TouchControlMode>(touchMode);
   touchModeRef.current = touchMode;
-  const cursorPosRef = useRef<{ x: number; y: number }>(cursorPos);
-  cursorPosRef.current = cursorPos;
+  /**
+   * Where the remote pointer is. Only Trackpad mode draws it, and it moves with every pointer move:
+   * it is drawn straight onto its element once per frame rather than through a re-render.
+   */
+  const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const cursorRef = useRef<HTMLSpanElement>(null);
+  const cursorFrame = useRef<number | undefined>(undefined);
   const dragModeRef = useRef(dragMode);
   dragModeRef.current = dragMode;
   const rightClickNextRef = useRef(rightClickNext);
@@ -400,17 +465,20 @@ export function ScreenView({
     setFallbackUrl(next);
   }, []);
 
-  const renderFrame = useCallback((frame: DecodedScreenFrame) => {
-    if (
+  /** Applies the address, title, tab and size that frames carry, oldest first. */
+  const applyFrameMeta = useCallback((frames: DecodedScreenFrame[]) => {
+    const withMeta = frames.filter((frame) =>
       frame.url !== undefined
       || frame.title !== undefined
       || frame.origin !== undefined
       || frame.targetId !== undefined
-      || (frame.w > 0 && frame.h > 0)
-    ) {
-      setLiveMeta((prev) => {
+      || (frame.w > 0 && frame.h > 0));
+    if (withMeta.length === 0) return;
+    setLiveMeta((start) => {
+      let prev = start;
+      for (const frame of withMeta) {
         const originChanged = frame.origin !== undefined && frame.origin !== prev.origin;
-        return {
+        prev = {
           w: frame.w || prev.w,
           h: frame.h || prev.h,
           url: frame.url ?? prev.url,
@@ -419,62 +487,84 @@ export function ScreenView({
           // Keep targetId paired with its origin: if origin changed without a new targetId, clear stale targetId.
           targetId: frame.targetId !== undefined ? frame.targetId : (originChanged ? undefined : prev.targetId),
         };
-      });
-    }
-    if (!frame.jpeg || frame.jpeg.byteLength === 0) return;
+      }
+      // Every video frame carries these; the same values must not re-render the whole view.
+      const same = prev.w === start.w && prev.h === start.h && prev.url === start.url && prev.origin === start.origin
+        && prev.title === start.title && prev.targetId === start.targetId;
+      return same ? start : prev;
+    });
+  }, []);
+
+  const renderFrame = useCallback((frame: DecodedScreenFrame) => {
+    const hasJpeg = Boolean(frame.jpeg && frame.jpeg.byteLength > 0);
     const canvas = canvasRef.current;
-    if (canvas && typeof createImageBitmap === "function") {
+    if (!hasJpeg || !canvas || typeof createImageBitmap !== "function") {
       if (decodingRef.current) {
-        // Keep the newest frame instead of discarding it so the final rendered destination frame is never lost.
-        pendingJpegRef.current = frame.jpeg;
+        // A picture is still being drawn: the address must not move ahead of it.
+        pendingMetaRef.current.push(frame);
         return;
       }
-      const decodeAndDraw = (jpegBytes: Uint8Array) => {
-        decodingRef.current = true;
-        const blobBytes = new Uint8Array(jpegBytes.byteLength);
-        blobBytes.set(jpegBytes);
-        const blob = new Blob([blobBytes], { type: "image/jpeg" });
-        void createImageBitmap(blob).then((bitmap) => {
-          if (!mountedRef.current) {
-            bitmap.close();
-            return;
-          }
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
-            if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-              canvas.width = bitmap.width;
-              canvas.height = bitmap.height;
-            }
-            ctx.drawImage(bitmap, 0, 0);
-          }
-          bitmap.close();
-          if (fallbackUrlRef.current) updateFallbackUrl(null);
-        }).catch(() => {
-          if (!mountedRef.current) return;
-          updateFallbackUrl(URL.createObjectURL(blob));
-        }).finally(() => {
-          const nextJpeg = pendingJpegRef.current;
-          pendingJpegRef.current = null;
-          if (nextJpeg && mountedRef.current) {
-            decodeAndDraw(nextJpeg);
-          } else {
-            decodingRef.current = false;
-          }
-        });
-      };
-      decodeAndDraw(frame.jpeg);
-    } else {
-      const blobBytes = new Uint8Array(frame.jpeg.byteLength);
-      blobBytes.set(frame.jpeg);
-      const blob = new Blob([blobBytes], { type: "image/jpeg" });
-      updateFallbackUrl(URL.createObjectURL(blob));
+      applyFrameMeta([frame]);
+      if (hasJpeg) {
+        const blob = new Blob([frame.jpeg as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
+        updateFallbackUrl(URL.createObjectURL(blob));
+      }
+      return;
     }
-  }, [updateFallbackUrl]);
+    if (decodingRef.current) {
+      // Keep the newest frame instead of discarding it so the final rendered destination frame is never lost.
+      pendingJpegRef.current = frame.jpeg!;
+      pendingMetaRef.current.push(frame);
+      return;
+    }
+    // The address, title and tab shown with the stage change only once the frame that carries
+    // them is on screen, so the header never names a page the picture does not show yet.
+    const decodeAndDraw = (jpegBytes: Uint8Array, meta: DecodedScreenFrame[]) => {
+      decodingRef.current = true;
+      // The parser slices each frame into a buffer of its own, and Blob copies what it is given.
+      const blob = new Blob([jpegBytes as Uint8Array<ArrayBuffer>], { type: "image/jpeg" });
+      void createImageBitmap(blob).then((bitmap) => {
+        if (!mountedRef.current) {
+          bitmap.close();
+          return;
+        }
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          ctx.drawImage(bitmap, 0, 0);
+        }
+        bitmap.close();
+        if (fallbackUrlRef.current) updateFallbackUrl(null);
+      }).catch(() => {
+        if (!mountedRef.current) return;
+        updateFallbackUrl(URL.createObjectURL(blob));
+      }).finally(() => {
+        if (!mountedRef.current) return;
+        applyFrameMeta(meta);
+        const nextJpeg = pendingJpegRef.current;
+        const queued = pendingMetaRef.current;
+        pendingJpegRef.current = null;
+        pendingMetaRef.current = [];
+        if (nextJpeg) {
+          decodeAndDraw(nextJpeg, queued);
+        } else {
+          decodingRef.current = false;
+          applyFrameMeta(queued);
+        }
+      });
+    };
+    decodeAndDraw(frame.jpeg!, [frame]);
+  }, [applyFrameMeta, updateFallbackUrl]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (cursorFrame.current !== undefined) cancelAnimationFrame(cursorFrame.current);
+      if (zoomFrame.current !== undefined) cancelAnimationFrame(zoomFrame.current);
       clearTimeout(rippleTimerRef.current);
       clearTimeout(touchGestureRef.current.longPressTimer);
       if (fallbackUrlRef.current) {
@@ -773,6 +863,13 @@ export function ScreenView({
       const batchGen = inputGenRef.current;
       const batchEvents = events;
       inputInFlightRef.current = true;
+      // Set only when the batch is late, so batches every 40 ms during a drag cause no re-render.
+      let shownSlow = false;
+      const slowTimer = setTimeout(() => {
+        if (!mountedRef.current) return;
+        shownSlow = true;
+        setInputSlow(true);
+      }, SLOW_INPUT_MS);
       inputChainRef.current = inputChainRef.current
         .catch(() => {})
         .then(async () => {
@@ -801,6 +898,8 @@ export function ScreenView({
         })
         .finally(() => {
           inputInFlightRef.current = false;
+          clearTimeout(slowTimer);
+          if (shownSlow && mountedRef.current) setInputSlow(false);
           if (mountedRef.current && batcherRef.current === batcher && batcher.hasPending()) {
             batcher.flush();
           }
@@ -824,9 +923,50 @@ export function ScreenView({
     batcherRef.current?.clear();
   }, [session?.epoch]);
 
-  const inputActive = isController && !originConfirmNeeded && !handbackOpen && !wakeRevalidating && !navPending;
+  // Input follows the picture: while the stream is down the screen may be out of date, so a click
+  // could land on something that has already moved.
+  const streamLive = streamState === "live";
+  useEffect(() => {
+    if (streamLive) return;
+    inputGenRef.current++;
+    batcherRef.current?.clear();
+  }, [streamLive]);
+
+  const inputActive = isController && streamLive && !originConfirmNeeded && !handbackOpen && !wakeRevalidating && !navPending;
   const inputActiveRef = useRef(inputActive);
   inputActiveRef.current = inputActive;
+
+  /** Moves the remote pointer; in Trackpad mode, where it is drawn, its element follows on the next frame. */
+  const moveCursor = (p: { x: number; y: number }) => {
+    cursorPosRef.current = p;
+    if (touchModeRef.current !== "trackpad" || cursorFrame.current !== undefined) return;
+    cursorFrame.current = requestAnimationFrame(() => {
+      cursorFrame.current = undefined;
+      const el = cursorRef.current;
+      if (!el) return;
+      el.style.left = `${cursorPosRef.current.x * 100}%`;
+      el.style.top = `${cursorPosRef.current.y * 100}%`;
+    });
+  };
+
+  /** Draws a transform a gesture is still changing straight onto the stage, once per frame. */
+  const previewZoom = (next: ZoomTransform) => {
+    zoomRef.current = next;
+    if (zoomFrame.current !== undefined) return;
+    zoomFrame.current = requestAnimationFrame(() => {
+      zoomFrame.current = undefined;
+      const stage = stageRef.current;
+      if (!stage) return;
+      const z = zoomRef.current;
+      // As the render below writes it.
+      stage.style.transform = z.scale > 1.01 ? `translate(${z.tx}px, ${z.ty}px) scale(${z.scale})` : "";
+    });
+  };
+
+  /** Hands the transform a gesture left behind to React, for the zoom level and its buttons. */
+  const commitZoom = () => {
+    if (zoomRef.current !== zoom) setZoom(zoomRef.current);
+  };
 
   const sendInput = useCallback((ev: BrowserInputEvent) => {
     if (!inputActiveRef.current) return;
@@ -834,26 +974,22 @@ export function ScreenView({
   }, []);
 
   /**
-   * Sends Back / Forward / Reload in its own unbatched request and pauses subsequent input until
-   * the browser commits the navigation and verifies the destination origin.
+   * Sends events in their own unbatched request, after any input already queued, and resolves
+   * `true` only once the server has accepted them. Resolves `false` (after telling the user) when
+   * the request failed, and `false` silently when control changed before it could be sent.
    */
-  const sendNavigation = useCallback((action: "back" | "forward" | "reload") => {
-    if (!inputActiveRef.current || navPendingRef.current) return;
+  const sendNow = useCallback((events: BrowserInputEvent[]): Promise<boolean> => {
     batcherRef.current?.flush();
-    navPendingRef.current = true;
-    setNavPending(true);
-    const navEpoch = epochRef.current;
-    const navGen = inputGenRef.current;
-    inputChainRef.current = inputChainRef.current
+    const sendEpoch = epochRef.current;
+    const sendGen = inputGenRef.current;
+    let accepted = false;
+    const run = inputChainRef.current
       .catch(() => {})
       .then(async () => {
+        if (!mountedRef.current || epochRef.current !== sendEpoch || inputGenRef.current !== sendGen) return;
         try {
-          if (!mountedRef.current || epochRef.current !== navEpoch || inputGenRef.current !== navGen) return;
-          await browserApi.sendInput(conversationId, {
-            epoch: navEpoch,
-            events: [{ t: "nav", action }],
-            ...(botId ? { botId } : {}),
-          });
+          await browserApi.sendInput(conversationId, { epoch: sendEpoch, events, ...(botId ? { botId } : {}) });
+          accepted = true;
         } catch (err) {
           if (!mountedRef.current) return;
           const msg = errorMessage(err);
@@ -870,12 +1006,25 @@ export function ScreenView({
           }
           toast.error(msg);
           refreshSession();
-        } finally {
-          navPendingRef.current = false;
-          if (mountedRef.current) setNavPending(false);
         }
       });
+    inputChainRef.current = run;
+    return run.then(() => accepted);
   }, [botId, conversationId, refreshSession, toast]);
+
+  /**
+   * Sends Back / Forward / Reload in its own unbatched request and pauses subsequent input until
+   * the browser commits the navigation and verifies the destination origin.
+   */
+  const sendNavigation = useCallback((action: "back" | "forward" | "reload") => {
+    if (!inputActiveRef.current || navPendingRef.current) return;
+    navPendingRef.current = true;
+    setNavPending(true);
+    void sendNow([{ t: "nav", action }]).finally(() => {
+      navPendingRef.current = false;
+      if (mountedRef.current) setNavPending(false);
+    });
+  }, [sendNow]);
 
   // Cancel any in-flight touch gesture or held button on control transitions, mode switches, or window blur.
   const releaseStuckInputs = useCallback(() => {
@@ -1051,36 +1200,46 @@ export function ScreenView({
 
   const handlePasteButton = async () => {
     if (!inputActive) return;
+    let text = "";
     try {
       if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          for (const chunk of chunkText(text, 2000)) {
-            sendInput({ t: "text", s: chunk });
-          }
-          toast.success("Pasted into browser.");
-          return;
-        }
+        text = await navigator.clipboard.readText();
       }
     } catch {
       // Clipboard API denied or unavailable in WebView — fall back to the visible Type & Paste bar.
     }
-    setTypeBarOpen(true);
-    requestAnimationFrame(() => typeInputRef.current?.focus());
+    if (!text) {
+      setTypeBarOpen(true);
+      requestAnimationFrame(() => typeInputRef.current?.focus());
+      return;
+    }
+    // Reading the clipboard can take a permission prompt: control may have changed meanwhile.
+    if (!inputActiveRef.current) return;
+    setTextSending(true);
+    try {
+      if (await sendNow(chunkText(text, 2000).map((s) => ({ t: "text", s })))) toast.success("Pasted into browser.");
+    } finally {
+      if (mountedRef.current) setTextSending(false);
+    }
   };
 
-  const handleSendTypedText = (withEnter: boolean) => {
-    if (!inputActive) return;
+  const handleSendTypedText = async (withEnter: boolean) => {
+    if (!inputActive || textSending) return;
     const val = typeText;
-    if (val) {
-      for (const chunk of chunkText(val, 2000)) {
-        sendInput({ t: "text", s: chunk });
-      }
-      setTypeText("");
-    }
+    const events: BrowserInputEvent[] = val ? chunkText(val, 2000).map((s) => ({ t: "text", s })) : [];
     if (withEnter) {
-      sendInput({ t: "key", code: "Enter", key: "Enter", down: true, mods: 0 });
-      sendInput({ t: "key", code: "Enter", key: "Enter", down: false, mods: 0 });
+      events.push(
+        { t: "key", code: "Enter", key: "Enter", down: true, mods: 0 },
+        { t: "key", code: "Enter", key: "Enter", down: false, mods: 0 },
+      );
+    }
+    if (events.length === 0) return;
+    setTextSending(true);
+    try {
+      // Kept in the box until the browser has it, so a failed send can be retried.
+      if (await sendNow(events)) setTypeText((cur) => (cur === val ? "" : cur));
+    } finally {
+      if (mountedRef.current) setTextSending(false);
     }
   };
 
@@ -1109,6 +1268,20 @@ export function ScreenView({
     setTouchMode(next);
     if (next === "trackpad") setRightClickNext(false);
   };
+
+  const controlStatus = controlStatusLine({
+    botName,
+    isController,
+    otherControllerName: otherController?.name ?? null,
+    mode: session?.mode,
+    streamState,
+    wakeRevalidating,
+    originConfirmNeeded,
+    handbackOpen,
+    navPending,
+    textSending,
+    inputSlow,
+  });
 
   const navControls = (
     <div className="flex shrink-0 items-center gap-1" role="group" aria-label="Browser navigation">
@@ -1244,6 +1417,19 @@ export function ScreenView({
           </div>
         </div>
 
+        {controlStatus && (
+          <div role="status" aria-live="polite" className="flex items-start gap-1.5 text-[11.5px] leading-snug text-subtle">
+            <span
+              aria-hidden="true"
+              className={cn(
+                "mt-[5px] size-1.5 shrink-0 rounded-full",
+                controlStatus.tone === "ready" ? "bg-ready" : controlStatus.tone === "busy" ? "bg-busy" : "bg-subtle",
+              )}
+            />
+            <span className={controlStatus.tone === "busy" ? "text-ink" : undefined}>{controlStatus.text}</span>
+          </div>
+        )}
+
         {/* Browser navigation + Touch/Trackpad switcher: separate row inline; folded into the scrollable bottom toolbar in Expanded to preserve vertical stage room on short/landscape viewports. */}
         {isController && !expanded && (
           <div className="flex flex-wrap items-center justify-between gap-1.5 text-[12px]">
@@ -1319,18 +1505,40 @@ export function ScreenView({
         {/* Handback disclosure confirmation (rendered above stage so it is reachable even in Expanded mode). */}
         {isController && handbackOpen && (
           <div role="region" aria-label="Hand back browser control" className="flex flex-col gap-2.5 rounded-panel border border-line bg-surface p-3 text-[12.5px]">
-            <strong className="font-semibold text-ink">Confirm handback disclosure</strong>
+            <strong className="font-semibold text-ink">Give the browser back to {botName}?</strong>
+            {/* What the server shares (apps/server/src/modules/chat/index.ts, browser handback): keep the two in step. */}
             <p className="m-0 text-subtle">
-              Returning control will share the current page (
-              {safeTitle && (
+              {groupChat
+                ? <>Everyone in this group will see a message with the site and page title:</>
+                : <>{botName} and its model provider will get:</>}
+            </p>
+            <ul className="m-0 flex list-disc flex-col gap-1 pl-4 text-subtle">
+              <li>
+                {safeTitle && (
+                  <>
+                    <bdi className="break-words font-mono text-ink">{safeTitle}</bdi>
+                    {" — "}
+                  </>
+                )}
+                <bdi dir="ltr" className="break-all font-mono text-ink">
+                  {groupChat ? (safeOrigin ?? "the current site") : (safeUrl ? safeUrl.replace(/[?#].*$/s, "") : "the current page")}
+                </bdi>
+                {!groupChat && " (without anything after ? or #)"}
+              </li>
+              {groupChat ? (
+                <li>Not the page's text or a screenshot: those stay private in group chats.</li>
+              ) : (
                 <>
-                  <bdi className="break-words font-mono">{safeTitle}</bdi>
-                  {" — "}
+                  <li>The page's text and the list of open tabs.</li>
+                  <li>
+                    A screenshot with password, verification-code and card fields, the field you're typing in, and embedded
+                    pages from other sites covered. If they can't all be covered, no screenshot is sent.
+                  </li>
                 </>
               )}
-              <bdi dir="ltr" className="break-all font-mono">{safeUrl ?? "current tab"}</bdi>
-              ) and a redacted screenshot (password, OTP and card inputs masked) with {botName} and its model provider.
-            </p>
+              <li>Your note, if you write one.</li>
+            </ul>
+            {!groupChat && <p className="m-0 text-subtle">Covering is automatic and can miss something unusual: check the page first.</p>}
             <Input
               placeholder="Optional note for the bot (e.g. Signed in)"
               value={handbackNote}
@@ -1401,8 +1609,7 @@ export function ScreenView({
                   const p = surfacePos(e.clientX, e.clientY, heldMouseButtonsRef.current.size > 0);
                   if (!p) return;
                   lastMousePosRef.current = p;
-                  cursorPosRef.current = p;
-                  setCursorPos(p);
+                  moveCursor(p);
                   sendInput({ t: "move", x: p.x, y: p.y });
                 }}
                 onMouseDown={(e) => {
@@ -1411,8 +1618,7 @@ export function ScreenView({
                   const p = surfacePos(e.clientX, e.clientY);
                   if (!p) return;
                   lastMousePosRef.current = p;
-                  cursorPosRef.current = p;
-                  setCursorPos(p);
+                  moveCursor(p);
                   const b: 0 | 1 | 2 = e.button === 1 ? 1 : e.button === 2 ? 2 : 0;
                   heldMouseButtonsRef.current.add(b);
                   sendInput({ t: "down", b, x: p.x, y: p.y });
@@ -1424,8 +1630,7 @@ export function ScreenView({
                   const p = surfacePos(e.clientX, e.clientY, wasHeld);
                   if (!p) return;
                   lastMousePosRef.current = p;
-                  cursorPosRef.current = p;
-                  setCursorPos(p);
+                  moveCursor(p);
                   sendInput({ t: "up", b, x: p.x, y: p.y });
                 }}
                 onKeyDown={(e) => {
@@ -1484,8 +1689,7 @@ export function ScreenView({
                         const pos = touchModeRef.current === "trackpad" ? cursorPosRef.current : surfacePos(sx, sy);
                         if (!pos) return;
                         g.phase = "longpressed";
-                        cursorPosRef.current = pos;
-                        setCursorPos(pos);
+                        moveCursor(pos);
                         sendInput({ t: "move", x: pos.x, y: pos.y });
                         sendInput({ t: "down", b: 2, x: pos.x, y: pos.y });
                         sendInput({ t: "up", b: 2, x: pos.x, y: pos.y });
@@ -1592,8 +1796,7 @@ export function ScreenView({
                           pinchRatioThreshold: PINCH_ZOOM_RATIO_THRESHOLD,
                         });
                         if (decision === "scroll") {
-                          zoomRef.current = g.pinchStartTransform;
-                          setZoom(g.pinchStartTransform);
+                          previewZoom(g.pinchStartTransform);
                           g.phase = "two-finger-scroll";
                           g.pinchProvisional = false;
                           dx = midX - g.twoFingerStartMidX;
@@ -1613,14 +1816,12 @@ export function ScreenView({
                           base.w,
                           base.h,
                         );
-                        zoomRef.current = next;
-                        setZoom(next);
+                        previewZoom(next);
                       } else if (g.phase === "two-finger-scroll" && canEmitTouchInput(g)) {
                         // Two-finger parallel drag -> smooth remote scroll (panning local zoom first).
                         const { next, spillX, spillY } = panTransform(zoomRef.current, dx, dy, base.w, base.h);
                         if (next.tx !== zoomRef.current.tx || next.ty !== zoomRef.current.ty || next.scale !== zoomRef.current.scale) {
-                          zoomRef.current = next;
-                          setZoom(next);
+                          previewZoom(next);
                         }
                         if (Math.abs(spillX) > 0.5 || Math.abs(spillY) > 0.5) {
                           const surface = canvasRef.current && !fallbackUrlRef.current ? canvasRef.current : stageRef.current;
@@ -1680,8 +1881,7 @@ export function ScreenView({
                         g.phase = "drag";
                         g.remoteButtonDown = true;
                         g.lastRemotePos = startPos;
-                        cursorPosRef.current = startPos;
-                        setCursorPos(startPos);
+                        moveCursor(startPos);
                         sendInput({ t: "move", x: startPos.x, y: startPos.y });
                         sendInput({ t: "down", b: 0, x: startPos.x, y: startPos.y });
                       } else {
@@ -1696,8 +1896,7 @@ export function ScreenView({
                     const base = stageBaseMetrics();
                     const scale = zoomRef.current.scale || 1;
                     const nextPos = moveCursorRelative(cursorPosRef.current, dx, dy, base.w * scale, base.h * scale);
-                    cursorPosRef.current = nextPos;
-                    setCursorPos(nextPos);
+                    moveCursor(nextPos);
                     g.lastRemotePos = nextPos;
                     sendInput({ t: "move", x: nextPos.x, y: nextPos.y });
                     return;
@@ -1708,15 +1907,13 @@ export function ScreenView({
                       const base = stageBaseMetrics();
                       const scale = zoomRef.current.scale || 1;
                       const nextPos = moveCursorRelative(cursorPosRef.current, dx, dy, base.w * scale, base.h * scale);
-                      cursorPosRef.current = nextPos;
-                      setCursorPos(nextPos);
+                      moveCursor(nextPos);
                       g.lastRemotePos = nextPos;
                       sendInput({ t: "move", x: nextPos.x, y: nextPos.y });
                     } else {
                       const pos = surfacePos(e.clientX, e.clientY, true);
                       if (pos) {
-                        cursorPosRef.current = pos;
-                        setCursorPos(pos);
+                        moveCursor(pos);
                         g.lastRemotePos = pos;
                         sendInput({ t: "move", x: pos.x, y: pos.y });
                       }
@@ -1734,8 +1931,7 @@ export function ScreenView({
                       base.h,
                     );
                     if (next.tx !== zoomRef.current.tx || next.ty !== zoomRef.current.ty || next.scale !== zoomRef.current.scale) {
-                      zoomRef.current = next;
-                      setZoom(next);
+                      previewZoom(next);
                     }
                     if (canEmitTouchInput(g) && (Math.abs(spillX) > 0.5 || Math.abs(spillY) > 0.5)) {
                       const surface = stageRef.current ?? canvasRef.current;
@@ -1756,6 +1952,7 @@ export function ScreenView({
                 }}
                 onPointerUp={(e) => {
                   if (e.pointerType !== "touch") return;
+                  commitZoom();
                   lastTouchAtRef.current = Date.now();
                   const g = touchGestureRef.current;
                   clearTimeout(g.longPressTimer);
@@ -1767,8 +1964,7 @@ export function ScreenView({
                       const pos = touchModeRef.current === "trackpad" ? cursorPosRef.current : surfacePos(g.startX, g.startY);
                       if (pos) {
                         const btn: 0 | 2 = rightClickNextRef.current ? 2 : 0;
-                        cursorPosRef.current = pos;
-                        setCursorPos(pos);
+                        moveCursor(pos);
                         sendInput({ t: "move", x: pos.x, y: pos.y });
                         sendInput({ t: "down", b: btn, x: pos.x, y: pos.y });
                         sendInput({ t: "up", b: btn, x: pos.x, y: pos.y });
@@ -1791,7 +1987,6 @@ export function ScreenView({
                           base.w,
                           base.h,
                         );
-                        zoomRef.current = next;
                         setZoom(next);
                       } else {
                         g.lastWatchTap = { x: g.startX, y: g.startY, at: now };
@@ -1810,8 +2005,7 @@ export function ScreenView({
                       ? cursorPosRef.current
                       : surfacePos(g.twoFingerStartMidX, g.twoFingerStartMidY);
                     if (pos) {
-                      cursorPosRef.current = pos;
-                      setCursorPos(pos);
+                      moveCursor(pos);
                       sendInput({ t: "move", x: pos.x, y: pos.y });
                       sendInput({ t: "down", b: 2, x: pos.x, y: pos.y });
                       sendInput({ t: "up", b: 2, x: pos.x, y: pos.y });
@@ -1853,6 +2047,7 @@ export function ScreenView({
                 }}
                 onPointerCancel={(e) => {
                   if (e.pointerType !== "touch") return;
+                  commitZoom();
                   lastTouchAtRef.current = Date.now();
                   releaseStuckInputs();
                 }}
@@ -1880,9 +2075,10 @@ export function ScreenView({
                 {/* Visible high-contrast remote mouse pointer in Trackpad mode */}
                 {inputActive && touchMode === "trackpad" && (
                   <span
+                    ref={cursorRef}
                     aria-hidden="true"
                     data-testid="trackpad-cursor"
-                    style={{ left: `${cursorPos.x * 100}%`, top: `${cursorPos.y * 100}%` }}
+                    style={{ left: `${cursorPosRef.current.x * 100}%`, top: `${cursorPosRef.current.y * 100}%` }}
                     className="pointer-events-none absolute z-10 -translate-x-[2px] -translate-y-[2px]"
                   >
                     <svg width="22" height="22" viewBox="0 0 24 24" className="drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]">
@@ -1910,7 +2106,12 @@ export function ScreenView({
                 )}
               </div>
               {isController && (
-                <SoftKeyboardBridge ref={softInputRef} active={inputActive} onSendInput={sendInput} />
+                <SoftKeyboardBridge
+                  ref={softInputRef}
+                  active={inputActive}
+                  keepOpen={streamState === "connecting" || streamState === "reconnecting"}
+                  onSendInput={sendInput}
+                />
               )}
               {/* Over whatever the last frame was, light or dark: this veil and ink keep the line readable (9:1 at worst). */}
               {(streamState === "connecting" || streamState === "reconnecting") && (
@@ -1947,7 +2148,7 @@ export function ScreenView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    handleSendTypedText(true);
+                    void handleSendTypedText(true);
                   }
                 }}
                 className={cn(
@@ -1955,10 +2156,10 @@ export function ScreenView({
                   typeMasked && "[-webkit-text-security:disc]",
                 )}
               />
-              <Button size="sm" variant="primary" type="button" className="touch-target" disabled={!typeText || !inputActive} onClick={() => handleSendTypedText(false)}>
+              <Button size="sm" variant="primary" type="button" className="touch-target" disabled={!typeText || !inputActive || textSending} onClick={() => void handleSendTypedText(false)}>
                 Send
               </Button>
-              <Button size="sm" variant="secondary" type="button" className="touch-target" disabled={!inputActive} aria-label="Send and press Enter" onClick={() => handleSendTypedText(true)}>
+              <Button size="sm" variant="secondary" type="button" className="touch-target" disabled={!inputActive || textSending} aria-label="Send and press Enter" onClick={() => void handleSendTypedText(true)}>
                 ↵
               </Button>
             </div>

@@ -12,6 +12,7 @@ import { maxExecMs, parseDetachGraceMs, writeAll } from "./coordinator.ts";
 import { MockProvider } from "./mock.ts";
 import type { ComputerProvider, Guest, RunnerDiskInfo, SnapshotImport } from "./provider.ts";
 import { RemoteComputerProvider } from "./remote-provider.ts";
+import { packImage, sparseSnapshotEncoding } from "./snapshot.ts";
 
 const apps: BotyardApp[] = [];
 const dirs: string[] = [];
@@ -309,8 +310,10 @@ it("prevents a reclaimed host from changing its successor's computer", async () 
   const { diskWriter } = (await f.docs.get<{ diskWriter: { generation: string } }>(keys.workspace, keys.computer(original.computerId)))!.data;
   const two = await f.host("two", false, undefined, { BOTYARD_COMPUTER_ABANDON_DISK: `cmp_a:${diskWriter.generation}` });
   const next = await two.service.acquire("a", holder);
+  // The command finds the host lease stale by the wall clock, renews it, and so learns of the takeover and fences.
   await expect(original.exec("true")).rejects.toMatchObject({ code: "not_running" });
-  await expect(one.service.tick()).rejects.toMatchObject({ code: "not_running" });
+  expect(one.service.health?.()).toMatchObject({ fenced: true });
+  await one.service.tick();
   expect(await two.service.get(next.computerId)).toMatchObject({ hostId: "two", state: "busy", leases: [{ id: next.leaseId }] });
 });
 
@@ -611,7 +614,7 @@ class FakeRunners implements ComputerProvider {
     // A powered-off disk keeps any dirty generation stamp alongside the exported checksum until the snapshot record is durable.
     if (!options.live) this.stamps.set(`${runner}/${id}`, { ...this.stamps.get(`${runner}/${id}`), sha256 });
     return {
-      stream: new Blob([packed]).stream(), bytes: image.length, sha256,
+      stream: new Blob([packed]).stream(), bytes: image.length, sha256, encoding: "zstd",
       close: async () => { await rm(disk + ".copy", { force: true }); },
     };
   }
@@ -1870,8 +1873,9 @@ it("shares one bounded maxExecRequestMs deadline across restore+boot and exec on
     expect(await service.get(id)).toMatchObject({ state: "busy" });
     await liveHandle.release();
 
-    // 10) If required(id) throws mid-drain across 3 coalesced waiters, waiter 1 fulfills and
-    //     both remaining waiters (2 and 3) reject promptly instead of hanging forever.
+    // 10) If reading the record throws mid-drain across 3 coalesced waiters, both remaining waiters
+    //     (2 and 3) reject promptly instead of hanging forever. Waiters normally go on from the record as
+    //     the waiter before left it; waiter 1's write landing without an answer makes waiter 2 read it.
     const dirtyBeforeThree = await service.acquire("a", holder);
     await dirtyBeforeThree.writeFile("dirty10", "1");
     await dirtyBeforeThree.release();
@@ -1891,13 +1895,23 @@ it("shares one bounded maxExecRequestMs deadline across restore+boot and exec on
     const w1 = service.acquire("a", { holder: "w1" });
     const w2 = service.acquire("a", { holder: "w2", signal: acW2.signal });
     const w3 = service.acquire("a", { holder: "w3", signal: acW3.signal });
+    const realTransact = f.docs.transact.bind(f.docs);
+    let lostAnswer = false;
+    const transactSpy = vi.spyOn(f.docs, "transact").mockImplementation(async (pk, ops) => {
+      await realTransact(pk, ops);
+      const leased = ops.some(op => op.type === "put" && op.sk === `computer#${id}` && (op.data as { leases?: unknown[] }).leases?.length);
+      if (leased && !lostAnswer) {
+        lostAnswer = true;
+        throw new Error("simulated-lost-answer");
+      }
+    });
     const realDocGet = f.docs.get.bind(f.docs);
     let computerReads = 0;
     const docGetSpy = vi.spyOn(f.docs, "get").mockImplementation(async (pk, sk) => {
       if (sk === `computer#${id}`) {
         computerReads++;
-        // Snapshot finishes its own reads, then admission calls running() (1 read) and waiter 1 required() (1 read);
-        // fail on waiter 2's required() read once waiter 1 has already been granted a lease.
+        // Snapshot finishes its own reads, then admission calls running() (1 read); fail on waiter 2's
+        // read once waiter 1's lease is in the record.
         const current = await realDocGet(pk, sk);
         if (current && Array.isArray((current.data as { leases?: unknown[] }).leases) && (current.data as { leases: unknown[] }).leases.length >= 1) {
           throw new Error("simulated-store-read-failure");
@@ -1911,13 +1925,14 @@ it("shares one bounded maxExecRequestMs deadline across restore+boot and exec on
     putSpy7.mockRestore();
     const settled = await Promise.allSettled([w1, w2, w3]);
     docGetSpy.mockRestore();
+    transactSpy.mockRestore();
     expect(computerReads).toBeGreaterThan(0);
-    expect(settled[0].status).toBe("fulfilled");
+    expect(settled[0].status).toBe("rejected");
+    expect((settled[0] as PromiseRejectedResult).reason).toMatchObject({ message: "simulated-lost-answer" });
     expect(settled[1].status).toBe("rejected");
     expect(settled[2].status).toBe("rejected");
     expect((settled[1] as PromiseRejectedResult).reason).toMatchObject({ message: "simulated-store-read-failure" });
     expect((settled[2] as PromiseRejectedResult).reason).toMatchObject({ message: "simulated-store-read-failure" });
-    await (settled[0] as PromiseFulfilledResult<Awaited<typeof w1>>).value.release();
   } finally {
     dateNowSpy.mockRestore();
     timeoutSpy.mockRestore();
@@ -2175,6 +2190,42 @@ it("restores a backup as the stopped computer's saved disk, on any host", async 
   const back = await one.service.acquire("a", holder);
   expect(Buffer.from(await back.readFile("/home/user/notes")).toString()).toBe("before the update");
   await back.release();
+});
+
+it("restores a backup kept in the sparse encoding, whatever encoding this server writes", async () => {
+  const f = cluster();
+  await f.bot("a");
+  const bucket = new MemoryObjectStore({ now: f.now });
+  const one = await f.host("one", false, { store: bucket, retentionMs: week });
+  let lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "before the update");
+  await lease.release();
+  one.mock.imageVersion = 2;
+  const { backup } = await one.service.update!(lease.computerId);
+  lease = await one.service.acquire("a", holder);
+  await lease.writeFile("/home/user/notes", "after the update");
+  await lease.release();
+  await one.service.stop(lease.computerId);
+  // Repack the backup as a server with BOTYARD_SNAPSHOT_ENCODING=sparse would have written it.
+  const imageKey = `update-backups/${lease.computerId}/${backup!.id}.img`;
+  const manifestKey = `update-backups/${lease.computerId}/${backup!.id}.json`;
+  const legacy = (await bucket.get(imageKey))!;
+  const image = zstdDecompressSync(Buffer.from(await new Response(legacy.body).arrayBuffer()));
+  const scratch = await mkdtemp(join(tmpdir(), "botyard-sparse-backup-"));
+  dirs.push(scratch);
+  await writeFile(join(scratch, "disk.img"), image);
+  const packed = packImage(join(scratch, "disk.img"), sparseSnapshotEncoding);
+  const body = Buffer.from(await new Response(packed.body).arrayBuffer());
+  const { storedSha256 } = await packed.checksum;
+  await bucket.put(imageKey, body, { metadata: { ...legacy.metadata, encoding: sparseSnapshotEncoding } });
+  const manifest = JSON.parse(Buffer.from(await new Response((await bucket.get(manifestKey))!.body).arrayBuffer()).toString());
+  await bucket.put(manifestKey, new TextEncoder().encode(JSON.stringify({ ...manifest, storedBytes: body.byteLength, storedSha256 })), { contentType: "application/json" });
+  const restored = await one.service.restoreBackup!(lease.computerId, backup!.id);
+  expect((await f.objects.head(restored.lastSnapshot!.key))?.metadata).toMatchObject({ encoding: sparseSnapshotEncoding });
+  const two = await f.host("two");
+  const there = await two.service.acquire("a", holder);
+  expect(Buffer.from(await there.readFile("/home/user/notes")).toString()).toBe("before the update");
+  await there.release();
 });
 
 it("restores the backup over a host's newer local disk, whatever etag or stamp that disk has", async () => {

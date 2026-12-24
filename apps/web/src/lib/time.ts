@@ -12,10 +12,14 @@
  * Plain functions (string builders outside components) read the current
  * preference, or take `{ format }` explicitly.
  */
-import { DEFAULT_TIME_FORMAT, type TimeFormat } from "@botyard/core";
+import type { TimeFormat } from "@botyard/core";
 import { useSyncExternalStore } from "react";
 
 export type { TimeFormat };
+
+// From the zod-free entry: `@botyard/core` itself would build every schema into the router chunk.
+export { DEFAULT_TIME_FORMAT } from "@botyard/core/rules";
+import { DEFAULT_TIME_FORMAT } from "@botyard/core/rules";
 
 export interface TimeOptions {
   /** Defaults to the signed-in person's preference. */

@@ -66,10 +66,13 @@ export async function readSkill(objects: ObjectStore, itemId: string, version: s
   const prefix = skillPrefix(itemId, version);
   const files: Record<string, string> = {};
   let main: string | null = null;
-  for (const key of await listKeys(objects, prefix)) {
+  const read = await Promise.all((await listKeys(objects, prefix)).map(async (key) => {
     const body = await objects.get(key);
-    if (!body) continue;
-    const text = new TextDecoder().decode(await body.bytes());
+    return body ? ([key, new TextDecoder().decode(await body.bytes())] as const) : null;
+  }));
+  for (const entry of read) {
+    if (!entry) continue;
+    const [key, text] = entry;
     const path = key.slice(prefix.length);
     if (path === "SKILL.md") main = text;
     else files[path] = text;

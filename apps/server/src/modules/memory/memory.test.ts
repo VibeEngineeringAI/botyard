@@ -8,7 +8,7 @@
  * - Bot deletion cleanup & `/api/features` capability flag
  * - Revocation tokens, snapshot line normalization, provenance redaction, purge on user deletion
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Bot, ComputerSpec, keys, type Viewer, type WorkspaceEvent } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
@@ -557,5 +557,31 @@ describe("retired bots and deleted users", () => {
     expect(logged).toContain("memory: A memory entry could not be deleted while purging a scope.");
     expect(logged).toContain("memory: 1 of 2 memory entries were left behind by a purge.");
     expect((await store.list(user)).map((e) => e.title)).toEqual(["Stuck"]);
+  });
+});
+
+describe("snapshot reads", () => {
+  it("reads the user, bot and workspace scopes side by side and keeps their order", async () => {
+    const { mem, seedBot } = await setup();
+    const store = mem.store!;
+    await seedBot("bot_a", "Atlas", alice.userId);
+    const source = { type: "manual" as const, userId: alice.userId };
+    await store.create({ scope: "workspace" }, { title: "W", content: "w", pinned: true, source });
+    await store.create({ scope: "bot", botId: "bot_a" }, { title: "B", content: "b", pinned: true, source });
+    await store.create({ scope: "user", ownerId: alice.userId }, { title: "U", content: "u", pinned: true, source });
+    const docs = app!.ctx.docs;
+    const query = docs.query.bind(docs);
+    let open = 0;
+    let most = 0;
+    vi.spyOn(docs, "query").mockImplementation(async (pk, options) => {
+      open++;
+      most = Math.max(most, open);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      open--;
+      return query(pk, options);
+    });
+    const text = await store.snapshot({ botId: "bot_a", userId: alice.userId });
+    expect(most).toBe(3);
+    expect(text.split("\n").filter((line) => line.startsWith("###"))).toEqual(["### User memory (private to this user)", "### Bot memory", "### Workspace memory"]);
   });
 });

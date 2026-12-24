@@ -8,9 +8,28 @@
  * settings group, so two admins editing different cells of the same task, or
  * different complexity fields, both keep their change.
  */
-import { reviewSettings, type ComplexityTier, type ModelPolicy, type ModelPolicyPatch, type ReviewSettings, type TaskKind } from "@botyard/core";
+import type { ComplexityTier, ModelPolicy, ModelPolicyPatch, ReviewSettings, TaskKind } from "@botyard/core";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 import { COMPLEXITY_LABEL, isTiered, normalizeTasks, TASK_INFO, TASKS } from "./logic.ts";
+
+/**
+ * Core's `ReviewSettings.parse({})`: the review settings of a policy saved before reviews existed.
+ * A copy, because core builds it with zod and `@botyard/core/rules` does not export it; merge.test.ts
+ * asserts it equals core's.
+ */
+export const DEFAULT_REVIEW_SETTINGS: Readonly<ReviewSettings> = Object.freeze({
+  enabled: true,
+  everyMessages: 8,
+  quietSeconds: 330,
+  forceAfterMessages: 48,
+  instructionsThreshold: 0.75,
+  compactionThreshold: 0.65,
+  minCompactTokens: 6000,
+});
+
+/** Core's `reviewSettings`: a policy's review settings, or the defaults. Returns a copy the caller may change. */
+export const reviewSettings = (policy: { review?: ReviewSettings | undefined } | undefined): ReviewSettings =>
+  structuredClone(policy?.review ?? DEFAULT_REVIEW_SETTINGS);
 
 export type Draft = Pick<ModelPolicy, "tasks" | "complexity" | "compaction"> & { review: ReviewSettings };
 
@@ -19,7 +38,7 @@ export const toDraft = (p: ModelPolicy): Draft => ({
   complexity: structuredClone(p.complexity),
   compaction: structuredClone(p.compaction),
   // Policies saved before reviews existed have none stored; they run on the defaults.
-  review: structuredClone(reviewSettings(p)),
+  review: reviewSettings(p),
 });
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);

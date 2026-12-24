@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { useRef, useState, type FormEvent } from "react";
-import { DEFAULT_TIME_FORMAT, type AuthConfig, type PublicUser, type TimeFormat } from "@botyard/core";
+import type { AuthConfig, PublicUser, TimeFormat } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { assertCurrentSession, beginSignOut, captureSession, endSession, isCurrentSession, isSessionChanged, SessionChangedError, withinSession } from "../../lib/session.ts";
@@ -8,7 +8,7 @@ import { clearDrafts } from "../auth/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { useAuthConfig } from "../auth/SignInPage.tsx";
 import { Button, Card, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, useToast } from "../../ui/index.ts";
-import { formatDate, formatDateTime, formatTime, localTimeZone, setTimeFormat, useTime } from "../../lib/time.ts";
+import { DEFAULT_TIME_FORMAT, formatDate, formatDateTime, formatTime, localTimeZone, setTimeFormat, useTime } from "../../lib/time.ts";
 import { DeviceSettings } from "../settings/DeviceSettings.tsx";
 import { endDevicePush } from "./devicePush.ts";
 import { PersonAvatar } from "./PersonAvatar.tsx";

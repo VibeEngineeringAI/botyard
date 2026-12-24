@@ -4,16 +4,23 @@
  * Results are cached per bot. The cache belongs to one view of the install
  * records; it is dropped when this process changes an install (`invalidate`)
  * and, for changes made by other server processes sharing the store, when a
- * revalidation (at most every `revalidateMs`) finds the records changed. In
- * the steady state only bot-created skill permissions, and who stands behind
- * tool servers (read at most every `revalidateMs`), need fresh reads.
+ * revalidation (at most every `revalidateMs`) finds the marketplace revision
+ * moved: every transaction that writes an install record bumps REVISION_KEY,
+ * so the records are only scanned again when it has. (Secret rotation rewrites
+ * install records without bumping it, but leaves the decrypted values as they
+ * were.) Snapshots in the object store never change under a content id, so
+ * they are read once. The bots and people behind assignments, and who stands
+ * behind tool servers, are read at most every `revalidateMs`, and the address
+ * a tool server's name resolves to at most every TOOL_SERVER_CHECK_MS.
+ *
+ * Results are shared between callers and frozen: callers must not change them.
  */
-import { KEY_PATTERN, keys, mayManage, type Bot, type BotCapabilities, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
+import { KEY_PATTERN, keys, mayManage, type Bot, type BotCapabilities, type Doc, type InstalledMcpServer, type InstalledSkill, type MarketplaceItem } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { readSkill, readSnapshot } from "./installed.ts";
 import { contentId, effectiveBots, type BotList, type BundleIndex, type InstallService, type Installs } from "./installs.ts";
-import { AuthoredAssignments, isAuthored, readAuthored } from "./authored.ts";
+import { assignerOf, isAuthored, readAuthored, REVISION_KEY, type AuthoredInstall } from "./authored.ts";
 import type { ToolServerGuard } from "./toolservers.ts";
 import { expandSpec, parseSkillMarkdown } from "./validate.ts";
 
@@ -32,6 +39,23 @@ type Computed = { skills: InstalledSkill[]; mcpServers: Candidate[] };
 type Installer = { active: boolean; admin: boolean };
 /** One install record that puts an item on bots: the item's own, or a bundle containing it. */
 type Grant = { botIds: BotList; installedBy: string | undefined };
+type Content = InstalledSkill | MarketplaceItem;
+
+/**
+ * How long a tool server's address check is trusted. Not a security boundary: every request to a tool server
+ * goes through `toolServerFetch`, which checks the address it connects to (trusting a lookup for as long).
+ */
+const TOOL_SERVER_CHECK_MS = 30_000;
+const MAX_ADDRESS_CHECKS = 256;
+
+/** Freezes a result shared between callers, so one caller cannot change what another sees. */
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Reflect.ownKeys(value)) deepFreeze((value as Record<PropertyKey, unknown>)[key]);
+  }
+  return value;
+}
 
 /** For each item a bot can get, the install records that put it on bots. */
 function grantsOf(installs: Installs, bundles: BundleIndex): Map<string, Grant[]> {
@@ -52,6 +76,8 @@ function grantsOf(installs: Installs, bundles: BundleIndex): Map<string, Grant[]
 interface View {
   /** Value of `invalidate`'s counter when this view was loaded or last confirmed. */
   generation: number;
+  /** REVISION_KEY's version (null while absent) read before the records were. */
+  revision: number | null;
   /** Every install key with its document version. */
   records: string;
   checkedAt: number;
@@ -59,9 +85,14 @@ interface View {
   effective: Map<string, BotList>;
   grants: Map<string, Grant[]>;
   perBot: Map<string, Promise<Computed>>;
-  content: Map<string, Promise<InstalledSkill | MarketplaceItem | null>>;
   /** Reasons already logged, so a skipped server is reported once per view rather than every turn. */
   logged: Set<string>;
+}
+
+/** A snapshot read from the object store; `found` once it resolved to one. */
+interface ContentEntry {
+  value: Promise<Content | null>;
+  found: boolean;
 }
 
 export class CapabilityCache implements BotCapabilities {
@@ -70,6 +101,10 @@ export class CapabilityCache implements BotCapabilities {
   private readonly revalidateMs: number;
   private readonly guard: ToolServerGuard;
   private readonly installers = new Map<string, { at: number; value: Promise<Installer> }>();
+  private readonly bots = new Map<string, { at: number; value: Promise<Doc<Bot> | null> }>();
+  private readonly addressChecks = new Map<string, { at: number; value: Promise<string | null> }>();
+  /** By `${type}:${itemId}@${contentId}`, shared by every view: what is stored under a content id never changes. */
+  private content = new Map<string, ContentEntry>();
   private view: View | null = null;
   private generation = 0;
   private loading: { generation: number; promise: Promise<View> } | null = null;
@@ -95,20 +130,42 @@ export class CapabilityCache implements BotCapabilities {
       result.catch(() => view.perBot.delete(botId));
     }
     const candidates = await result;
-    const assignments = new AuthoredAssignments(this.ctx.docs);
     let creator: Promise<string | undefined> | undefined;
-    const createdBy = () => creator ??= (async () => KEY_PATTERN.test(keys.bot(botId))
-      ? (await this.ctx.docs.get<Bot>(keys.workspace, keys.bot(botId)))?.data.createdBy : undefined)();
+    const createdBy = () => creator ??= this.bot(botId).then((bot) => bot?.data.createdBy);
     const allowed = await Promise.all(candidates.skills.map(skill => {
       const install = view.installs.get(skill.itemId)!.data;
-      return isAuthored(install) ? assignments.allows(install, botId) : this.reaches(view, skill.itemId, botId, createdBy);
+      return isAuthored(install) ? this.assignmentAllows(install, botId) : this.reaches(view, skill.itemId, botId, createdBy);
     }));
     const usable = await Promise.all(candidates.mcpServers.map(async candidate =>
       await this.reaches(view, candidate.server.itemId, botId, createdBy) && await this.usable(view, candidate)));
-    return structuredClone({
+    // The entries were frozen when computed, so they are handed out without copying.
+    return {
       skills: candidates.skills.filter((_, i) => allowed[i]),
       mcpServers: candidates.mcpServers.filter((_, i) => usable[i]).map(candidate => candidate.server),
+    };
+  }
+
+  /** Whether the person who put a bot-created skill on this bot may still decide for it: they manage it, or are an admin. */
+  private async assignmentAllows(install: AuthoredInstall, botId: string): Promise<boolean> {
+    const who = assignerOf(install, botId);
+    if (!who || !/^[A-Za-z0-9_-]{1,100}$/.test(botId)) return false;
+    const bot = await this.bot(botId);
+    return !!bot && (bot.data.createdBy === who || (await this.installer(who)).admin);
+  }
+
+  /** The bot's record, read at most every `revalidateMs`. */
+  private bot(botId: string): Promise<Doc<Bot> | null> {
+    if (!KEY_PATTERN.test(keys.bot(botId))) return Promise.resolve(null);
+    const cached = this.bots.get(botId);
+    const now = this.ctx.now();
+    if (cached && now - cached.at < this.revalidateMs) return cached.value;
+    const value = this.ctx.docs.get<Bot>(keys.workspace, keys.bot(botId));
+    const entry = { at: now, value };
+    this.bots.set(botId, entry);
+    value.catch(() => {
+      if (this.bots.get(botId) === entry) this.bots.delete(botId);
     });
+    return value;
   }
 
   /**
@@ -143,9 +200,28 @@ export class CapabilityCache implements BotCapabilities {
     if (candidate.credentialed && candidate.installedBy !== undefined && !(await this.installer(candidate.installedBy)).active) {
       return skip("an MCP server's installer is disabled or deleted; skipping it until someone installs it again with their own secrets");
     }
-    const problem = await this.guard.problem(candidate.item);
+    const problem = await this.addressProblem(candidate.item);
     if (problem) return skip(`a registry MCP server's address was refused: ${problem}`);
     return true;
+  }
+
+  /** `guard.problem` for the item's tool server, trusted for TOOL_SERVER_CHECK_MS. */
+  private addressProblem(item: MarketplaceItem): Promise<string | null> {
+    const url = item.mcp?.transport === "http" ? item.mcp.url : undefined;
+    if (url === undefined) return this.guard.problem(item);
+    const key = JSON.stringify([item.source, url]);
+    const now = this.ctx.now();
+    const cached = this.addressChecks.get(key);
+    if (cached && now - cached.at < TOOL_SERVER_CHECK_MS) return cached.value;
+    if (cached) this.addressChecks.delete(key);
+    while (this.addressChecks.size >= MAX_ADDRESS_CHECKS) this.addressChecks.delete(this.addressChecks.keys().next().value!);
+    const value = this.guard.problem(item);
+    const entry = { at: now, value };
+    this.addressChecks.set(key, entry);
+    value.catch(() => {
+      if (this.addressChecks.get(key) === entry) this.addressChecks.delete(key);
+    });
+    return value;
   }
 
   /** Whether a person's account is active and an admin, read at most every `revalidateMs`. */
@@ -170,7 +246,7 @@ export class CapabilityCache implements BotCapabilities {
     const view = this.view;
     if (view && view.generation === generation && this.ctx.now() - view.checkedAt < this.revalidateMs) return view;
     if (this.loading?.generation !== generation) {
-      const promise = this.reload(generation).finally(() => {
+      const promise = this.revalidate(generation).finally(() => {
         if (this.loading?.promise === promise) this.loading = null;
       });
       this.loading = { generation, promise };
@@ -178,7 +254,23 @@ export class CapabilityCache implements BotCapabilities {
     return this.loading!.promise;
   }
 
-  private async reload(generation: number): Promise<View> {
+  private async revision(): Promise<number | null> {
+    return (await this.ctx.docs.get(keys.workspace, REVISION_KEY))?.version ?? null;
+  }
+
+  /** Confirms the view when the marketplace revision has not moved since it was read; otherwise reads the records again. */
+  private async revalidate(generation: number): Promise<View> {
+    const revision = await this.revision();
+    const previous = this.view;
+    if (previous && previous.generation === generation && previous.revision === revision) {
+      previous.checkedAt = this.ctx.now();
+      return previous;
+    }
+    return this.reload(generation, revision);
+  }
+
+  private async reload(generation: number, revision: number | null): Promise<View> {
+    // `revision` was read before the records, so a change landing in between is seen at the next revalidation.
     const installs = await this.installs.load();
     const records = [...installs.values()].map((doc) => `${doc.sk}:${contentId(doc.data)}:${doc.version}`).sort().join("|");
     const checkedAt = this.ctx.now();
@@ -186,34 +278,59 @@ export class CapabilityCache implements BotCapabilities {
     if (previous && previous.records === records) {
       // Nothing changed: keep the cached results.
       previous.generation = Math.max(previous.generation, generation);
+      previous.revision = revision;
       previous.checkedAt = checkedAt;
       return previous;
     }
     const bundles = await this.installs.bundleIndex(installs);
-    const view: View = { generation, records, checkedAt, installs, effective: effectiveBots(installs, bundles), grants: grantsOf(installs, bundles), perBot: new Map(), content: new Map(), logged: new Set() };
-    if (generation === this.generation) this.view = view;
+    const view: View = { generation, revision, records, checkedAt, installs, effective: effectiveBots(installs, bundles), grants: grantsOf(installs, bundles), perBot: new Map(), logged: new Set() };
+    if (generation === this.generation) {
+      this.view = view;
+      // Keep the snapshots still installed; one that was missing is looked for again.
+      const wanted = new Set([...installs.values()].map((doc) => contentKey(doc.data.type, doc.data.itemId, contentId(doc.data))));
+      this.content = new Map([...this.content].filter(([key, entry]) => entry.found && wanted.has(key)));
+    }
     return view;
   }
 
-  private cached<T extends InstalledSkill | MarketplaceItem>(view: View, key: string, load: () => Promise<T | null>): Promise<T | null> {
-    let entry = view.content.get(key) as Promise<T | null> | undefined;
+  private cached<T extends Content>(key: string, load: () => Promise<T | null>): Promise<T | null> {
+    let entry = this.content.get(key);
     if (!entry) {
-      entry = load();
-      view.content.set(key, entry);
-      entry.catch(() => view.content.delete(key));
+      const created: ContentEntry = { value: load().then((value) => (value ? deepFreeze(value) : null)), found: false };
+      created.value.then(
+        (value) => { created.found = value !== null; },
+        () => { if (this.content.get(key) === created) this.content.delete(key); },
+      );
+      this.content.set(key, created);
+      entry = created;
     }
-    return entry;
+    return entry.value as Promise<T | null>;
   }
 
   private async compute(view: View, botId: string): Promise<Computed> {
     const skills: InstalledSkill[] = [];
     const mcpServers: Candidate[] = [];
-    for (const [itemId, doc] of [...view.installs].sort(([a], [b]) => a.localeCompare(b))) {
+    const reachable = [...view.installs]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .filter(([itemId, doc]) => {
+        if (doc.data.type === "bundle") return false;
+        const bots = view.effective.get(itemId) ?? [];
+        return bots === "all" || bots.includes(botId);
+      });
+    // Start every object-store read at once; the results are used in order below.
+    const reads = new Map(reachable.flatMap(([itemId, doc]) => {
       const install = doc.data;
-      if (install.type === "bundle") continue;
-      const bots = view.effective.get(itemId) ?? [];
-      if (bots !== "all" && !bots.includes(botId)) continue;
-      const contentKey = `${install.type}:${itemId}@${install.version}`;
+      if (install.type === "skill" && install.authoredItem !== undefined) return [];
+      const key = contentKey(install.type, itemId, contentId(install));
+      const read = install.type === "skill"
+        ? this.cached(key, () => readSkill(this.ctx.objects, itemId, contentId(install)))
+        : this.cached(key, () => readSnapshot(this.ctx.objects, itemId, contentId(install)));
+      // Rejections are taken up below, in order; this keeps one that is never reached from going unhandled.
+      read.catch(() => {});
+      return [[itemId, read] as const];
+    }));
+    for (const [itemId, doc] of reachable) {
+      const install = doc.data;
 
       if (install.type === "skill") {
         if (install.authoredItem !== undefined) {
@@ -224,16 +341,16 @@ export class CapabilityCache implements BotCapabilities {
             this.ctx.log("marketplace", "a bot-created skill record is malformed; skipping it", { itemId });
             continue;
           }
-          skills.push({ itemId, name: item.name, description: item.description, instructions: parsed.body, files: {} });
+          skills.push(deepFreeze({ itemId, name: item.name, description: item.description, instructions: parsed.body, files: {} }));
           continue;
         }
-        const skill = await this.cached(view, contentKey, () => readSkill(this.ctx.objects, itemId, contentId(install)));
+        const skill = (await reads.get(itemId)) as InstalledSkill | null;
         if (skill) skills.push(skill);
         else this.ctx.log("marketplace", "installed skill has no readable SKILL.md in the object store; skipping it", { itemId, version: install.version });
         continue;
       }
 
-      const snapshot = await this.cached(view, contentKey, () => readSnapshot(this.ctx.objects, itemId, contentId(install)));
+      const snapshot = (await reads.get(itemId)) as MarketplaceItem | null;
       if (!snapshot?.mcp) {
         this.ctx.log("marketplace", "installed MCP server has no readable snapshot in the object store; skipping it", { itemId, version: install.version });
         continue;
@@ -261,7 +378,7 @@ export class CapabilityCache implements BotCapabilities {
           Object.defineProperty(server, "secretValues", { value: secretValues, enumerable: false });
         }
         mcpServers.push({
-          server,
+          server: deepFreeze(server),
           item: snapshot,
           installedBy: install.installedBy,
           hostRun: snapshot.mcp.transport === "stdio" && snapshot.mcp.runsOn === "host",
@@ -271,4 +388,8 @@ export class CapabilityCache implements BotCapabilities {
     }
     return { skills, mcpServers };
   }
+}
+
+function contentKey(type: string, itemId: string, id: string): string {
+  return `${type}:${itemId}@${id}`;
 }

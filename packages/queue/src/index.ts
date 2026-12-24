@@ -19,11 +19,16 @@ function positive(value: number, name: string) {
   return value;
 }
 
-export function createJobQueue({ docs, now = Date.now, workerId = newId("worker", now()), maxIdleMs = 30_000 }: {
+export function createJobQueue({ docs, now = Date.now, workerId = newId("worker", now()), maxIdleMs = 60_000 }: {
   docs: DocumentStore;
   now?: () => number;
   workerId?: string;
-  /** Maximum idle poll interval, floored at each worker's configured pollMs. */
+  /**
+   * Maximum idle poll interval, floored at each worker's configured pollMs. Jobs enqueued, retried or
+   * delayed through this queue wake its own workers at once (or when due), so this bounds only how
+   * long an idle worker takes to notice a job another process enqueued and could not run itself, or
+   * a claim that expired after the worker's last poll: within this long of the job falling due.
+   */
   maxIdleMs?: number;
 }): JobQueue {
   positive(maxIdleMs, "Max idle interval");
@@ -287,10 +292,11 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
         // Include deadlines before the next idle poll so an intervening wake
         // cannot discard the timer for another delayed job. Over-fetch due items
         // so replicas can jitter candidate order and avoid head-of-line stalls.
+        const limit = Math.min(1000, Math.max(free, Math.min(100, free * 4)));
         const page = await docs.query<{ id: string }>(pk, {
           prefix: "due#",
           to: keys.jobDue(now() + idleInterval + 1, ""),
-          limit: Math.min(1000, Math.max(free, Math.min(100, free * 4))),
+          limit,
         });
         const due: typeof page.items = [];
         for (const item of page.items) {
@@ -307,15 +313,18 @@ export function createJobQueue({ docs, now = Date.now, workerId = newId("worker"
           due[i] = due[j]!;
           due[j] = tmp;
         }
-        let found = false;
-        for (const item of due) {
-          if (stopped || active.size >= concurrency) break;
-          found = true;
+        const started = stopped ? 0 : Math.max(0, Math.min(due.length, concurrency - active.size));
+        // Poll again as soon as a slot frees only if this poll may have left due jobs behind: some it
+        // had no slot for, or a full page of due jobs (a page that reached a future one holds every due
+        // one). Otherwise the next poll comes after `poll`, and a job enqueued here wakes the worker.
+        const pageFull = page.items.length >= limit || Boolean(page.cursor);
+        const more = started < due.length || (pageFull && due.length === page.items.length);
+        for (const item of due.slice(0, started)) {
           void trackedRun(item.data.id, item.sk).then((outcome) => {
-            if (outcome === "ran" || outcome === "contended") schedule(0);
+            if (more && (outcome === "ran" || outcome === "contended")) schedule(0);
           }, reportPollError);
         }
-        interval = found ? poll : idleInterval;
+        interval = started ? poll : idleInterval;
       }
       const registration = {
         wake: schedule,

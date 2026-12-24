@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
 import { fixtureBots } from "../../dev/fixtures.ts";
 import { setHideBotActivity } from "../../lib/botActivity.ts";
@@ -10,6 +10,9 @@ import { splitSteered } from "./steer.ts";
 import { resolveAuthor, type ChatMessage, type ChatPart } from "./types.ts";
 
 const bots = new Map<string, Bot>(fixtureBots.map((b) => [b.id, b]));
+
+// The preference is kept in memory once read; clearing localStorage between tests does not reset it.
+afterEach(() => setHideBotActivity(true));
 
 function botMessage(parts: Record<string, unknown>[], extra: Partial<ChatMessage["metadata"]> = {}): ChatMessage {
   return { id: "m", role: "assistant", parts: parts as unknown as ChatPart[], metadata: { botId: "b_atlas", createdAt: Date.UTC(2026, 10, 25, 10, 42), model: "anthropic/claude-sonnet-5.5", ...extra } };
@@ -148,13 +151,14 @@ describe("MessageView", () => {
     const first = show(message);
     await userEvent.click(await screen.findByText("Reasoning"));
     await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
-    await userEvent.click(screen.getByRole("button", { name: "Source" }));
+    // The page frame's code loads on first use (ToolCall.tsx).
+    await userEvent.click(await screen.findByRole("button", { name: "Source" }));
     first.unmount();
 
     const restored = show(message);
     const summary = await screen.findByText("Reasoning");
     expect(summary.closest("details")!.open).toBe(true);
-    expect(screen.getByRole("button", { name: "Hide source" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Hide source" })).toBeTruthy();
     expect(screen.queryByText(/\$ pwd/)).toBeNull();
     await userEvent.click(summary);
     restored.unmount();
@@ -164,7 +168,7 @@ describe("MessageView", () => {
     closed.unmount();
     show({ ...message, id: "another-message" });
     expect(await screen.findByText(/\$ pwd/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Source" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Source" })).toBeTruthy();
   });
 
   it("keeps the disclosures from a streamed stretch when history gives it a new id", async () => {
@@ -455,6 +459,18 @@ describe("bot activity", () => {
     show(botMessage([ran], { incomplete: true }));
     const article = await screen.findByRole("article", { name: "Atlas said" });
     expect(within(article).getByText("Didn't finish")).toBeTruthy();
+    expect(within(article).queryByText("Worked without writing a reply.")).toBeNull();
+  });
+
+  it("shows a browser takeover note instead of the worked-without-reply fallback", async () => {
+    show(botMessage([
+      { type: "step-start" },
+      reasoning,
+      ran,
+      { type: "data-takeover", data: { by: "Admin", epoch: 1, message: "Admin took control of the browser." } },
+    ] as ChatMessage["parts"]));
+    const article = await screen.findByRole("article", { name: "Atlas said" });
+    expect(within(article).getByText("Admin took control of the browser.")).toBeTruthy();
     expect(within(article).queryByText("Worked without writing a reply.")).toBeNull();
   });
 });
