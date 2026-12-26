@@ -9,6 +9,7 @@ import type { Coordinator } from "./coordinator.ts";
 import { dimensions, terminalCommand, type TerminalOptions } from "./terminal.ts";
 
 const maxBytes = 256 * 1024 * 1024;
+const sessionTtl = 10 * 60 * 1000;
 const history = 128 * 1024;
 const path = z.string().max(4096).regex(/^\/[^\0]+$/).refine(p => p.split("/").slice(1).every(part => part && part !== "." && part !== ".."));
 const id = z.uuid();
@@ -19,6 +20,7 @@ const command = z.discriminatedUnion("action", [
   z.object({ action: z.literal("read"), id, cursor: z.int().nonnegative() }),
   z.object({ action: z.literal("close"), id }),
   z.object({ action: z.literal("upload"), path, size: z.int().min(1).max(maxBytes) }),
+  z.object({ action: z.literal("status"), id }),
   z.object({ action: z.literal("finish"), id }),
   z.object({ action: z.literal("download"), path }),
 ]);
@@ -43,6 +45,8 @@ interface Upload extends Session {
   size: number;
   offset: number;
   busy: boolean;
+  cancel: AbortController;
+  finishing?: Promise<void>;
   writer: WritableStreamDefaultWriter<Uint8Array>;
   stored: Promise<unknown>;
 }
@@ -92,26 +96,38 @@ async function read(shell: Shell, cursor: number, signal: AbortSignal) {
 
 export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinator, computer: (id: string) => Promise<Computer>) {
   const sessions = new Map<string, Shell | Upload>();
+  // A lost reply can be checked without tying up a live session or retaining the bytes.
+  const completed = new Map<string, Pick<Upload, "owner" | "path" | "size" | "expires">>();
   const cleanupFailed = () => ctx.log("coordinator", "Could not clean up a workspace resource.");
   const remove = (key: string) => ctx.objects.delete(key).catch(cleanupFailed);
+  function discard(key: string, item: Session) {
+    sessions.delete(key);
+    void item.close().catch(cleanupFailed);
+  }
   const expire = setInterval(() => {
+    const now = ctx.now();
     for (const [key, item] of sessions) {
-      if (item.expires > Date.now()) continue;
-      sessions.delete(key);
-      void item.close().catch(cleanupFailed);
+      if (item.expires <= now) discard(key, item);
     }
+    for (const [key, item] of completed) if (item.expires <= now) completed.delete(key);
   }, 15000);
   expire.unref();
   ctx.onShutdown(async () => {
     clearInterval(expire);
     await Promise.allSettled(Array.from(sessions.values(), item => item.close()));
     sessions.clear();
+    completed.clear();
   }, "compute");
 
   function find(key: string, user: string) {
     const item = sessions.get(key);
     if (!item || item.owner !== user) throw notFound("Workspace session");
-    item.expires = Date.now() + 600000;
+    const now = ctx.now();
+    if (item.expires <= now) {
+      discard(key, item);
+      throw notFound("Workspace session");
+    }
+    item.expires = now + sessionTtl;
     return item;
   }
 
@@ -135,6 +151,33 @@ export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinat
     return { handle, release };
   }
 
+  // Once finish is accepted, only an explicit close, expiry or shutdown cancels it.
+  // A disconnect does not tell us whether the caller received the result.
+  async function publish(id: string, item: Upload, computerId: string) {
+    const { signal } = item.cancel;
+    try {
+      await item.writer.close();
+      await item.stored;
+      signal.throwIfAborted();
+      const { handle, release } = await lease(computerId, signal);
+      try {
+        if (!handle.loadFile) throw new HttpError(501, "unsupported", "This computer cannot import files.");
+        await handle.loadFile(item.key, item.path, { maxBytes: item.size, signal });
+        if (completed.size >= 1024) completed.delete(completed.keys().next().value!);
+        completed.set(id, { owner: item.owner, path: item.path, size: item.size, expires: ctx.now() + sessionTtl });
+      } finally { await release().catch(cleanupFailed); }
+    } catch (error) {
+      if (signal.aborted) throw new HttpError(409, "cancelled", "The upload was cancelled.");
+      if (error instanceof ImportError) {
+        throw new HttpError(error.reason === "exists" ? 409 : error.reason === "timeout" ? 504 : 422, error.reason, error.message);
+      }
+      throw error;
+    } finally {
+      sessions.delete(id);
+      await remove(item.key);
+    }
+  }
+
   let opening = 0;
   app.post("/api/computers/:id/workspace", async c => {
     const user = owner(c);
@@ -147,7 +190,7 @@ export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinat
         throw new HttpError(429, "busy", "Close another session or try again later.");
       }
       const key = crypto.randomUUID();
-      const expires = Date.now() + 600000;
+      const expires = ctx.now() + sessionTtl;
       if (body.action === "upload") {
         if (/^\/(bin|boot|dev|etc|lib|lib32|lib64|libx32|proc|run|sbin|sys|usr)\//.test(body.path) || !body.path.slice(1).includes("/")) {
           throw new HttpError(403, "readonly", "Choose a writable folder.");
@@ -155,14 +198,24 @@ export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinat
         const stream = new TransformStream<Uint8Array, Uint8Array>();
         const writer = stream.writable.getWriter();
         const object = "computer-transfers/" + key;
-        const stored = ctx.objects.put(object, stream.readable);
-        void stored.catch(() => writer.abort().catch(cleanupFailed));
-        sessions.set(key, {
+        const cancel = new AbortController();
+        const stored = ctx.objects.put(object, stream.readable, { signal: cancel.signal });
+        const upload: Upload = {
           owner: user, expires, kind: "upload", path: body.path, size: body.size, offset: 0, busy: false, writer, stored, key: object,
+          cancel,
           async close() {
+            cancel.abort();
+            if (this.finishing) {
+              await Promise.allSettled([this.finishing]);
+              return;
+            }
             await Promise.allSettled([writer.abort(), stored]);
             await remove(object);
           },
+        };
+        sessions.set(key, upload);
+        void stored.catch(() => {
+          if (!upload.finishing && sessions.get(key) === upload) discard(key, upload);
         });
         return c.json({ id: key });
       }
@@ -181,7 +234,7 @@ export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinat
           proc.onData(data => append(shell, data));
           proc.onClose(() => {
             shell.ended = true;
-            shell.expires = Date.now() + 30000;
+            shell.expires = ctx.now() + 30000;
             for (const wake of shell.readers) wake();
             void release().catch(cleanupFailed);
           });
@@ -228,30 +281,30 @@ export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinat
       }
     }
 
+    const receipt = completed.get(body.id);
+    if (receipt && receipt.owner === user && receipt.expires > ctx.now()) {
+      if (body.action === "status") return c.json({ offset: receipt.size, size: receipt.size, path: receipt.path, state: "complete" });
+      if (body.action === "finish") return c.json({ ok: true });
+      if (body.action === "close") {
+        completed.delete(body.id);
+        return c.json({ ok: true });
+      }
+    }
     const item = find(body.id, user);
     if (body.action === "close") {
       sessions.delete(body.id);
       await item.close();
       return c.json({ ok: true });
     }
+    if (body.action === "status") {
+      if (item.kind !== "upload") throw notFound("Upload");
+      return c.json({ offset: item.offset, size: item.size, path: item.path, state: item.finishing ? "finishing" : "uploading" });
+    }
     if (body.action === "finish" && item.kind === "upload") {
       if (item.busy || item.offset !== item.size) throw new HttpError(409, "incomplete", "The upload is incomplete.");
-      sessions.delete(body.id);
-      try {
-        await item.writer.close();
-        await item.stored;
-        const { handle, release } = await lease(computerId, signal);
-        try {
-          if (!handle.loadFile) throw new HttpError(501, "unsupported", "This computer cannot import files.");
-          await handle.loadFile(item.key, item.path, { maxBytes: item.size, signal });
-        } catch (error) {
-          if (error instanceof ImportError) {
-            throw new HttpError(error.reason === "exists" ? 409 : error.reason === "timeout" ? 504 : 422, error.reason, error.message);
-          }
-          throw error;
-        } finally { await release(); }
-        return c.json({ ok: true });
-      } finally { await item.close(); }
+      item.finishing ??= publish(body.id, item, computerId);
+      await item.finishing;
+      return c.json({ ok: true });
     }
     if (item.kind !== "shell" || body.action === "finish") throw notFound("Workspace session");
     if (body.action === "read") return c.json(await read(item, body.cursor, signal));
@@ -262,17 +315,23 @@ export function registerWorkspace(app: Hono, ctx: AppContext, service: Coordinat
   });
 
   app.post("/api/computers/:id/workspace/:upload/:offset", async c => {
-    const item = find(c.req.param("upload"), owner(c));
+    const key = c.req.param("upload");
+    const user = owner(c);
+    const item = find(key, user);
     if (item.kind !== "upload") throw notFound("Upload");
-    if (item.busy || String(item.offset) !== c.req.param("offset")) throw new HttpError(409, "offset", "The upload position has changed.");
+    // Never hold the write lock while a stalled client is still sending the request.
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    if (find(key, user) !== item || item.busy || item.finishing || String(item.offset) !== c.req.param("offset")) {
+      throw new HttpError(409, "offset", "The upload position has changed.");
+    }
+    if (!bytes.length || bytes.length > 524288 || bytes.length + item.offset > item.size) {
+      throw new HttpError(400, "size", "Invalid upload chunk size.");
+    }
     item.busy = true;
     try {
-      const bytes = new Uint8Array(await c.req.arrayBuffer());
-      if (!bytes.length || bytes.length > 524288 || bytes.length + item.offset > item.size) {
-        throw new HttpError(400, "size", "Invalid upload chunk size.");
-      }
       await item.writer.write(bytes);
       item.offset += bytes.length;
+      item.expires = ctx.now() + sessionTtl;
       return c.json({ offset: item.offset });
     } finally { item.busy = false; }
   });

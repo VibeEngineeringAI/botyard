@@ -237,6 +237,42 @@ describe("ComputerFiles", () => {
     expect(kinds).toEqual(["begin", "piece", "publish"]);
   });
 
+  it("pauses and resumes a multi-file batch at the first unacknowledged byte", async () => {
+    const user = userEvent.setup();
+    const smallFileCommands = serveUploads();
+    const original = getFetch();
+    const writes: number[] = [];
+    const actions: string[] = [];
+    const size = 65536;
+    setFetch(async (url, init) => {
+      if (!String(url).includes("/workspace")) return original(url, init);
+      if (init?.body instanceof Blob) {
+        const offset = Number(String(url).split("/").pop());
+        writes.push(offset);
+        if (writes.length === 2) return new Promise<Response>((_, reject) => {
+          init.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+        return Response.json({ offset: offset + init.body.size });
+      }
+      const { action } = JSON.parse(String(init?.body));
+      actions.push(action);
+      if (action === "status") return Response.json({ offset: 32768, state: "uploading", size, path: "/home/bot/first.bin" });
+      return Response.json({ id: "batch" });
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    await user.upload(picker(), [new File([new Uint8Array(size)], "first.bin"), new File(["b"], "second.txt")]);
+    await vi.waitFor(() => expect(writes).toEqual([0, 32768]));
+    await user.click(screen.getByRole("button", { name: "Pause" }));
+    expect(await screen.findByText("Upload paused.")).toBeTruthy();
+    expect(smallFileCommands).toHaveLength(0);
+    await user.click(screen.getByRole("button", { name: "Resume" }));
+    expect(await screen.findByText("Uploaded 2 files.")).toBeTruthy();
+    expect(writes).toEqual([0, 32768, 32768]);
+    expect(actions).toEqual(["upload", "status", "finish"]);
+    expect(smallFileCommands).toEqual(["begin", "piece", "publish"]);
+  });
+
   it("cancels an upload, and cleans up", async () => {
     const user = userEvent.setup();
     const kinds = serveUploads();

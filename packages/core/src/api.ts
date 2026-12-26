@@ -190,6 +190,7 @@
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
  *   POST   /api/computers/:id/workspace   { action, ... } -> JSON or binary download   [admin]
  *          open(cols, rows) and upload(path, size) return { id }. Transfers are limited to 256 MiB per file.
+ *          status(id) returns { path, size, offset, state: "uploading" | "finishing" | "complete" } for resumable uploads.
  *          read(id, cursor) returns { cursor, data (base64), truncated, ended }. download(path) returns file bytes.
  *          input(id, data), resize(id, cols, rows), finish(id) and close(id) return { ok: true }.
  *   POST   /api/computers/:id/workspace/:upload/:offset   binary chunk (1–524288 bytes) -> { offset: number } (next byte)   [admin]

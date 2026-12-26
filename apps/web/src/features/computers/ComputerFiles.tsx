@@ -24,10 +24,9 @@ import {
   renameEntry,
   type FileEntry,
   type FolderListing,
-  type TransferOptions,
 } from "./guestFiles.ts";
 import { MAX_UPLOAD_FILES } from "./guestUpload.ts";
-import { TRANSFER_LIMIT, downloadWorkspaceFile, uploadWorkspaceFile } from "./workspaceFiles.ts";
+import { InterruptedUpload, TRANSFER_LIMIT, downloadWorkspaceFile, uploadWorkspaceFile, type TransferPhase, type WorkspaceTransferOptions } from "./workspaceFiles.ts";
 import { canOperate } from "./model.ts";
 import { oneShot } from "./oneShot.ts";
 
@@ -49,6 +48,7 @@ interface Transfer {
   done: number;
   total: number;
   cancelled: boolean;
+  phase?: TransferPhase;
   controller: AbortController;
 }
 
@@ -96,13 +96,14 @@ function FileManager({ computer }: { computer: Computer }) {
   };
 
   const [transfer, setTransfer] = useState<Transfer | null>(null);
+  const [paused, setPaused] = useState<{ folder: string; files: File[]; interruption: InterruptedUpload } | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
 
   /** Runs one upload or download with its progress shown. It goes on when the person looks at something else. */
-  const track = async (work: (step: (label: string, total: number) => TransferOptions, signal: AbortSignal) => Promise<void>) => {
+  const track = async (work: (step: (label: string, total: number) => WorkspaceTransferOptions, signal: AbortSignal) => Promise<void>) => {
     const controller = new AbortController();
-    const step = (label: string, total: number): TransferOptions => {
+    const step = (label: string, total: number): WorkspaceTransferOptions => {
       setTransfer({ label, done: 0, total, cancelled: controller.signal.aborted, controller });
       return {
         signal: controller.signal,
@@ -111,6 +112,7 @@ function FileManager({ computer }: { computer: Computer }) {
           const now = client.getQueryData<List<Computer>>(qk.computers.list)?.items.find((c) => c.id === computer.id);
           return !now || canOperate(now);
         },
+        onPhase: (phase) => setTransfer(t => t && t.phase !== phase ? { ...t, phase } : t),
         onProgress: (done, all) => setTransfer((t) => t && { ...t, done, total: all }),
       };
     };
@@ -144,6 +146,10 @@ function FileManager({ computer }: { computer: Computer }) {
             sent.push(file.name);
           } catch (error) {
             if (isSessionChanged(error)) throw error;
+            if (error instanceof InterruptedUpload) {
+              setPaused({ folder: into, files: files.slice(i), interruption: error });
+              break;
+            }
             if (signal.aborted) break;
             failed.push({ name: file.name, reason: errorMessage(error) });
           }
@@ -166,7 +172,7 @@ function FileManager({ computer }: { computer: Computer }) {
   });
 
   const transferring = upload.isPending || download.isPending;
-  const canUpload = !locked && !!folder.data && !preview && !transferring;
+  const canUpload = !paused && !locked && !!folder.data && !preview && !transferring;
   const startUpload = (files: File[]) => {
     if (!files.length || !canUpload) return;
     if (files.length > MAX_UPLOAD_FILES) return toast.error(`Choose at most ${MAX_UPLOAD_FILES} files at a time.`);
@@ -276,6 +282,24 @@ function FileManager({ computer }: { computer: Computer }) {
         />
       </div>
 
+      {paused && !transfer && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-sunken px-3 py-2">
+          <div className="min-w-0 flex-1 basis-40">
+            <p role="status" className="m-0 text-sm font-medium text-ink">{paused.interruption.message}</p>
+            <p className="m-0 truncate text-xs text-subtle"><bdi>{paused.files[0]?.name}</bdi> · {bytes(paused.interruption.offset)} sent</p>
+            <p className="mt-1 mb-0 text-xs text-subtle">Resume within 10 minutes. After a reload, select the same file again.</p>
+          </div>
+          <Button size="sm" className="max-shell:min-h-11" variant="primary" disabled={transferring} onClick={() => {
+            setPaused(null);
+            upload.mutate({ folder: paused.folder, files: paused.files });
+          }}>Resume</Button>
+          <Button size="sm" className="max-shell:min-h-11" variant="ghost" onClick={() => {
+            paused.interruption.discard();
+            setPaused(null);
+          }}>Discard</Button>
+        </div>
+      )}
+
       {transfer && (
         <TransferStatus
           transfer={transfer}
@@ -338,26 +362,30 @@ function FileManager({ computer }: { computer: Computer }) {
 }
 
 function TransferStatus({ transfer, onCancel }: { transfer: Transfer; onCancel: () => void }) {
-  const { label, done, total, cancelled } = transfer;
+  const { label, done, total, cancelled, phase } = transfer;
   const percent = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
-  const publishing = done === total && total > 0 && label.startsWith("Uploading");
+  const publishing = phase === "saving";
+  const status = cancelled ? "Cancelling…" : phase === "retrying" ? "Retrying connection…"
+    : phase === "checking" ? "Checking for an unfinished upload…" : publishing ? "Copying to the computer…" : null;
   return (
-    <div className="flex items-center gap-3 border-b border-line px-3 py-2">
-      <div className="min-w-0 flex-1">
+    <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+      <div className="min-w-0 flex-1 basis-36">
         <p className="m-0 flex gap-2 text-[12px] text-subtle">
           <span className="min-w-0 flex-1 truncate" title={label}>
-            <bdi>{cancelled ? "Cancelling…" : label}</bdi>
+            <bdi>{label}</bdi>
           </span>
           <span className="shrink-0 font-mono">{publishing ? "Saving…" : percent + "%"}</span>
         </p>
-        {total >= 1024 * 1024 && <p className="m-0 text-xs text-subtle">
-          {publishing ? "Copying to the computer…" : bytes(done) + " of " + bytes(total)}
-        </p>}
+        {status ? <p role="status" className="m-0 text-xs text-subtle">{status}</p>
+          : total >= 1024 * 1024 && <p className="m-0 text-xs text-subtle">{bytes(done)} of {bytes(total)}</p>}
         <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} className="mt-1.5 h-1 overflow-hidden rounded-full bg-sunken">
           <div className="h-full bg-accent transition-[width] motion-reduce:transition-none" style={{ width: `${percent}%` }} />
         </div>
       </div>
-      <Button size="sm" disabled={cancelled} onClick={onCancel}>
+      {(phase === "uploading" || (phase === "retrying" && label.startsWith("Uploading") && done < total)) && (
+        <Button size="sm" className="max-shell:min-h-11" disabled={cancelled} onClick={() => transfer.controller.abort("pause")}>Pause</Button>
+      )}
+      <Button size="sm" className="max-shell:min-h-11" disabled={cancelled} onClick={onCancel}>
         Cancel
       </Button>
     </div>

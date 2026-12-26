@@ -74,8 +74,15 @@ it.skipIf(process.env.BOTYARD_TEST_VM !== "1")("retains an interactive PTY and t
       data.writeUInt32LE(n, 0);
       expected.update(data);
       expect((await send(upload.id, n)).status).toBe(200);
+      if (n === 0) {
+        expect(await ok({ action: "status", id: upload.id })).toEqual({ path, size, offset: data.length, state: "uploading" });
+        expect((await send(upload.id, 0)).status).toBe(409);
+      }
     }
     await ok({ action: "finish", id: upload.id });
+    expect(await ok({ action: "status", id: upload.id })).toEqual({ path, size, offset: size, state: "complete" });
+    await ok({ action: "finish", id: upload.id });
+    expect(await server.ctx.objects.head("computer-transfers/" + upload.id)).toBeNull();
     const duplicate = await ok({ action: "upload", path, size: data.length });
     expect((await send(duplicate.id, 0)).status).toBe(200);
     expect((await post({ action: "finish", id: duplicate.id })).status).toBe(409);
