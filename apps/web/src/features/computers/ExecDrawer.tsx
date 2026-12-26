@@ -1,3 +1,5 @@
+import { TerminalPanel } from "./InteractiveTerminal.tsx";
+import { useViewer } from "../../lib/viewer.tsx";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { Computer, ExecResult } from "@botyard/core";
 import { cn } from "../../lib/cn.ts";
@@ -11,11 +13,17 @@ import { useNow } from "./time.ts";
 
 const TIMEOUTS = [10, 30, 60, 300] as const;
 
+export function WorkspaceTerminal({ computer, inline }: { computer: Computer; inline?: boolean }) {
+  const { isAdmin } = useViewer();
+  const form = <ExecForm computer={computer} inline={inline} />;
+  return isAdmin ? <TerminalPanel computer={computer} inline={inline}>{form}</TerminalPanel> : form;
+}
+
 /** "Run a command" on one computer through POST /api/computers/:id/exec. */
 export function ExecDrawer({ computer, open, onClose }: { computer: Computer; open: boolean; onClose: () => void }) {
   return (
     <Drawer open={open} onClose={onClose} title={`Run a command on ${computer.name}`} className="shell:w-[min(640px,100vw)]">
-      {open && <ExecForm computer={computer} />}
+      {open && <WorkspaceTerminal key={computer.id} computer={computer} />}
     </Drawer>
   );
 }

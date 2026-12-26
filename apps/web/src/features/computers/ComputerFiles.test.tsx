@@ -8,7 +8,6 @@ import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { ComputerFiles } from "./ComputerFiles.tsx";
 import { createFolderCommand, deleteCommand, listCommand, PREVIEW_BYTES, readCommand, renameCommand } from "./guestFiles.ts";
-import { MAX_UPLOAD_BYTES } from "./guestUpload.ts";
 import { apiError, fakeApi } from "./testApi.ts";
 
 const computer = { id: "cmp_a", botId: "b", name: "atlas-01", state: "idle", leases: [] } as unknown as Computer;
@@ -218,10 +217,10 @@ describe("ComputerFiles", () => {
     const kinds = serveUploads((kind) => (kind === "begin" && ++begun === 2 ? exit(41) : undefined));
     renderWithProviders(<ComputerFiles computer={computer} />);
     await screen.findByRole("button", { name: /^work/ });
-    await user.upload(picker(), [new File(["a"], "a.txt"), new File(["b"], "notes.txt"), new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "big.bin")]);
+    await user.upload(picker(), [new File(["a"], "a.txt"), new File(["b"], "notes.txt"), Object.defineProperty(new File([], "big.bin"), "size", { value: 257 * 1024 * 1024 })]);
     expect(await screen.findByText("Uploaded a.txt.")).toBeTruthy();
     expect(screen.getByText("Couldn't upload notes.txt. Something with that name already exists.")).toBeTruthy();
-    expect(screen.getByText(/Couldn't upload big\.bin\. It is over 2 MiB/)).toBeTruthy();
+    expect(screen.getByText(/Couldn't upload big\.bin\. It is over 256 MiB/)).toBeTruthy();
     expect(kinds).toEqual(["begin", "piece", "publish", "begin"]);
     expect(screen.queryByRole("progressbar")).toBeNull();
   });

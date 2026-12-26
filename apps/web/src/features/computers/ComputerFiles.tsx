@@ -16,19 +16,18 @@ import {
   isSystemFolder,
   joinPath,
   listFolder,
-  MAX_DOWNLOAD_BYTES,
   mebibytes,
   nameProblem,
   normalizePath,
   parentPath,
   previewFile,
-  readFile,
   renameEntry,
   type FileEntry,
   type FolderListing,
   type TransferOptions,
 } from "./guestFiles.ts";
-import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, uploadFile } from "./guestUpload.ts";
+import { MAX_UPLOAD_FILES } from "./guestUpload.ts";
+import { TRANSFER_LIMIT, downloadWorkspaceFile, uploadWorkspaceFile } from "./workspaceFiles.ts";
 import { canOperate } from "./model.ts";
 import { oneShot } from "./oneShot.ts";
 
@@ -41,8 +40,8 @@ const filesKey = (computerId: string) => ["computer-files", computerId] as const
 /** Each read is a command that keeps the computer awake, so only the person's own clicks cause one. */
 const onDemand = { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 
-const DOWNLOAD_LIMIT = mebibytes(MAX_DOWNLOAD_BYTES);
-const UPLOAD_LIMIT = mebibytes(MAX_UPLOAD_BYTES);
+const DOWNLOAD_LIMIT = mebibytes(TRANSFER_LIMIT);
+const UPLOAD_LIMIT = mebibytes(TRANSFER_LIMIT);
 
 /** The upload or download under way. `done` and `total` are bytes of the current file. */
 interface Transfer {
@@ -128,7 +127,7 @@ function FileManager({ computer }: { computer: Computer }) {
   const download = useMutation({
     ...oneShot,
     mutationFn: (file: { path: string; name: string; size: number }) =>
-      track(async (step) => saveBlob(await readFile(computer.id, file.path, step(`Downloading ${file.name}`, file.size)), file.name)),
+      track(async (step) => saveBlob(await downloadWorkspaceFile(computer.id, file.path, file.size, step(`Downloading ${file.name}`, file.size)), file.name)),
     onError: (error) => toast.error(errorMessage(error)),
   });
 
@@ -141,7 +140,7 @@ function FileManager({ computer }: { computer: Computer }) {
         for (const [i, file] of files.entries()) {
           const label = `Uploading ${file.name}${files.length > 1 ? ` (${i + 1} of ${files.length})` : ""}`;
           try {
-            await uploadFile(computer.id, into, file, step(label, file.size));
+            await uploadWorkspaceFile(computer.id, into, file, step(label, file.size));
             sent.push(file.name);
           } catch (error) {
             if (isSessionChanged(error)) throw error;
@@ -188,8 +187,8 @@ function FileManager({ computer }: { computer: Computer }) {
       ...(entry.kind === "file"
         ? [
             {
-              label: entry.size > MAX_DOWNLOAD_BYTES ? `Download (over ${DOWNLOAD_LIMIT}, too large)` : "Download",
-              disabled: entry.size > MAX_DOWNLOAD_BYTES || transferring,
+              label: entry.size > TRANSFER_LIMIT ? `Download (over ${DOWNLOAD_LIMIT}, too large)` : "Download",
+              disabled: entry.size > TRANSFER_LIMIT || transferring,
               onSelect: () => download.mutate({ path: target, name: entry.name, size: entry.size }),
             },
           ]
@@ -340,7 +339,8 @@ function FileManager({ computer }: { computer: Computer }) {
 
 function TransferStatus({ transfer, onCancel }: { transfer: Transfer; onCancel: () => void }) {
   const { label, done, total, cancelled } = transfer;
-  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const percent = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+  const publishing = done === total && total > 0 && label.startsWith("Uploading");
   return (
     <div className="flex items-center gap-3 border-b border-line px-3 py-2">
       <div className="min-w-0 flex-1">
@@ -348,8 +348,11 @@ function TransferStatus({ transfer, onCancel }: { transfer: Transfer; onCancel: 
           <span className="min-w-0 flex-1 truncate" title={label}>
             <bdi>{cancelled ? "Cancelling…" : label}</bdi>
           </span>
-          <span className="shrink-0 font-mono">{percent}%</span>
+          <span className="shrink-0 font-mono">{publishing ? "Saving…" : percent + "%"}</span>
         </p>
+        {total >= 1024 * 1024 && <p className="m-0 text-xs text-subtle">
+          {publishing ? "Copying to the computer…" : bytes(done) + " of " + bytes(total)}
+        </p>}
         <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} className="mt-1.5 h-1 overflow-hidden rounded-full bg-sunken">
           <div className="h-full bg-accent transition-[width] motion-reduce:transition-none" style={{ width: `${percent}%` }} />
         </div>
@@ -507,7 +510,7 @@ function Preview({
   useEffect(() => back.current?.focus(), []);
   // Links have the size of the link itself; only reading one tells the file's.
   const size = query.data?.size ?? (entry.kind === "file" ? entry.size : undefined);
-  const tooLarge = size !== undefined && size > MAX_DOWNLOAD_BYTES;
+  const tooLarge = size !== undefined && size > TRANSFER_LIMIT;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-line px-2 py-2">

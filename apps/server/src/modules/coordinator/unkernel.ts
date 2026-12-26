@@ -9,7 +9,7 @@ import type { ChildEvent, ControlMessage, Reply, Request } from "./kernel-child.
 import { parseMemorySavesEnabled } from "./memory-save.ts";
 import type { NetPolicySpec } from "./netfilter.ts";
 import { MiB, type PreparedDisk } from "./disk.ts";
-import { deadline, monotonicMs, SpawnError, type CdpPipe, type ComputerProvider, type Guest, type GuestStats, type MemorySaveResult, type RestoreMemoryOptions } from "./provider.ts";
+import { deadline, monotonicMs, ExportError, ImportError, SpawnError, type CdpPipe, type ComputerProvider, type Guest, type GuestStats, type MemorySaveResult, type RestoreMemoryOptions } from "./provider.ts";
 import { createGuestProcessController, type GuestProcessController } from "./stdio-pipe.ts";
 
 /**
@@ -444,7 +444,10 @@ export class UnkernelProvider implements ComputerProvider {
             debugError: scrubSecrets(reply.debugError),
           });
         }
-        waiter?.reject(reply.spawnReason ? new SpawnError(reply.spawnReason) : new Error(reply.error));
+        waiter?.reject(reply.spawnReason ? new SpawnError(reply.spawnReason)
+          : reply.importReason ? new ImportError(reply.importReason)
+          : reply.exportReason ? new ExportError(reply.exportReason)
+          : new Error(reply.error));
       } else {
         waiter?.resolve(reply.value);
       }

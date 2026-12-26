@@ -11,7 +11,7 @@ import { canOperate } from "../computers/model.ts";
 import { oneShot } from "../computers/oneShot.ts";
 import { LazyPart } from "./LazyPart.tsx";
 
-const Terminal = lazyPage(() => import("../computers/ExecDrawer.tsx"), "ExecForm");
+const Terminal = lazyPage(() => import("../computers/ExecDrawer.tsx"), "WorkspaceTerminal");
 const Files = lazyPage(() => import("../computers/ComputerFiles.tsx"), "ComputerFiles");
 
 const labels = { details: "Details", browser: "Browser", terminal: "Terminal", files: "Files" };
