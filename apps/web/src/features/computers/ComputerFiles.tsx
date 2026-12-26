@@ -1,12 +1,15 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Computer } from "@botyard/core";
-import { errorMessage } from "../../lib/api.ts";
+import { errorMessage, type List } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { bytes } from "../../lib/format.ts";
 import { LocalTime } from "../../lib/LocalTime.tsx";
+import { qk } from "../../lib/queryKeys.ts";
+import { isSessionChanged } from "../../lib/session.ts";
 import { CopyButton } from "../../ui/CopyButton.tsx";
 import { Button, CodeBlock, Dialog, EmptyState, Field, Icon, IconButton, Input, Menu, QueryState, useToast, type MenuItem } from "../../ui/index.ts";
+import { UploadIcon } from "../../ui/libraryIcons.tsx";
 import {
   createFolder,
   deleteEntry,
@@ -14,6 +17,7 @@ import {
   joinPath,
   listFolder,
   MAX_DOWNLOAD_BYTES,
+  mebibytes,
   nameProblem,
   normalizePath,
   parentPath,
@@ -22,7 +26,10 @@ import {
   renameEntry,
   type FileEntry,
   type FolderListing,
+  type TransferOptions,
 } from "./guestFiles.ts";
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, uploadFile } from "./guestUpload.ts";
+import { canOperate } from "./model.ts";
 import { oneShot } from "./oneShot.ts";
 
 /**
@@ -34,14 +41,24 @@ const filesKey = (computerId: string) => ["computer-files", computerId] as const
 /** Each read is a command that keeps the computer awake, so only the person's own clicks cause one. */
 const onDemand = { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 
-/** The states with a computer to ask. A command sent in any other would boot it. */
-const ANSWERING: ReadonlySet<Computer["state"]> = new Set(["ready", "busy", "idle"]);
+const DOWNLOAD_LIMIT = mebibytes(MAX_DOWNLOAD_BYTES);
+const UPLOAD_LIMIT = mebibytes(MAX_UPLOAD_BYTES);
+
+/** The upload or download under way. `done` and `total` are bytes of the current file. */
+interface Transfer {
+  label: string;
+  done: number;
+  total: number;
+  cancelled: boolean;
+  controller: AbortController;
+}
 
 type Asking = { type: "go" } | { type: "new-folder" } | { type: "rename"; entry: FileEntry } | { type: "delete"; entry: FileEntry };
 
 /** Browse the files on a running computer. For admins: it works through the admin-only command route. */
 export function ComputerFiles({ computer }: { computer: Computer }) {
-  if (!ANSWERING.has(computer.state)) {
+  // A command sent in any other state would boot the computer.
+  if (!canOperate(computer)) {
     return (
       <EmptyState title="Files aren't available" icon={<FolderIcon />}>
         They can be browsed while {computer.name} is running.
@@ -79,11 +96,91 @@ function FileManager({ computer }: { computer: Computer }) {
     region.current?.focus();
   };
 
+  const [transfer, setTransfer] = useState<Transfer | null>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+
+  /** Runs one upload or download with its progress shown. It goes on when the person looks at something else. */
+  const track = async (work: (step: (label: string, total: number) => TransferOptions, signal: AbortSignal) => Promise<void>) => {
+    const controller = new AbortController();
+    const step = (label: string, total: number): TransferOptions => {
+      setTransfer({ label, done: 0, total, cancelled: controller.signal.aborted, controller });
+      return {
+        signal: controller.signal,
+        // Read from the cache, since this component is gone by the time a stopped computer's files are.
+        mayRun: () => {
+          const now = client.getQueryData<List<Computer>>(qk.computers.list)?.items.find((c) => c.id === computer.id);
+          return !now || canOperate(now);
+        },
+        onProgress: (done, all) => setTransfer((t) => t && { ...t, done, total: all }),
+      };
+    };
+    try {
+      await work(step, controller.signal);
+    } catch (error) {
+      if (isSessionChanged(error)) return; // Not for whoever is signed in now.
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      setTransfer(null);
+    }
+  };
+
   const download = useMutation({
     ...oneShot,
-    mutationFn: async (file: { path: string; name: string }) => saveBlob(await readFile(computer.id, file.path), file.name),
+    mutationFn: (file: { path: string; name: string; size: number }) =>
+      track(async (step) => saveBlob(await readFile(computer.id, file.path, step(`Downloading ${file.name}`, file.size)), file.name)),
     onError: (error) => toast.error(errorMessage(error)),
   });
+
+  const upload = useMutation({
+    ...oneShot,
+    mutationFn: ({ folder: into, files }: { folder: string; files: File[] }) =>
+      track(async (step, signal) => {
+        const sent: string[] = [];
+        const failed: { name: string; reason: string }[] = [];
+        for (const [i, file] of files.entries()) {
+          const label = `Uploading ${file.name}${files.length > 1 ? ` (${i + 1} of ${files.length})` : ""}`;
+          try {
+            await uploadFile(computer.id, into, file, step(label, file.size));
+            sent.push(file.name);
+          } catch (error) {
+            if (isSessionChanged(error)) throw error;
+            if (signal.aborted) break;
+            failed.push({ name: file.name, reason: errorMessage(error) });
+          }
+        }
+        if (sent.length) toast.success(sent.length === 1 ? `Uploaded ${sent[0]}.` : `Uploaded ${sent.length} files.`);
+        if (failed.length) {
+          toast.error(
+            <>
+              {failed.map(({ name, reason }, i) => (
+                <span key={i} className="block break-words">
+                  Couldn't upload {name}. {reason}
+                </span>
+              ))}
+            </>,
+          );
+        }
+      }),
+    onError: (error) => toast.error(errorMessage(error)),
+    onSettled: () => void client.invalidateQueries({ queryKey: [...filesKey(computer.id), "folder"] }),
+  });
+
+  const transferring = upload.isPending || download.isPending;
+  const canUpload = !locked && !!folder.data && !preview && !transferring;
+  const startUpload = (files: File[]) => {
+    if (!files.length || !canUpload) return;
+    if (files.length > MAX_UPLOAD_FILES) return toast.error(`Choose at most ${MAX_UPLOAD_FILES} files at a time.`);
+    upload.mutate({ folder: here, files });
+  };
+
+  // Always taken when it is a file, or dropping one where it can't go would make the browser leave the page to open it.
+  const onDrag = (event: DragEvent) => {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = canUpload ? "copy" : "none";
+    setDragging(canUpload);
+  };
 
   const itemActions = (at: string, entry: FileEntry): MenuItem[] => {
     const target = joinPath(at, entry.name);
@@ -91,9 +188,9 @@ function FileManager({ computer }: { computer: Computer }) {
       ...(entry.kind === "file"
         ? [
             {
-              label: entry.size > MAX_DOWNLOAD_BYTES ? "Download (over 1 MiB, too large)" : "Download",
-              disabled: entry.size > MAX_DOWNLOAD_BYTES || download.isPending,
-              onSelect: () => download.mutate({ path: target, name: entry.name }),
+              label: entry.size > MAX_DOWNLOAD_BYTES ? `Download (over ${DOWNLOAD_LIMIT}, too large)` : "Download",
+              disabled: entry.size > MAX_DOWNLOAD_BYTES || transferring,
+              onSelect: () => download.mutate({ path: target, name: entry.name, size: entry.size }),
             },
           ]
         : []),
@@ -111,12 +208,52 @@ function FileManager({ computer }: { computer: Computer }) {
   };
 
   return (
-    <section ref={region} tabIndex={-1} aria-label={`Files on ${computer.name}`} className="@container flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border border-line bg-surface outline-none">
+    <section
+      ref={region}
+      tabIndex={-1}
+      aria-label={`Files on ${computer.name}`}
+      className={cn(
+        "@container flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border bg-surface outline-none",
+        dragging ? "border-accent" : "border-line",
+      )}
+      onDragEnter={onDrag}
+      onDragOver={onDrag}
+      onDragLeave={(event) => {
+        if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setDragging(false);
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.types.includes("Files")) return;
+        event.preventDefault();
+        setDragging(false);
+        startUpload([...event.dataTransfer.files]);
+      }}
+    >
       <div className="flex items-center gap-1 border-b border-line px-2 py-1.5">
         <IconButton label="Home folder" size="sm" className="touch-target" onClick={() => open(null)}>
           <HomeIcon />
         </IconButton>
         <Breadcrumbs path={here} onOpen={open} />
+        <input
+          ref={picker}
+          type="file"
+          multiple
+          hidden
+          aria-label="Files to upload"
+          onChange={(event) => {
+            const files = [...(event.target.files ?? [])];
+            event.target.value = ""; // So that choosing the same file again counts as a change.
+            startUpload(files);
+          }}
+        />
+        <IconButton
+          label={`Upload files (up to ${UPLOAD_LIMIT} each)`}
+          size="sm"
+          className="touch-target"
+          disabled={!canUpload}
+          onClick={() => picker.current?.click()}
+        >
+          <UploadIcon size={16} />
+        </IconButton>
         <IconButton
           label="Refresh"
           size="sm"
@@ -140,13 +277,24 @@ function FileManager({ computer }: { computer: Computer }) {
         />
       </div>
 
+      {transfer && (
+        <TransferStatus
+          transfer={transfer}
+          onCancel={() => {
+            transfer.controller.abort();
+            setTransfer((t) => t && { ...t, cancelled: true });
+          }}
+        />
+      )}
+
       {preview ? (
         <Preview
           computerId={computer.id}
           path={preview.path}
           entry={preview.entry}
           downloading={download.isPending}
-          onDownload={() => download.mutate({ path: preview.path, name: preview.entry.name })}
+          busy={transferring}
+          onDownload={() => download.mutate({ path: preview.path, name: preview.entry.name, size: preview.entry.size })}
           onBack={() => {
             setReturnTo(preview.entry.name);
             setPreview(null);
@@ -159,6 +307,7 @@ function FileManager({ computer }: { computer: Computer }) {
               <Listing
                 listing={listing}
                 showHidden={showHidden}
+                emptyHint={locked ? undefined : "Drop files here, or use the upload button above."}
                 focusName={returnTo}
                 onShowHidden={() => setShowHidden(true)}
                 onOpen={(entry) => {
@@ -186,6 +335,29 @@ function FileManager({ computer }: { computer: Computer }) {
         />
       )}
     </section>
+  );
+}
+
+function TransferStatus({ transfer, onCancel }: { transfer: Transfer; onCancel: () => void }) {
+  const { label, done, total, cancelled } = transfer;
+  const percent = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  return (
+    <div className="flex items-center gap-3 border-b border-line px-3 py-2">
+      <div className="min-w-0 flex-1">
+        <p className="m-0 flex gap-2 text-[12px] text-subtle">
+          <span className="min-w-0 flex-1 truncate" title={label}>
+            <bdi>{cancelled ? "Cancelling…" : label}</bdi>
+          </span>
+          <span className="shrink-0 font-mono">{percent}%</span>
+        </p>
+        <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} className="mt-1.5 h-1 overflow-hidden rounded-full bg-sunken">
+          <div className="h-full bg-accent transition-[width] motion-reduce:transition-none" style={{ width: `${percent}%` }} />
+        </div>
+      </div>
+      <Button size="sm" disabled={cancelled} onClick={onCancel}>
+        Cancel
+      </Button>
+    </div>
   );
 }
 
@@ -226,6 +398,7 @@ function Breadcrumbs({ path, onOpen }: { path: string | null; onOpen: (path: str
 function Listing({
   listing,
   showHidden,
+  emptyHint,
   focusName,
   onShowHidden,
   onOpen,
@@ -233,6 +406,7 @@ function Listing({
 }: {
   listing: FolderListing;
   showHidden: boolean;
+  emptyHint?: string;
   focusName: string | null;
   onShowHidden: () => void;
   onOpen: (entry: FileEntry) => void;
@@ -251,7 +425,9 @@ function Listing({
           title={hidden > 0 ? "Only hidden files here" : "This folder is empty"}
           icon={<FolderIcon />}
           action={hidden > 0 ? <Button size="sm" onClick={onShowHidden}>Show hidden files</Button> : undefined}
-        />
+        >
+          {emptyHint}
+        </EmptyState>
       ) : (
         <ul aria-label="Files and folders" className="m-0 list-none p-1">
           {shown.map((entry, i) => (
@@ -307,6 +483,7 @@ function Preview({
   path,
   entry,
   downloading,
+  busy,
   onDownload,
   onBack,
 }: {
@@ -314,6 +491,8 @@ function Preview({
   path: string;
   entry: FileEntry;
   downloading: boolean;
+  /** Another file is on its way. */
+  busy: boolean;
   onDownload: () => void;
   onBack: () => void;
 }) {
@@ -344,7 +523,7 @@ function Preview({
         {query.data?.text && (
           <CopyButton value={query.data.text} label={query.data.truncated ? "the shown text" : "the file's text"} />
         )}
-        <Button size="sm" loading={downloading} disabled={tooLarge} title={tooLarge ? "Files over 1 MiB can't be downloaded here." : undefined} onClick={onDownload}>
+        <Button size="sm" loading={downloading} disabled={tooLarge || busy} title={tooLarge ? `Files over ${DOWNLOAD_LIMIT} can't be downloaded here.` : undefined} onClick={onDownload}>
           Download
         </Button>
       </div>
@@ -353,7 +532,7 @@ function Preview({
           {(file) =>
             file.text === null ? (
               <EmptyState title="No preview" icon={<Icon.File />}>
-                This file isn't text.{tooLarge ? " It is over 1 MiB, so ask the bot to share it in the chat." : " Download it to open it."}
+                This file isn't text.{tooLarge ? ` It is over ${DOWNLOAD_LIMIT}, so ask the bot to share it in the chat.` : " Download it to open it."}
               </EmptyState>
             ) : file.text === "" ? (
               <EmptyState title="This file is empty" icon={<Icon.File />} />

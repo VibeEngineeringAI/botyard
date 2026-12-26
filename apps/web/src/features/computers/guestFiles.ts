@@ -8,7 +8,7 @@
  */
 import type { ExecResult } from "@botyard/core";
 import { api } from "../../lib/api.ts";
-import { captureSession, isCurrentSession, type SessionTicket } from "../../lib/session.ts";
+import { captureSession, isCurrentSession, withinSession, type SessionTicket } from "../../lib/session.ts";
 
 /** Entries read from one folder. With 255-byte names, twice over for links, this stays inside the server's 256 KiB of output. */
 export const MAX_ENTRIES = 400;
@@ -16,7 +16,9 @@ export const MAX_ENTRIES = 400;
 export const CHUNK_BYTES = 180 * 1024;
 export const PREVIEW_BYTES = 128 * 1024;
 /** Each chunk is its own command and lease on the computer, so large files are refused rather than pulled through in pieces. */
-export const MAX_DOWNLOAD_BYTES = 1024 * 1024;
+export const MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024;
+/** A limit as people read it: "5 MiB". */
+export const mebibytes = (limit: number) => `${limit / 1024 / 1024} MiB`;
 const TIMEOUT_MS = 15_000;
 
 /** Printed before any answer: a login shell runs the computer's own profile first, which may print too. */
@@ -59,9 +61,12 @@ export interface FilePreview {
 
 /** A failure with a sentence for the person. */
 export class ComputerFilesError extends Error {
-  constructor(message: string) {
+  /** The command was cut off, so it may or may not have done its work. */
+  readonly unsure: boolean;
+  constructor(message: string, unsure = false) {
     super(message);
     this.name = "ComputerFilesError";
+    this.unsure = unsure;
   }
 }
 
@@ -82,7 +87,7 @@ export function normalizePath(input: string): string | null {
   return `/${parts.join("/")}`;
 }
 
-function quotePath(path: string): string {
+export function quotePath(path: string): string {
   const clean = normalizePath(path);
   if (clean === null) throw new ComputerFilesError("Enter a full path, starting with /.");
   return shellQuote(clean);
@@ -113,7 +118,7 @@ export function isSystemFolder(path: string): boolean {
   return path === "/" || SYSTEM_FOLDERS.has(path.split("/")[1] ?? "");
 }
 
-const EXIT = { missing: 40, exists: 41, denied: 42, folder: 43, special: 44, notFolder: 45, notEmpty: 46 } as const;
+export const EXIT = { missing: 40, exists: 41, denied: 42, folder: 43, special: 44, notFolder: 45, notEmpty: 46, readOnly: 47, notSaved: 48, interrupted: 49 } as const;
 
 const EXIT_MESSAGES: Record<number, string> = {
   [EXIT.missing]: "It isn't there any more.",
@@ -123,6 +128,9 @@ const EXIT_MESSAGES: Record<number, string> = {
   [EXIT.special]: "It isn't a regular file, so it can't be read.",
   [EXIT.notFolder]: "It isn't a folder.",
   [EXIT.notEmpty]: "The folder isn't empty. Only empty folders can be deleted here.",
+  [EXIT.readOnly]: "The computer's user isn't allowed to add files to this folder.",
+  [EXIT.notSaved]: "The computer couldn't save the file. Its disk may be full.",
+  [EXIT.interrupted]: "The upload was interrupted on the computer. Try again.",
 };
 
 /** `null` opens the home folder of the computer's user. */
@@ -196,7 +204,7 @@ const UNREADABLE = "The computer sent an answer Botyard couldn't read. Try again
 
 /** What a script printed after the marker. Throws the reason when it did not finish well. */
 export function answerOf(result: ExecResult): string {
-  if (result.timedOut) throw new ComputerFilesError("The computer took too long to answer. Try again.");
+  if (result.timedOut) throw new ComputerFilesError("The computer took too long to answer. Try again.", true);
   if (result.exitCode !== 0) {
     const known = result.exitCode === null ? undefined : EXIT_MESSAGES[result.exitCode];
     if (known) throw new ComputerFilesError(known);
@@ -270,11 +278,19 @@ export function decodeText(bytes: Uint8Array, cut: boolean): string | null {
  */
 let last: Promise<unknown> = Promise.resolve();
 
-function run(computerId: string, command: string, signal?: AbortSignal, session: SessionTicket = captureSession()): Promise<string> {
+export interface RunOptions {
+  signal?: AbortSignal;
+  session?: SessionTicket;
+  /** Asked right before sending: a command sent to a computer that has been stopped would start it again. */
+  mayRun?: () => boolean;
+}
+
+export function run(computerId: string, command: string, { signal, session = captureSession(), mayRun }: RunOptions = {}): Promise<string> {
   const turn = last.then(async () => {
     signal?.throwIfAborted();
     // What one person asked for must not run as whoever signs in while it waits.
     if (!isCurrentSession(session)) throw new ComputerFilesError("You signed out before this could run.");
+    if (mayRun && !mayRun()) throw new ComputerFilesError("The computer was stopped before this finished.");
     return answerOf(await api.computers.exec(computerId, { command, timeoutMs: TIMEOUT_MS }, signal));
   });
   last = turn.catch(() => {}); // The caller gets the failure; the next command only waits for the end.
@@ -282,42 +298,39 @@ function run(computerId: string, command: string, signal?: AbortSignal, session:
 }
 
 export async function listFolder(computerId: string, path: string | null, signal?: AbortSignal): Promise<FolderListing> {
-  return parseListing(await run(computerId, listCommand(path), signal));
-}
-
-async function readChunk(
-  computerId: string,
-  path: string,
-  offset: number,
-  length: number,
-  signal?: AbortSignal,
-  session?: SessionTicket,
-): Promise<FileChunk> {
-  return parseChunk(await run(computerId, readCommand(path, offset, length), signal, session));
+  return parseListing(await run(computerId, listCommand(path), { signal }));
 }
 
 export async function previewFile(computerId: string, path: string, signal?: AbortSignal): Promise<FilePreview> {
-  const { bytes, size } = await readChunk(computerId, path, 0, PREVIEW_BYTES, signal);
+  const { bytes, size } = parseChunk(await run(computerId, readCommand(path, 0, PREVIEW_BYTES), { signal }));
   const truncated = size > bytes.length;
   return { text: decodeText(bytes, truncated), size, truncated };
 }
 
+export interface TransferOptions extends Pick<RunOptions, "signal" | "mayRun"> {
+  onProgress?: (done: number, total: number) => void;
+}
+
 /** The whole file, up to MAX_DOWNLOAD_BYTES. Rejects rather than return a mix of two versions. */
-export async function readFile(computerId: string, path: string, signal?: AbortSignal): Promise<Blob> {
-  const session = captureSession();
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
-  let read = 0;
-  let version: string | undefined;
-  for (;;) {
-    const chunk = await readChunk(computerId, path, read, CHUNK_BYTES, signal, session);
-    if (chunk.size > MAX_DOWNLOAD_BYTES) throw new ComputerFilesError("Files over 1 MiB can't be downloaded here. Ask the bot to share it in the chat.");
-    version ??= chunk.version;
-    if (chunk.version !== version) throw new ComputerFilesError("The file changed while it was being downloaded. Try again.");
-    chunks.push(chunk.bytes);
-    read += chunk.bytes.length;
-    if (read === chunk.size) return new Blob(chunks, { type: "application/octet-stream" });
-    if (chunk.bytes.length === 0 || read > chunk.size) throw new ComputerFilesError("The file changed while it was being downloaded. Try again.");
-  }
+export function readFile(computerId: string, path: string, { onProgress, ...options }: TransferOptions = {}): Promise<Blob> {
+  return withinSession(async (session) => {
+    const chunks: Uint8Array<ArrayBuffer>[] = [];
+    let read = 0;
+    let version: string | undefined;
+    for (;;) {
+      const chunk = parseChunk(await run(computerId, readCommand(path, read, CHUNK_BYTES), { ...options, session }));
+      if (chunk.size > MAX_DOWNLOAD_BYTES) {
+        throw new ComputerFilesError(`Files over ${mebibytes(MAX_DOWNLOAD_BYTES)} can't be downloaded here. Ask the bot to share it in the chat.`);
+      }
+      version ??= chunk.version;
+      if (chunk.version !== version) throw new ComputerFilesError("The file changed while it was being downloaded. Try again.");
+      chunks.push(chunk.bytes);
+      read += chunk.bytes.length;
+      if (read === chunk.size) return new Blob(chunks, { type: "application/octet-stream" });
+      if (chunk.bytes.length === 0 || read > chunk.size) throw new ComputerFilesError("The file changed while it was being downloaded. Try again.");
+      onProgress?.(read, chunk.size);
+    }
+  });
 }
 
 export async function createFolder(computerId: string, path: string): Promise<void> {

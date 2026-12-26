@@ -1,3 +1,4 @@
+import { WorkspacePanel } from "./WorkspacePanel.tsx";
 import { lazyPage } from "../../app/routeLoading.ts";
 import { LazyPart } from "./LazyPart.tsx";
 import type { Activity } from "./ComputerWorkspace.tsx";
@@ -845,9 +846,9 @@ function Thread({
         </div>
       </main>
       {panel && wide && (
-        <aside aria-label={isGroup ? "Members" : `${title} details`} className={cn("shrink-0 overflow-y-auto border-l border-line bg-surface", panelTab === "details" ? "w-[340px]" : "w-[min(40vw,680px)]")}>
+        <WorkspacePanel label={isGroup ? "Members" : `${title} details`} tab={panelTab}>
           {panel}
-        </aside>
+        </WorkspacePanel>
       )}
       {panel && !wide && (
         <Drawer
@@ -856,7 +857,7 @@ function Thread({
             setPanelOpen(false);
             setAutoExpandScreen(false);
           }}
-          title={isGroup ? "Members" : `${title} details`}
+          title={isGroup ? "Members" : directBot?.computer.enabled ? `${title}’s workspace` : `${title} details`}
           wide={panelTab !== "details"}
         >
           {panel}

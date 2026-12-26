@@ -221,7 +221,7 @@ describe("over the API", () => {
       if (n === 4) writeFileSync(join(dir, "f"), Buffer.alloc(CHUNK_BYTES + 2));
     });
     expect((await readFile("c", join(dir, "empty"))).size).toBe(0);
-    await expect(readFile("c", join(dir, "large"))).rejects.toThrow("over 1 MiB");
+    await expect(readFile("c", join(dir, "large"))).rejects.toThrow("over 5 MiB");
     await expect(readFile("c", join(dir, "f"))).rejects.toThrow("changed");
   });
   it("previews only the beginning of a long file, and goes on after a failure", async () => {

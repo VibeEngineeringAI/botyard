@@ -1,11 +1,14 @@
-import { act, screen, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Computer } from "@botyard/core";
-import { setFetch } from "../../lib/api.ts";
+import { getFetch, setFetch } from "../../lib/api.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { ComputerFiles } from "./ComputerFiles.tsx";
 import { createFolderCommand, deleteCommand, listCommand, PREVIEW_BYTES, readCommand, renameCommand } from "./guestFiles.ts";
+import { MAX_UPLOAD_BYTES } from "./guestUpload.ts";
 import { apiError, fakeApi } from "./testApi.ts";
 
 const computer = { id: "cmp_a", botId: "b", name: "atlas-01", state: "idle", leases: [] } as unknown as Computer;
@@ -191,5 +194,85 @@ describe("ComputerFiles", () => {
     await screen.findByRole("button", { name: /^work/ });
     await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
     expect(commands()).toHaveLength(1);
+  });
+
+  /** Every command succeeds; `kinds` tells what the upload sent, in order. */
+  function serveUploads(onCommand?: (kind: string) => unknown) {
+    const kinds: string[] = [];
+    fakeApi({
+      [EXEC]: (req: { body: unknown }) => {
+        const { command } = req.body as { command: string };
+        if (command === listCommand(null)) return home;
+        const kind = command.includes("mkdir") ? "begin" : command.includes("base64 -d") ? "piece" : command.includes("ln -T") ? "publish" : "discard";
+        kinds.push(kind);
+        return onCommand?.(kind) ?? ok();
+      },
+    });
+    return kinds;
+  }
+  const picker = () => screen.getByLabelText<HTMLInputElement>("Files to upload");
+
+  it("uploads the chosen files, says which ones failed and why, and lists again", async () => {
+    const user = userEvent.setup();
+    let begun = 0;
+    const kinds = serveUploads((kind) => (kind === "begin" && ++begun === 2 ? exit(41) : undefined));
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    await user.upload(picker(), [new File(["a"], "a.txt"), new File(["b"], "notes.txt"), new File([new Uint8Array(MAX_UPLOAD_BYTES + 1)], "big.bin")]);
+    expect(await screen.findByText("Uploaded a.txt.")).toBeTruthy();
+    expect(screen.getByText("Couldn't upload notes.txt. Something with that name already exists.")).toBeTruthy();
+    expect(screen.getByText(/Couldn't upload big\.bin\. It is over 2 MiB/)).toBeTruthy();
+    expect(kinds).toEqual(["begin", "piece", "publish", "begin"]);
+    expect(screen.queryByRole("progressbar")).toBeNull();
+  });
+
+  it("takes files dropped on it", async () => {
+    const kinds = serveUploads();
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    const region = screen.getByRole("region", { name: "Files on atlas-01" });
+    const dataTransfer = { types: ["Files"], files: [new File(["a"], "a.txt")], dropEffect: "" };
+    expect(fireEvent.dragOver(region, { dataTransfer })).toBe(false);
+    expect(fireEvent.drop(region, { dataTransfer })).toBe(false);
+    expect(await screen.findByText("Uploaded a.txt.")).toBeTruthy();
+    expect(kinds).toEqual(["begin", "piece", "publish"]);
+  });
+
+  it("cancels an upload, and cleans up", async () => {
+    const user = userEvent.setup();
+    const kinds = serveUploads();
+    const answer = getFetch();
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    setFetch(async (...args) => {
+      const response = await answer(...args);
+      if (kinds.at(-1) === "piece") await held;
+      return response;
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    await user.upload(picker(), new File(["a"], "a.txt"));
+    expect(await screen.findByRole("progressbar", { name: "Uploading a.txt" })).toBeTruthy();
+    await vi.waitFor(() => expect(kinds).toContain("piece"));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Cancelling…")).toBeTruthy();
+    release();
+    await vi.waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
+    expect(kinds).toEqual(["begin", "piece", "discard"]);
+    expect(screen.queryByText(/Uploaded|Couldn't/)).toBeNull();
+  });
+
+  it("does not start a stopped computer again to go on with an upload", async () => {
+    const user = userEvent.setup();
+    const client = new QueryClient();
+    const kinds = serveUploads((kind) => {
+      if (kind === "begin") client.setQueryData(qk.computers.list, { items: [{ ...computer, state: "stopped" }] });
+      return undefined;
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />, client);
+    await screen.findByRole("button", { name: /^work/ });
+    await user.upload(picker(), new File(["a"], "a.txt"));
+    expect(await screen.findByText(/The computer was stopped before this finished/)).toBeTruthy();
+    expect(kinds).toEqual(["begin"]);
   });
 });

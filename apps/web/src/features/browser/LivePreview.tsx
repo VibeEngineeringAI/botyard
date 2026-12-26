@@ -72,15 +72,16 @@ function subscribeHeight(onChange: () => void) {
 const hasPreviewSpace = () => (window.visualViewport?.height ?? window.innerHeight) >= 440;
 
 export function LivePreview(props: LivePreviewProps) {
-  // Leave space for the composer in landscape and when the software keyboard opens.
-  // The header's Screen button still opens the full view.
-  const hasSpace = useSyncExternalStore(subscribeHeight, hasPreviewSpace, () => false);
-  if (!hasSpace) return null;
   // A picture must never outlive the browser it came from.
   return <Preview key={`${props.conversationId}:${props.botId}`} {...props} />;
 }
 
 function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
+  // Leave space for the composer in landscape and when the software keyboard opens.
+  // The header's Screen button still opens the full view.
+  const hasSpace = useSyncExternalStore(subscribeHeight, hasPreviewSpace, () => false);
+
+  const [collapsed, setCollapsed] = useState(false);
   const { user } = useViewer();
   const client = useQueryClient();
   const session = useScreenSession(conversationId, { botId }).data ?? null;
@@ -101,16 +102,17 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
   const returning = session?.mode === "returning-to-bot";
   const isPrivate = session?.mode === "human-control" || returning;
   const active = Boolean(session && (session.mode === "bot-active" || isPrivate || session.url));
-  const watching = active && !isPrivate && !taking && visible;
+  const watching = active && !isPrivate && !taking && visible && hasSpace && !collapsed;
 
   // What was on screen before someone took the browser is not shown while they have it, or after.
   useEffect(() => {
-    if (!isPrivate) return;
+    if (watching) return;
+    setStatus({ state: "connecting" });
     setHasPicture(false);
     setPage(null);
     // Also ends a successful take: until the granted session arrives here, the stream must stay closed.
-    setTaking(false);
-  }, [isPrivate]);
+    if (isPrivate) setTaking(false);
+  }, [watching, isPrivate]);
 
   useEffect(() => {
     if (!watching) return;
@@ -119,65 +121,6 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
     let attempt = 0;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     let stallTimer: ReturnType<typeof setTimeout> | undefined;
-    let drawTimer: ReturnType<typeof setTimeout> | undefined;
-
-    let latest: ShownPage = {};
-    let shown: ShownPage = {};
-    let nextPicture: Uint8Array | undefined;
-    let drawing = false;
-    let drawnAt = -Infinity;
-
-    const show = (next: ShownPage) => {
-      if (samePage(shown, next)) return;
-      shown = next;
-      setPage(next);
-    };
-
-    const draw = async () => {
-      const jpeg = nextPicture!;
-      const pictured = latest;
-      nextPicture = undefined;
-      drawing = true;
-      try {
-        const bitmap = await createImageBitmap(new Blob([jpeg as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }), {
-          resizeWidth: THUMBNAIL_PX,
-          resizeQuality: "medium",
-        });
-        const canvas = canvasRef.current;
-        if (!disposed && canvas) {
-          canvas.width = bitmap.width;
-          canvas.height = bitmap.height;
-          canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
-          drawnAt = Date.now();
-          show(pictured);
-          setHasPicture(true);
-          setStatus({ state: "live" });
-        }
-        bitmap.close();
-      } catch {
-        // One unreadable picture: the previous one stays until the next arrives.
-      }
-      drawing = false;
-      if (disposed) return;
-      if (nextPicture) scheduleDraw();
-      else show(latest);
-    };
-
-    const scheduleDraw = () => {
-      if (drawing || !nextPicture) return;
-      const moved = latest.origin !== shown.origin || latest.targetId !== shown.targetId;
-      clearTimeout(drawTimer);
-      drawTimer = setTimeout(() => void draw(), moved ? 0 : Math.max(0, drawnAt + gapRef.current - Date.now()));
-    };
-
-    const accept = (frame: DecodedScreenFrame) => {
-      latest = withFrame(latest, frame);
-      if (frame.jpeg?.byteLength) nextPicture = frame.jpeg;
-      // The address never runs ahead of a picture that is still to be drawn.
-      if (nextPicture) scheduleDraw();
-      else if (!drawing) show(latest);
-    };
-
     const connect = async () => {
       request = new AbortController();
       const current = request;
@@ -185,16 +128,83 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
         clearTimeout(stallTimer);
         stallTimer = setTimeout(() => current.abort(), STALL_MS);
       };
+      let drawTimer: ReturnType<typeof setTimeout> | undefined;
+      current.signal.addEventListener("abort", () => clearTimeout(drawTimer), { once: true });
+
+      let latest: ShownPage = {};
+      let shown: ShownPage = {};
+      let nextPicture: { jpeg: Uint8Array; page: ShownPage } | undefined;
+      let awaitingDraw = false;
+      let drawing = false;
+      let drawnAt = -Infinity;
+
+      const show = (next: ShownPage) => {
+        if (samePage(shown, next)) return;
+        shown = next;
+        setPage(next);
+      };
+
+      const draw = async () => {
+        if (current.signal.aborted) return;
+        const { jpeg, page: pictured } = nextPicture!;
+        nextPicture = undefined;
+        drawing = true;
+        try {
+          const bitmap = await createImageBitmap(new Blob([jpeg as Uint8Array<ArrayBuffer>], { type: "image/jpeg" }), {
+            resizeWidth: THUMBNAIL_PX,
+            resizeQuality: "medium",
+          });
+          const canvas = canvasRef.current;
+          if (!current.signal.aborted && canvas) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+            canvas.getContext("2d")?.drawImage(bitmap, 0, 0);
+            drawnAt = Date.now();
+            awaitingDraw = Boolean(nextPicture);
+            attempt = 0;
+            armStall();
+            show(pictured);
+            setHasPicture(true);
+            setStatus({ state: "live" });
+          }
+          bitmap.close();
+        } catch {
+          // One unreadable picture: the previous one stays until the next arrives.
+        }
+        drawing = false;
+        if (current.signal.aborted) return;
+        if (nextPicture) scheduleDraw();
+      };
+
+      const scheduleDraw = () => {
+        if (drawing || !nextPicture) return;
+        const moved = nextPicture.page.origin !== shown.origin || nextPicture.page.targetId !== shown.targetId;
+        clearTimeout(drawTimer);
+        drawTimer = setTimeout(() => void draw(), moved ? 0 : Math.max(0, drawnAt + gapRef.current - Date.now()));
+      };
+
+      const accept = (frame: DecodedScreenFrame) => {
+        latest = withFrame(latest, frame);
+        if (frame.jpeg?.byteLength) {
+          // Later metadata must not change the takeover target of a queued picture.
+          nextPicture = { jpeg: frame.jpeg, page: latest };
+          awaitingDraw = true;
+          scheduleDraw();
+        } else if (!awaitingDraw && drawnAt !== -Infinity) {
+          // A still page can send only heartbeats. Broken pictures must still time out.
+          armStall();
+        }
+      };
+
       let retryIn: number | undefined;
       setStatus({ state: attempt > 0 ? "reconnecting" : "connecting" });
       armStall();
       try {
         const res = await browserApi.openStream(conversationId, current.signal, botId);
-        if (disposed) {
+        if (disposed || current.signal.aborted) {
           void res.body?.cancel().catch(() => {});
-          return;
-        }
-        if (!res.ok) {
+          if (disposed) return;
+        } else if (!res.ok) {
           const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
           if (disposed) return;
           setStatus({ state: "refused", message: body?.error?.message ?? "The live picture isn't available right now." });
@@ -203,19 +213,10 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
           const parser = new FrameStreamParser();
           const reader = res.body.getReader();
           current.signal.addEventListener("abort", () => void reader.cancel().catch(() => {}), { once: true });
-          let pictured = false;
           for (;;) {
             const { done, value } = await reader.read();
-            if (done || disposed) break;
-            for (const frame of parser.push(value)) {
-              if (frame.jpeg?.byteLength) {
-                pictured = true;
-                attempt = 0;
-              }
-              accept(frame);
-            }
-            // Keepalives alone must not keep a browser that never draws "connecting" for ever.
-            if (pictured) armStall();
+            if (done || current.signal.aborted) break;
+            for (const frame of parser.push(value)) accept(frame);
           }
         }
       } catch {
@@ -224,6 +225,10 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
         clearTimeout(stallTimer);
         // Frees the connection when reading stopped for any other reason, such as a bad frame.
         current.abort();
+        if (!disposed) {
+          setHasPicture(false);
+          setPage(null);
+        }
       }
       if (disposed) return;
       attempt++;
@@ -239,12 +244,11 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
       disposed = true;
       clearTimeout(retryTimer);
       clearTimeout(stallTimer);
-      clearTimeout(drawTimer);
       request.abort();
     };
   }, [botId, conversationId, watching]);
 
-  if (!active || isController) return null;
+  if (!active || isController || !hasSpace) return null;
 
   const origin = page?.origin ?? session?.origin;
   const targetId = page ? page.targetId : session?.targetId;
@@ -290,48 +294,73 @@ function Preview({ conversationId, botId, onOpen }: LivePreviewProps) {
             : status.state === "connecting"
               ? "Connecting to the browser…"
               : title || "The bot is using the browser.";
+  const minimized = collapsed && !isPrivate;
   const live = watching && status.state === "live";
 
   return (
     <section
       aria-label="Live browser preview"
-      className="flex flex-col gap-1.5 border-t border-line bg-surface px-3 py-2 text-[12.5px] shell:mb-2 shell:rounded-panel shell:border"
+      className={cn(
+        "@container flex min-w-0 flex-col gap-1.5 border-t border-line bg-surface px-3 text-[12.5px] shell:mb-2 shell:rounded-panel shell:border",
+        minimized ? "py-0.5" : "py-2",
+      )}
     >
-      <div className="flex items-center gap-3">
-        {!isPrivate && <button
-          type="button"
-          aria-label="Watch browser without taking control"
-          disabled={taking}
-          onClick={onOpen}
-          className="relative grid aspect-[8/5] w-20 shrink-0 cursor-pointer place-items-center overflow-hidden rounded-control border border-line bg-sunken text-subtle hover:border-accent disabled:cursor-default shell:w-28"
-        >
-          {!hasPicture && <Icon.Monitor size={18} />}
-          <canvas
-            ref={canvasRef}
-            role="img"
-            aria-label={host ? `Live picture of ${host}` : "Live picture of the browser"}
-            hidden={!hasPicture}
-            className={cn("absolute inset-0 size-full object-contain", !hasPicture && "hidden", !live && "opacity-50")}
-          />
-        </button>}
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
-            <span dir="ltr" title={host} className="min-w-0 truncate font-mono font-semibold text-ink">
-              <bdi dir="ltr">{host ?? "Browser"}</bdi>
-            </span>
-            {live && <Pill tone="ready" className="shrink-0 text-[11px]">Live</Pill>}
+      <div className="flex items-center gap-2 @sm:gap-3">
+        {minimized ? (
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-subtle">
+            <Icon.Monitor size={16} />
+            <span className="truncate">Browser preview paused</span>
           </div>
-          <div className="truncate text-subtle" title={line}>
-            <bdi>{line}</bdi>
-          </div>
-        </div>
+        ) : (
+          <>
+            {!isPrivate && <button
+              type="button"
+              aria-label="Watch browser without taking control"
+              disabled={taking}
+              onClick={onOpen}
+              className="relative grid aspect-[8/5] w-14 shrink-0 @xs:w-20 cursor-pointer place-items-center overflow-hidden rounded-control border border-line bg-sunken text-subtle hover:border-accent disabled:cursor-default @md:w-28"
+            >
+              {!hasPicture && <Icon.Monitor size={18} />}
+              <canvas
+                ref={canvasRef}
+                role="img"
+                aria-label={host ? `Live picture of ${host}` : "Live picture of the browser"}
+                hidden={!hasPicture}
+                className={cn("absolute inset-0 size-full object-contain", !hasPicture && "hidden", !live && "opacity-50")}
+              />
+            </button>}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span dir="ltr" title={host} className="min-w-0 line-clamp-2 font-mono font-semibold text-ink [overflow-wrap:anywhere]">
+                  <bdi dir="ltr">{host ?? "Browser"}</bdi>
+                </span>
+                {live && <span className="hidden shrink-0 @md:inline-flex"><Pill tone="ready" className="text-[11px]">Live</Pill></span>}
+              </div>
+              <div className={cn("text-subtle", live ? "truncate" : "line-clamp-2 break-words")} title={line}>
+                <bdi>{line}</bdi>
+              </div>
+            </div>
+            {!isPrivate && (
+              <Button size="sm" variant="primary" className="shrink-0" loading={taking} onClick={() => void takeOver()}>
+                Take over
+              </Button>
+            )}
+          </>
+        )}
         {!isPrivate && (
-          <Button size="sm" variant="primary" className="shrink-0" loading={taking} onClick={() => void takeOver()}>
-            Take over
-          </Button>
+          <button
+            type="button"
+            aria-label={minimized ? "Restore browser preview" : "Minimize browser preview"}
+            aria-expanded={!minimized}
+            disabled={taking}
+            onClick={() => setCollapsed(!collapsed)}
+            className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-control text-subtle hover:bg-sunken hover:text-ink disabled:cursor-default"
+          >
+            <Icon.ChevronDown size={16} className={minimized ? "rotate-180" : undefined} />
+          </button>
         )}
       </div>
-      {error && (
+      {error && !isPrivate && !minimized && (
         <p role="alert" className="m-0 text-danger">
           {error}
         </p>

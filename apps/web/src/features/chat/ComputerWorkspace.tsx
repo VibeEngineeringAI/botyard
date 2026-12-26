@@ -85,7 +85,7 @@ export function ComputerWorkspace({ bot, computer, loading, activity, tab, selec
         {busy && <Spinner size={16} />}
       </div>
       {/* Manual activation: navigating the tab strip must never boot a VM or read files. */}
-      <div ref={buttons} role="tablist" aria-label="Bot panel views" className="flex gap-1 rounded-control bg-sunken p-1">
+      <div ref={buttons} role="tablist" aria-label="Bot panel views" className="sticky top-0 z-10 flex gap-1 rounded-control bg-sunken p-1 shadow-[0_-12px_0_var(--surface),0_4px_0_var(--surface)]">
         {tabs.map((key, i) => (
           <button key={key} id={id + key} type="button" role="tab" aria-controls={id} aria-selected={active === key}
             tabIndex={active === key ? 0 : -1}

@@ -231,6 +231,68 @@ describe("LivePreview", () => {
     expect(screen.queryByRole("img")).toBeNull();
   });
 
+  it("stays minimized through keyboard resizes and restores a fresh stream", async () => {
+    await mount();
+    await send(0, page);
+    fireEvent.click(screen.getByRole("button", { name: "Minimize browser preview" }));
+    expect(openStreams()).toHaveLength(0);
+    expect(screen.queryByRole("img")).toBeNull();
+    for (const height of [320, 700]) {
+      vi.stubGlobal("innerHeight", height);
+      fireEvent(window, new Event("resize"));
+    }
+    await settle(60_000);
+    expect(streams).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Restore browser preview" }));
+    await settle(1);
+    expect(openStreams()).toHaveLength(1);
+    expect(screen.queryByText("Live")).toBeNull();
+    await send(1, page);
+    expect(screen.getByText("Live")).toBeTruthy();
+    expect(control).not.toHaveBeenCalled();
+  });
+
+  it("discards a late decode even after the next stream starts drawing", async () => {
+    await mount();
+    let resolve!: (bitmap: unknown) => void;
+    bitmap.mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    await send(0, page);
+    streams[0]!.end();
+    await settle(1_001);
+    await send(1, { ...page, origin: "https://bank.example" });
+    const close = vi.fn();
+    resolve({ width: 240, height: 150, close });
+    await settle(1);
+    expect(close).toHaveBeenCalledOnce();
+    expect(screen.getByText("bank.example")).toBeTruthy();
+    expect(screen.queryByText("shop.example")).toBeNull();
+  });
+
+  it("keeps takeover bound to the last drawn page when a decode fails", async () => {
+    await mount();
+    await send(0, page);
+    bitmap.mockRejectedValueOnce(new Error("Invalid JPEG"));
+    await send(0, { ...page, origin: "https://bank.example", targetId: "t_2" });
+    await send(0, { heartbeat: true }, new Uint8Array());
+    expect(screen.getByText("shop.example")).toBeTruthy();
+    fireEvent.click(takeButton());
+    expect(control).toHaveBeenCalledWith("c_1", expect.objectContaining({
+      expectedOrigin: page.origin, expectedTargetId: page.targetId,
+    }));
+    await settle(1);
+  });
+
+  it("retries when only undecodable frames and heartbeats arrive", async () => {
+    await mount();
+    bitmap.mockRejectedValue(new Error("Invalid JPEG"));
+    await send(0, page);
+    await settle(20_000);
+    await send(0, { heartbeat: true }, new Uint8Array());
+    await settle(17_000);
+    expect(streams).toHaveLength(2);
+    expect(openStreams()).toHaveLength(1);
+  });
+
   it("reconnects after the stream drops, and after silence", async () => {
     await mount();
     await send(0, page);
