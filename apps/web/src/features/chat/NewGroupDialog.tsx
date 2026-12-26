@@ -108,6 +108,7 @@ function NewGroupDialogOpen({ onClose }: { onClose: () => void }) {
   return (
     <Dialog
       open
+      className="max-shell:phone-form"
       onClose={close}
       title="New group"
       onSubmit={submit}

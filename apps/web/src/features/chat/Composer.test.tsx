@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { setApiBaseUrl } from "../../lib/connection.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
@@ -137,6 +137,7 @@ describe("Composer", () => {
     const onSend = vi.fn();
     render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} onSend={onSend} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Launch room");
+    expect(screen.queryByRole("button", { name: "Mention a bot" })).toBeNull();
     await userEvent.type(box, "@");
     expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["AtlasResearch", "JunoOps", "WrenRelease notes"]);
     await userEvent.type(box, "w");
@@ -356,6 +357,87 @@ describe("Composer", () => {
     expect(screen.queryByRole("status")).toBeNull();
     await userEvent.type(screen.getByLabelText("Message Launch room"), "@Atlas use the EU numbers");
     expect(screen.getByRole("status").textContent).toBe("Guide Atlas’s current answer.");
+  });
+});
+
+describe("Phone mention button", () => {
+  beforeEach(() => {
+    const match = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      Object.defineProperty(match(query), "matches", { value: query === "(hover: none) and (pointer: coarse)" }),
+    );
+    return () => media.mockRestore();
+  });
+  const props = { targetName: "Atlas", bot: atlas, mentionable: [juno, wren], busy: false, onStop: vi.fn(), onSend: vi.fn() };
+  const button = () => screen.getByRole("button", { name: "Mention a bot" });
+  const input = () => screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+
+  it("keeps long group names in the label and shows a short prompt between the controls", () => {
+    const targetName = "Release planning for the mobile app";
+    render(<Composer {...props} group targetName={targetName} />);
+    expect(screen.getByLabelText<HTMLTextAreaElement>(`Message ${targetName}`).placeholder).toBe("Message group");
+  });
+
+  it("opens and dismisses the picker without editing a draft or leaving a stray @", async () => {
+    render(<Composer {...props} showStarters />);
+    await userEvent.click(button());
+    expect(button().getAttribute("aria-controls")).toBe(screen.getByRole("listbox").id);
+    expect(screen.queryByRole("group", { name: "Prompt starters" })).toBeNull();
+    expect(document.activeElement).toBe(input());
+    expect(input().value).toBe("");
+    await userEvent.click(button());
+    expect(button().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("group", { name: "Prompt starters" })).toBeTruthy();
+    await userEvent.type(input(), "draft");
+    await userEvent.click(button());
+    fireEvent.pointerDown(document.body, { pointerType: "touch" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(input().value).toBe("draft");
+  });
+
+  it("inserts a picked bot at the caret, preserves surrounding words and sends the direct handoff", async () => {
+    const onSend = vi.fn();
+    render(<Composer {...props} onSend={onSend} />);
+    await userEvent.type(input(), "Ask tomorrow");
+    input().setSelectionRange(3, 3);
+    await userEvent.click(button());
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    expect(input().value).toBe("Ask @Juno tomorrow");
+    expect(document.activeElement).toBe(input());
+    expect(input().selectionStart).toBe("Ask @Juno ".length);
+    await userEvent.keyboard("about ");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith({ text: "Ask @Juno about tomorrow", mentions: [juno.id], useComputer: true });
+  });
+
+  it("forgets a pick replaced via the button even when its name is typed again", async () => {
+    const onSend = vi.fn();
+    render(<Composer {...props} onSend={onSend} />);
+    await userEvent.type(input(), "@j");
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    input().select();
+    await userEvent.click(button());
+    await userEvent.click(screen.getByRole("option", { name: /Wren/ }));
+    await userEvent.keyboard("ask @Juno");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith({ text: "@Wren ask @Juno", mentions: [wren.id], useComputer: true });
+  });
+
+  it("reopens a dismissed typed mention without duplicating the @", async () => {
+    render(<Composer {...props} />);
+    await userEvent.type(input(), "Ask @j");
+    await userEvent.click(button());
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await userEvent.click(button());
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    expect(input().value).toBe("Ask @Juno ");
+  });
+
+  it("respects disabled chats and only appears when another bot is available", () => {
+    const view = render(<Composer {...props} disabled />);
+    expect(button().hasAttribute("disabled")).toBe(true);
+    view.rerender(<Composer {...props} mentionable={[]} />);
+    expect(screen.queryByRole("button", { name: "Mention a bot" })).toBeNull();
   });
 });
 

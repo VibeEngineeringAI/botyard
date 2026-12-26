@@ -61,6 +61,77 @@ describe("ComputerFiles", () => {
     expect(commands()).toEqual([listCommand(null), listCommand("/home/bot/work"), listCommand("/home")]);
   });
 
+  it("goes up from the resolved folder even with a long path and stops at the root", async () => {
+    const user = userEvent.setup();
+    const name = "very long workspace ".repeat(8) + "drafts";
+    const { commands } = serve({
+      [listCommand(null)]: home,
+      [listCommand("/home/bot/work")]: listing(`/projects/${name}`, []),
+      [listCommand("/projects")]: listing("/projects", [["folder", name]]),
+      [listCommand("/")]: listing("/", [["folder", "projects"]]),
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await user.click(await screen.findByRole("button", { name: /^work/ }));
+    const up = screen.getByRole("button", { name: "Up one folder" });
+    expect((await screen.findByRole("button", { name })).getAttribute("aria-current")).toBe("location");
+    await user.click(up);
+    await screen.findByRole("button", { name: /drafts \(folder\)/ });
+    await user.click(up);
+    await screen.findByRole("button", { name: /^projects \(folder\)/ });
+    expect(up).toHaveProperty("disabled", true);
+    expect(commands()).toEqual([listCommand(null), listCommand("/home/bot/work"), listCommand("/projects"), listCommand("/")]);
+  });
+
+  it("finds loaded entries without running commands, keeps the filter through a preview and clears it on navigation", async () => {
+    const user = userEvent.setup();
+    const { commands } = serve({
+      [listCommand(null)]: home,
+      [readCommand("/home/bot/notes.txt", 0, PREVIEW_BYTES)]: file("hello"),
+      [listCommand("/home/bot/work")]: listing("/home/bot/work", [["file", "report.txt"]]),
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    const find = screen.getByRole("button", { name: "Find in folder" });
+    await user.click(find);
+    const search = screen.getByRole("searchbox", { name: "Find in folder" });
+    expect(document.activeElement).toBe(search);
+    await user.type(search, "NoTe");
+    expect(screen.queryByRole("button", { name: /^work/ })).toBeNull();
+    expect(commands()).toEqual([listCommand(null)]);
+    await user.click(screen.getByRole("button", { name: /^notes\.txt/ }));
+    await screen.findByLabelText("Contents of notes.txt");
+    await user.click(screen.getByRole("button", { name: "Back to folder" }));
+    expect(search).toHaveProperty("value", "NoTe");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^notes\.txt/ }));
+    await user.clear(search);
+    await user.type(search, "work");
+    await user.click(screen.getByRole("button", { name: /^work/ }));
+    expect(await screen.findByRole("button", { name: /^report\.txt/ })).toBeTruthy();
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(commands()).toHaveLength(3);
+  });
+
+  it("respects hidden files in search and returns focus to Find on Escape", async () => {
+    const user = userEvent.setup();
+    const { commands } = serve({ [listCommand(null)]: home });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    const find = screen.getByRole("button", { name: "Find in folder" });
+    await user.click(find);
+    await user.keyboard(".env");
+    expect(screen.getByText("Only hidden items match.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^\.env/ })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Show hidden files" }));
+    expect(screen.getByRole("button", { name: /^\.env/ })).toBeTruthy();
+    await user.type(screen.getByRole("searchbox"), "missing");
+    expect(screen.getByText("No matching files or folders")).toBeTruthy();
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(find);
+    expect(screen.queryByRole("searchbox")).toBeNull();
+    expect(screen.getByRole("button", { name: /^work/ })).toBeTruthy();
+    expect(commands()).toEqual([listCommand(null)]);
+  });
+
   it("previews text as text, and returns focus to the file", async () => {
     const user = userEvent.setup();
     const markup = "<b>hi</b>";
@@ -79,6 +150,23 @@ describe("ComputerFiles", () => {
     renderWithProviders(<ComputerFiles computer={computer} />);
     await user.click(await screen.findByRole("button", { name: /^notes\.txt/ }));
     expect(await screen.findByText("No preview")).toBeTruthy();
+  });
+
+  it("preserves the full name of a file in its actions, preview and focused row", async () => {
+    const user = userEvent.setup();
+    const name = "project_archive_".repeat(12) + "final.txt";
+    serve({
+      [listCommand(null)]: listing("/home/bot", [["file", name, 5]]),
+      [readCommand(`/home/bot/${name}`, 0, PREVIEW_BYTES)]: file("hello"),
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: `Actions for ${name}` });
+    const row = () => screen.getByRole("button", { name: new RegExp(`^${name}`) });
+    await user.click(row());
+    await screen.findByLabelText(`Contents of ${name}`);
+    expect(screen.getByRole("heading", { name }).textContent).toBe(name);
+    await user.click(screen.getByRole("button", { name: "Back to folder" }));
+    expect(document.activeElement).toBe(row());
   });
 
   it("shows hidden files on request, and says when a folder has more than it lists", async () => {
@@ -151,6 +239,7 @@ describe("ComputerFiles", () => {
     await user.clear(path);
     await user.type(path, "/etc//ssh/../apk/{Enter}");
     await screen.findByRole("button", { name: /^world/ });
+    expect(screen.getByRole("button", { name: /Upload files/ })).toHaveProperty("disabled", true);
     await user.click(screen.getByRole("button", { name: "Actions for world" }));
     expect(screen.getByRole("menuitem", { name: "Delete…" })).toHaveProperty("disabled", true);
     expect(screen.getByRole("menuitem", { name: "Rename…" })).toHaveProperty("disabled", true);
@@ -265,6 +354,8 @@ describe("ComputerFiles", () => {
     await vi.waitFor(() => expect(writes).toEqual([0, 32768]));
     await user.click(screen.getByRole("button", { name: "Pause" }));
     expect(await screen.findByText("Upload paused.")).toBeTruthy();
+    expect(screen.getByText("first.bin")).toBeTruthy();
+    expect(screen.getByText("32 KiB sent")).toBeTruthy();
     expect(smallFileCommands).toHaveLength(0);
     await user.click(screen.getByRole("button", { name: "Resume" }));
     expect(await screen.findByText("Uploaded 2 files.")).toBeTruthy();

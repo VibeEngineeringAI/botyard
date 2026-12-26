@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Bot } from "@botyard/core";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders } from "../../test/render.tsx";
@@ -54,6 +54,21 @@ it("creates a bot from a starting point without typing", async () => {
   await userEvent.click(dialog.getByRole("button", { name: "Create" }));
   await waitFor(() => expect(server.writes().map((w) => w.path)).toEqual(["/api/bots", "/api/conversations"]));
   expect(server.writes()[0]!.body).toMatchObject({ name: "Scout", role: "Research" });
+});
+
+it("leaves room for phone users to pick a role before opening the keyboard", async () => {
+  vi.stubGlobal("matchMedia", (media: string) => ({ media, matches: false, addEventListener() {}, removeEventListener() {} }));
+  try {
+    open();
+    const dialog = within(await screen.findByRole("dialog", { name: "New bot" }));
+    const name = dialog.getByRole<HTMLInputElement>("textbox", { name: "Name" });
+    expect(document.activeElement).not.toBe(name);
+    await userEvent.click(dialog.getByRole("button", { name: "Research" }));
+    expect(name.value).toBe("Scout");
+    expect(document.activeElement).not.toBe(name);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it("keeps colour and shape folded, and puts focus on a missing name", async () => {

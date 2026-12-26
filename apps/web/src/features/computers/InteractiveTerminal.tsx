@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { Terminal } from "@xterm/xterm";
 import type { Computer } from "@botyard/core";
 import { ApiError, errorMessage, request } from "../../lib/api.ts";
+import { cn } from "../../lib/cn.ts";
 import { captureSession, getApiBaseUrl, isCurrentSession } from "../../lib/connection.ts";
+import { useMediaQuery } from "../../lib/media.ts";
 import { onSessionBoundary } from "../../lib/session.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { Button } from "../../ui/index.ts";
@@ -13,6 +16,7 @@ type TerminalWrite = { action: "input"; data: string } | { action: "resize"; col
 interface Output { cursor: number; data: string; truncated: boolean; ended: boolean }
 type Status = "Ready" | "Connecting" | "Live" | "Offline" | "Reconnecting" | "Disconnected" | "Ended";
 const backoff = [500, 1000, 2000, 4000, 8000, 16000];
+const touchKeyboard = "(hover: none) and (pointer: coarse)";
 
 // The generation in sessionScope resets on reload. Persist only the shell reference,
 // scoped to the viewer, server and computer. The server checks the owning login too.
@@ -79,8 +83,8 @@ export function TerminalPanel({ computer, children, inline }: { computer: Comput
   const { user } = useViewer();
   const [interactive, setInteractive] = useState(!!inline && computer.provider !== "mock");
   const key = prefix + JSON.stringify([getApiBaseUrl(), user.id, computer.id]);
-  return <div className="flex min-w-0 flex-col gap-3">
-    {computer.provider !== "mock" && <div className="flex gap-1" role="group" aria-label="Terminal mode">
+  return <div className={cn("flex min-w-0 flex-col gap-3 max-shell:gap-2", interactive && "max-shell:h-full", interactive && !inline && "max-shell:p-3")}>
+    {computer.provider !== "mock" && <div className={cn("flex shrink-0 gap-1", !inline && !interactive && "max-shell:px-4 max-shell:pt-3")} role="group" aria-label="Terminal mode">
       {["Interactive", "Run once"].map((label, index) => <Button key={label} size="sm"
         className="max-shell:min-h-11" aria-pressed={interactive === (index === 0)} variant={interactive === (index === 0) ? "primary" : "ghost"}
         onClick={() => setInteractive(index === 0)}>{label}</Button>)}
@@ -91,7 +95,9 @@ export function TerminalPanel({ computer, children, inline }: { computer: Comput
 
 function Shell({ storageKey, url }: { storageKey: string; url: string }) {
   const host = useRef<HTMLDivElement>(null);
-  const send = useRef<(data: string) => void>(() => {});
+  const terminal = useRef<Terminal | null>(null);
+  const touch = useMediaQuery(touchKeyboard);
+  const [focused, setFocused] = useState(false);
   const stop = useRef<AbortController | null>(null);
   const [attempt, setAttempt] = useState<{ id?: string } | null>(() => {
     const id = saved(storageKey);
@@ -115,6 +121,7 @@ function Shell({ storageKey, url }: { storageKey: string; url: string }) {
     async function connect(prior?: string) {
       setStatus("Connecting");
       setProblem("");
+      setFocused(false);
       const [{ Terminal }, { FitAddon }] = await Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")]);
       if (!active() || !host.current) return;
       const term = new Terminal({
@@ -124,7 +131,14 @@ function Shell({ storageKey, url }: { storageKey: string; url: string }) {
       });
       const fit = new FitAddon();
       term.loadAddon(fit);
-      const observer = new ResizeObserver(() => { if (active()) fit.fit(); });
+      const observer = new ResizeObserver(() => {
+        if (!active()) return;
+        fit.fit();
+        // In landscape the keyboard can leave less room than the minimum terminal height.
+        if (term.textarea === document.activeElement && window.matchMedia(touchKeyboard).matches) {
+          host.current?.parentElement?.scrollIntoView({ block: "nearest" });
+        }
+      });
       dispose = () => { observer.disconnect(); term.dispose(); };
       term.open(host.current);
       fit.fit();
@@ -153,7 +167,7 @@ function Shell({ storageKey, url }: { storageKey: string; url: string }) {
           start = end;
         }
       });
-      send.current = data => { term.focus(); queue?.({ action: "input", data }); };
+      terminal.current = term;
 
       while (active()) {
         if (failures || navigator.onLine === false) {
@@ -195,7 +209,8 @@ function Shell({ storageKey, url }: { storageKey: string; url: string }) {
               };
               term.options.disableStdin = false;
               setStatus("Live");
-              if (first) term.focus();
+              // Restoring a shell on a phone should leave the full screen for reading.
+              if (first && !window.matchMedia(touchKeyboard).matches) term.focus();
               first = false;
             }
             const chunk = await post<Output>({ action: "read", id, cursor }, transport);
@@ -239,7 +254,7 @@ function Shell({ storageKey, url }: { storageKey: string; url: string }) {
     return () => {
       controller.abort();
       dispose?.();
-      send.current = () => {};
+      terminal.current = null;
     };
   }, [attempt, storageKey, url]);
 
@@ -266,28 +281,57 @@ function Shell({ storageKey, url }: { storageKey: string; url: string }) {
     setProblem("");
   }
   const live = status === "Live" && !closing;
-  return <section aria-label="Interactive shell" className="flex min-w-0 flex-col gap-2">
-    <div className="overflow-hidden rounded-panel bg-[#10151c] text-[#e0e9f2]">
-      <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2 text-xs">
+  const hint = <p className={cn("m-0 text-xs text-subtle", live && touch && "min-w-0 flex-1")}>The shell stays open for 10 minutes after you leave. Ending it stops running commands.</p>;
+  function touchKey(label: string, key: string, arrowName?: string) {
+    return <button type="button" aria-label={arrowName}
+      className="min-h-11 min-w-11 grow cursor-pointer touch-manipulation px-1 font-mono font-medium select-none focus-visible:-outline-offset-2 active:bg-white/15"
+      onPointerDown={event => event.preventDefault()}
+      onClick={() => {
+        const term = terminal.current;
+        // Full-screen programs can switch the cursor keys into application mode.
+        term?.input(arrowName ? "\x1b" + (term.modes.applicationCursorKeysMode ? "O" : "[") + key : key);
+      }}>{label}</button>;
+  }
+  return <section aria-label="Interactive shell" className={cn("flex min-w-0 flex-col gap-2", attempt && "max-shell:grow max-shell:shrink-0")}>
+    <div className="overflow-hidden rounded-panel bg-[#10151c] text-[#e0e9f2] max-shell:flex max-shell:grow max-shell:flex-col">
+      <div className="flex min-h-8 items-center gap-2 border-b border-white/10 px-3 text-xs">
         <span aria-hidden className={live ? "size-2 rounded-full bg-emerald-300" : "size-2 rounded-full bg-slate-500"} />
         <span role="status">{closing ? "Closing" : status}</span><span className="ml-auto font-mono">/bin/sh</span>
+        {touch && live && <button type="button" className="-mr-3 min-h-11 cursor-pointer px-3 font-medium text-emerald-200 focus-visible:-outline-offset-2 active:bg-white/10"
+          onPointerDown={event => event.preventDefault()}
+          onClick={() => focused ? terminal.current?.blur() : terminal.current?.focus()}>
+          {focused ? "Hide keyboard" : "Show keyboard"}
+        </button>}
       </div>
       {!attempt && <div className="flex flex-col items-start gap-3 p-4">
         <strong className="font-mono text-sm text-emerald-200">$ _</strong>
         <p className="m-0 text-sm">Run interactive commands and keep your working directory between visits.</p>
-        <Button size="sm" variant="primary" onClick={() => setAttempt({})}>Start shell</Button>
+        <Button size="sm" variant="primary" className="max-shell:min-h-11" onClick={() => setAttempt({})}>Start shell</Button>
       </div>}
-      <div ref={host} className={attempt ? "h-[clamp(260px,48dvh,720px)] min-w-0 p-2" : "hidden"} />
+      {/* Grow from a small fixed basis so the previous xterm grid cannot hold the panel open when the keyboard appears. */}
+      <div ref={host} onFocus={() => setFocused(document.activeElement === terminal.current?.textarea)} onBlur={() => setFocused(false)}
+        className={attempt ? "h-[clamp(260px,48dvh,720px)] min-w-0 p-2 max-shell:h-24 max-shell:grow pointer-coarse:[&_.xterm-helper-textarea]:text-base" : "hidden"} />
+      {live && touch && <div role="group" aria-label="Terminal keys" className="flex flex-wrap bg-white/5">
+        <div className="flex grow-[3] divide-x divide-white/10 border-t border-white/10 text-[13px]">
+          {touchKey("Esc", "\x1b")}{touchKey("Tab", "\t")}{touchKey("Ctrl+C", "\x03")}
+        </div>
+        <div className="flex grow-[4] divide-x divide-white/10 border-t border-white/10 text-lg">
+          {touchKey("←", "D", "Left arrow")}{touchKey("↑", "A", "Up arrow")}
+          {touchKey("↓", "B", "Down arrow")}{touchKey("→", "C", "Right arrow")}
+        </div>
+      </div>}
     </div>
     {problem && <p role="alert" className="m-0 text-sm text-danger">{problem}</p>}
     <div className="flex flex-wrap items-center gap-1">
-      {live && [["Esc", "\x1b"], ["Tab", "\t"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["Ctrl+C", "\x03"]].map(([label, data]) =>
-        <Button key={label} size="sm" className="max-shell:min-h-11 max-shell:min-w-11" aria-label={label === "↑" ? "Up arrow" : label === "↓" ? "Down arrow" : label} onClick={() => send.current(data!)}>{label}</Button>)}
-      {!closing && (status === "Disconnected" || status === "Ended") && <Button size="sm" onClick={() => setAttempt({ id: saved(storageKey) })}>
+      {live && !touch && [["Esc", "\x1b"], ["Tab", "\t"], ["↑", "\x1b[A"], ["↓", "\x1b[B"], ["Ctrl+C", "\x03"]].map(([label, data]) =>
+        <Button key={label} size="sm" className="max-shell:min-h-11 max-shell:min-w-11" aria-label={label === "↑" ? "Up arrow" : label === "↓" ? "Down arrow" : label}
+          onClick={() => { terminal.current?.focus(); terminal.current?.input(data!); }}>{label}</Button>)}
+      {live && touch && hint}
+      {!closing && (status === "Disconnected" || status === "Ended") && <Button size="sm" className="max-shell:min-h-11" onClick={() => setAttempt({ id: saved(storageKey) })}>
         {saved(storageKey) ? "Reconnect" : "Start new shell"}
       </Button>}
       {attempt && saved(storageKey) && <Button className="ml-auto max-shell:min-h-11" size="sm" variant="ghost" loading={closing} onClick={end}>End shell</Button>}
     </div>
-    <p className="m-0 text-xs text-subtle">The shell stays open for 10 minutes after you leave. Ending it stops running commands.</p>
+    {(!live || !touch) && hint}
   </section>;
 }

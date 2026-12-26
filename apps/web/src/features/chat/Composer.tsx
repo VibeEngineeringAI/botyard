@@ -206,7 +206,8 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
-  const [dismissed, setDismissed] = useState(false);
+  // The phone's @ button opens the list without writing anything into the draft.
+  const [picker, setPicker] = useState<"typing" | "all" | "closed">("typing");
   /** Bots chosen from the @ list since the last send (direct chats send only these). */
   const [picked, setPicked] = useState<string[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
@@ -216,6 +217,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
   const dragDepth = useRef(0);
   const ref = useRef<HTMLTextAreaElement>(null);
   const listboxRef = useRef<HTMLUListElement>(null);
+  const mentionButton = useRef<HTMLButtonElement>(null);
   // The @ hint and desktop toolbar metadata do not fit on one line on a phone.
   const roomy = useMediaQuery(BREAKPOINTS.shell);
   const isTouch = useMediaQuery(TOUCH_KEYBOARD_QUERY) && typeof matchMedia === "function";
@@ -243,13 +245,14 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
   }, [text, roomy]);
 
   const query = useMemo(() => {
-    if (!mentionable.length) return null;
+    if (!mentionable.length || disabled || picker === "closed") return null;
+    if (picker === "all") return "";
     const m = MENTION_QUERY.exec(text.slice(0, caret));
     return m ? fold(m[2]!) : null;
-  }, [text, caret, mentionable.length]);
+  }, [text, caret, mentionable.length, disabled, picker]);
   const options = useMemo(
-    () => (query === null || dismissed ? [] : mentionable.filter((b) => fold(b.name).startsWith(query))),
-    [query, mentionable, dismissed],
+    () => (query === null ? [] : mentionable.filter((b) => fold(b.name).startsWith(query))),
+    [query, mentionable],
   );
   const open = options.length > 0;
   useEffect(() => {
@@ -257,7 +260,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
     // A touch selection can blur the textarea with no relatedTarget before the option receives its click.
     const dismissOutside = (event: Event) => {
       if (!(event.target instanceof Node) || event.target === ref.current || listboxRef.current?.contains(event.target)) return;
-      setDismissed(true);
+      if (!mentionButton.current?.contains(event.target)) setPicker("closed");
     };
     document.addEventListener("pointerdown", dismissOutside, true);
     document.addEventListener("focusin", dismissOutside, true);
@@ -283,11 +286,19 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
   }, [open, activeIndex, options, listId]);
 
   const pick = (b: Bot) => {
-    setPicked((p) => (p.includes(b.id) ? p : [...p, b.id]));
     // Spliced rather than String.replace, so a name holding "$&" or "$1" goes in as written.
-    const head = text.slice(0, caret);
-    const before = head.slice(0, MENTION_TAIL.exec(head)?.index ?? head.length) + `@${b.name} `;
-    const next = before + text.slice(caret);
+    const selection = picker === "all" ? ref.current : null;
+    const head = text.slice(0, selection?.selectionStart ?? caret);
+    const tail = text.slice(selection?.selectionEnd ?? caret);
+    const prefix = selection && !MENTION_QUERY.test(head)
+      ? head + (/\S$/.test(head) ? " " : "")
+      : head.slice(0, MENTION_TAIL.exec(head)?.index ?? head.length);
+    const before = prefix + `@${b.name} `;
+    const next = before + (selection ? tail.replace(/^ /, "") : tail);
+    // Replacing selected text can remove a previous pick, just like typing over it.
+    const retained = selection && picked.length ? findMentions(next, knownBots ?? mentionable) : null;
+    setPicked((ids) => [...ids.filter((id) => id !== b.id && (!retained || retained.includes(id))), b.id]);
+    setPicker("typing");
     setText(next);
     setActive(0);
     // Set now so the list closes on this render whatever activated the pick.
@@ -302,7 +313,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
     const el = ref.current;
     if (at === null || !el) return;
     pendingCaret.current = null;
-    el.focus();
+    el.focus({ preventScroll: true });
     el.setSelectionRange(at, at);
   });
 
@@ -370,7 +381,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
       ...(steering && (afterAnswer || pickedNow.length) ? { whenBusy: "queue" as const } : {}),
       ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
-    setDismissed(false);
+    setPicker("typing");
     setText("");
     // The sent text is no longer a draft, even if the page closes before the next render.
     forgetDraft();
@@ -406,7 +417,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        setDismissed(true);
+        setPicker("closed");
         return;
       }
     } else if (e.key === "Escape" && attachError) {
@@ -470,13 +481,16 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
   const model = botModel(bot);
   const steeringBot = group ? answering?.find((b) => b.id === mentionsNow[0]) : answering?.[0];
   const showHint = steeringBot && !afterAnswer && !pickedNow.length && (!group || steersInGroup(mentionsNow, answering ?? []));
-  const placeholder = attachments.length
-    ? "Add a message, or send as is"
-    : mentionable.length && roomy
-      ? group
-        ? `Message ${targetName} — type @ to mention a bot`
-        : `Message ${targetName} — type @ to bring in another bot`
-      : `Message ${targetName}`;
+  let placeholder = `Message ${targetName}`;
+  if (attachments.length) {
+    placeholder = roomy ? "Add a message, or send as is" : "Add a message";
+  } else if (!roomy) {
+    // Keep the full name in the accessible label even when it won't fit between controls.
+    if (group) placeholder = "Message group";
+    else if (targetName.length > 8) placeholder = "Message";
+  } else if (mentionable.length) {
+    placeholder += group ? " — type @ to mention a bot" : " — type @ to bring in another bot";
+  }
   const bytes = useMemo(
     () => (attachments.length > 0 || text.length > 10_000 ? messageBytes(text.trim(), attachments.map((a) => a.part)) : 0),
     [text, attachments],
@@ -488,8 +502,16 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
     : Math.min(MESSAGE_LIMIT_KB, Math.round(bytes / 1024));
   const isDragging = dragging && !disabled;
   const offerStarters = showStarters && bot && !group && !busy && !answering?.length && !disabled && !choices?.length
-    && !text && !attachments.length && !reading && !attachError && !isDragging;
+    && !open && !text && !attachments.length && !reading && !attachError && !isDragging;
   const groupNames = group && mentionable.length > 0 ? mentionable.map((b) => b.name).join(", ") : "";
+  const capacity = showCapacity && (
+    <span
+      title="Message size limit"
+      className={cn("ml-auto px-1 font-mono text-[11px] tabular-nums", overLimit ? "font-medium text-danger" : "text-subtle")}
+    >
+      {usedKb} / {MESSAGE_LIMIT_KB} KB
+    </span>
+  );
 
   return (
     <form
@@ -535,14 +557,14 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
         </ul>
       )}
       {offerStarters && (
-        <div role="group" aria-label="Prompt starters" className="flex flex-wrap justify-center gap-1.5">
+        <div role="group" aria-label="Prompt starters" className="flex gap-1.5 max-shell:justify-center-safe max-shell:overflow-x-auto max-shell:overscroll-x-contain max-shell:p-1 shell:flex-wrap shell:justify-center">
           {STARTERS.map(({ label, draft }) => (
             <button
               key={label}
               type="button"
-              className="touch-target cursor-pointer rounded-full border border-line bg-surface px-3 py-1.5 text-[13px] font-medium text-subtle hover:border-accent hover:text-accent"
+              className="touch-target shrink-0 cursor-pointer rounded-full border border-line bg-surface px-3 py-1.5 text-[13px] font-medium text-subtle hover:border-accent hover:text-accent max-[360px]:px-2"
               onClick={() => {
-                setDismissed(false);
+                setPicker("typing");
                 setText(draft);
                 setCaret(draft.length);
                 pendingCaret.current = draft.length;
@@ -568,7 +590,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
       {showHint && (
         <p role="status" className="m-0 flex items-center gap-1.5 px-3.5 text-[12px] leading-4 text-subtle">
           <Icon.Send size={12} className="shrink-0" />
-          <span>Guide {steeringBot.name}’s current answer.</span>
+          <span className="truncate">Guide {steeringBot.name}’s current answer.</span>
         </p>
       )}
       <div
@@ -578,7 +600,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
         onDragLeave={onDragLeave}
         onDrop={onDrop}
         className={cn(
-          "relative flex flex-col rounded-[22px] border bg-surface shadow-[0_1px_2px_color-mix(in_srgb,var(--scrim)_12%,transparent),0_6px_18px_-10px_color-mix(in_srgb,var(--scrim)_24%,transparent)] transition-[border-color,box-shadow,background-color] duration-150",
+          "relative flex rounded-[22px] border bg-surface shadow-[0_1px_2px_color-mix(in_srgb,var(--scrim)_12%,transparent),0_6px_18px_-10px_color-mix(in_srgb,var(--scrim)_24%,transparent)] transition-[border-color,box-shadow,background-color] duration-150 max-shell:flex-wrap max-shell:items-end max-shell:gap-0.5 max-shell:rounded-[26px] max-shell:p-1 shell:flex-col",
           disabled
             ? "border-line bg-sunken/70 opacity-75"
             : isDragging
@@ -598,7 +620,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
           </div>
         )}
         {(attachments.length > 0 || reading > 0) && (
-          <ul aria-label="Attachments" className="m-0 flex list-none gap-2 overflow-x-auto overscroll-x-contain px-3 pb-0.5 pt-3 shell:flex-wrap">
+          <ul aria-label="Attachments" aria-live="polite" className="m-0 flex list-none gap-2 overflow-x-auto overscroll-x-contain px-3 pb-0.5 pt-3 max-shell:basis-full max-shell:px-1 max-shell:pt-1 shell:flex-wrap">
             {attachments.map((a) => (
               <AttachmentChip key={a.id} attachment={a} onRemove={() => removeAttachment(a.id)} />
             ))}
@@ -628,7 +650,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
           aria-describedby={attachError ? errorId : undefined}
           onChange={(e) => {
             const next = e.target.value;
-            setDismissed(false);
+            setPicker("typing");
             setText(next);
             setCaret(e.target.selectionStart);
             if (attachError?.startsWith("This message is too long")) setAttachError(null);
@@ -641,28 +663,29 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
           onBlur={(e) => {
             if (!open || !e.relatedTarget) return;
-            if (e.relatedTarget instanceof Node && listboxRef.current?.contains(e.relatedTarget)) return;
-            setDismissed(true);
+            if (e.relatedTarget === mentionButton.current || (e.relatedTarget instanceof Node && listboxRef.current?.contains(e.relatedTarget))) return;
+            setPicker("closed");
           }}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
-          className="block max-h-[min(220px,calc(var(--app-height,100dvh)*0.36))] min-h-[48px] w-full resize-none overflow-y-auto overscroll-contain border-0 [field-sizing:content] bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-[1.45] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed max-shell:max-h-[min(144px,calc(var(--app-height,100dvh)*0.28),calc(var(--app-height,100dvh)-16rem))] max-shell:min-h-11 max-shell:px-3.5 max-shell:pt-3 max-shell:text-[16px]"
+          className="block max-h-[min(220px,calc(var(--app-height,100dvh)*0.36))] min-h-[48px] w-full resize-none overflow-y-auto overscroll-contain border-0 [field-sizing:content] bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-[1.45] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed max-shell:order-2 max-shell:min-w-0 max-shell:flex-1 max-shell:max-h-[min(144px,calc(var(--app-height,100dvh)*0.28),calc(var(--app-height,100dvh)-16rem))] max-shell:min-h-11 max-shell:px-0.5 max-shell:py-2.5 max-shell:text-[16px] max-shell:leading-6 max-shell:placeholder:truncate"
         />
-        {!roomy && steering && bot && (
-          <div className="flex items-center px-3.5 pb-1">
-            <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" className="whitespace-nowrap" />
+        {!roomy && ((steering && bot) || showCapacity) && (
+          <div className="flex basis-full flex-wrap items-center px-1 pt-1">
+            {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" className="whitespace-nowrap" />}
+            {capacity}
           </div>
         )}
-        <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1 max-shell:px-1.5 max-shell:pb-1.5 max-shell:pt-0.5">
+        <div className="contents min-w-0 items-center gap-1.5 px-2 pb-2 pt-1 shell:flex">
           <button
             type="button"
             aria-label="Attach files"
             title="Attach images, PDFs or text files"
             disabled={disabled}
             onClick={() => fileInput.current?.click()}
-            className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink disabled:opacity-40")}
+            className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink disabled:opacity-40 max-shell:order-1")}
           >
-            <Icon.Plus size={18} />
+            <Icon.Plus size={roomy ? 18 : 22} />
           </button>
           <input
             ref={fileInput}
@@ -679,7 +702,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
               addFiles(files);
             }}
           />
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          <div className="hidden min-w-0 flex-1 flex-wrap items-center gap-1.5 shell:flex">
             {roomy && model && bot && (mayManageBot ? (
               <Link
                 to="/chats/bots/$botId/advanced"
@@ -703,15 +726,27 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
               </span>
             )}
           </div>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5 max-shell:order-3 max-shell:gap-0.5">
             <span className="sr-only" aria-live="polite">{overLimit ? "Message is too long. Shorten it before sending." : ""}</span>
-            {showCapacity && (
-              <span
-                title="Message size limit"
-                className={cn("px-1 font-mono text-[11px] tabular-nums", overLimit ? "font-medium text-danger" : "text-subtle")}
+            {roomy && capacity}
+            {!roomy && mentionable.length > 0 && (
+              <button
+                ref={mentionButton}
+                type="button"
+                aria-label="Mention a bot"
+                aria-haspopup="listbox"
+                aria-expanded={open}
+                aria-controls={open ? listId : undefined}
+                disabled={disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setPicker(open ? "closed" : "all");
+                  ref.current?.focus({ preventScroll: true });
+                }}
+                className={cn(roundButton, "border-transparent text-[20px] font-medium disabled:opacity-40", open ? "bg-sunken text-accent" : "text-subtle hover:bg-sunken hover:text-ink")}
               >
-                {usedKb} / {MESSAGE_LIMIT_KB} KB
-              </span>
+                @
+              </button>
             )}
             {voiceControl}
             {busy && (
@@ -751,7 +786,7 @@ function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBo
         <div className="flex items-start justify-between gap-2 px-3.5">
           <p id={errorId} role="alert" className="m-0 flex min-w-0 items-start gap-1.5 text-[12px] leading-4 text-danger">
             <Icon.Alert size={12} className="mt-0.5 shrink-0" />
-            <span>{attachError}</span>
+            <span className="[overflow-wrap:anywhere]">{attachError}</span>
           </p>
           <button
             type="button"
@@ -775,7 +810,7 @@ function AttachmentChip({ attachment, onRemove }: { attachment: Attachment; onRe
   const { part, kind } = attachment;
   const name = part.filename ?? "File";
   return (
-    <li className="group relative flex h-14 max-w-[228px] shrink-0 items-center gap-2.5 overflow-hidden rounded-[14px] border border-line bg-sunken pr-8 text-[12px] transition-colors hover:border-[color-mix(in_srgb,var(--ink)_16%,var(--line))] pointer-coarse:pr-11">
+    <li className="group relative flex h-14 max-w-[228px] shrink-0 items-center gap-2.5 overflow-hidden rounded-[14px] border border-line bg-sunken pr-8 text-[12px] transition-colors hover:border-[color-mix(in_srgb,var(--ink)_16%,var(--line))] pointer-coarse:pr-12">
       {kind === "image" ? (
         // A data: URL made on this device from the person's own file: safe to show as is.
         <img src={part.url} alt="" className="h-full w-14 shrink-0 border-r border-line/70 object-cover" />
@@ -797,9 +832,11 @@ function AttachmentChip({ attachment, onRemove }: { attachment: Attachment; onRe
         aria-label={`Remove ${name}`}
         title="Remove"
         onClick={onRemove}
-        className="absolute right-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full border border-line bg-surface p-0 text-subtle transition-colors hover:border-[color-mix(in_srgb,var(--ink)_22%,var(--line))] hover:text-ink pointer-coarse:top-1/2 pointer-coarse:size-8 pointer-coarse:-translate-y-1/2"
+        className="touch-target group/remove absolute right-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full p-0 text-subtle hover:text-ink pointer-coarse:right-1 pointer-coarse:top-1/2 pointer-coarse:-translate-y-1/2"
       >
-        <Icon.Close size={12} />
+        <span className="inline-flex size-6 items-center justify-center rounded-full border border-line bg-surface transition-colors group-hover/remove:border-[color-mix(in_srgb,var(--ink)_22%,var(--line))] pointer-coarse:size-8">
+          <Icon.Close size={12} />
+        </span>
       </button>
     </li>
   );

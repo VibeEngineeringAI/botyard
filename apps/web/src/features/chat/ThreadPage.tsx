@@ -1,7 +1,7 @@
 import { WorkspacePanel } from "./WorkspacePanel.tsx";
 import { lazyPage } from "../../app/routeLoading.ts";
 import { LazyPart } from "./LazyPart.tsx";
-import type { Activity } from "./ComputerWorkspace.tsx";
+import { MobileWorkspaceTitle, type Activity } from "./ComputerWorkspace.tsx";
 import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, usePrefetchInfiniteQuery, useQueryClient } from "@tanstack/react-query";
@@ -414,6 +414,7 @@ function Thread({
       directBot ? (
         <DirectPanel
           bot={directBot}
+          mobile={!shell}
           computer={directComputer}
           computerLoading={computersPending}
           activity={activity}
@@ -445,7 +446,7 @@ function Thread({
           screenExpandRequestId={screenExpandRequestId}
         />
       ) : null,
-    [directBot, directComputer, computersPending, activity, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId],
+    [directBot, directComputer, computersPending, activity, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId, shell],
   );
 
   const lastLive = chat.messages[chat.messages.length - 1];
@@ -642,8 +643,8 @@ function Thread({
             }
           >
             {empty && directBot && !archivedBot ? (
-              <div className="flex flex-col items-center gap-2 px-6 py-8 text-center">
-                <BotBuddy name={directBot.name} color={directBot.color} glyph={directBot.glyph} size={96} mood="hello" />
+              <div className="flex flex-col items-center gap-2 px-6 py-8 text-center max-shell:py-[clamp(8px,calc(var(--app-height,100dvh)*0.32-8rem),11rem)]">
+                <BotBuddy name={directBot.name} color={directBot.color} glyph={directBot.glyph} size={96} mood="hello" className="max-shell:size-[clamp(56px,calc(var(--app-height,100dvh)*0.14),112px)]" />
                 <h2 className="m-0 max-w-full font-display text-xl font-semibold [overflow-wrap:anywhere]">
                   Start a chat with {directBot.name}
                 </h2>
@@ -857,7 +858,10 @@ function Thread({
             setPanelOpen(false);
             setAutoExpandScreen(false);
           }}
-          title={isGroup ? "Members" : directBot?.computer.enabled ? `${title}’s workspace` : `${title} details`}
+          title={isGroup ? "Members" : !directBot?.computer.enabled ? `${title} details` : shell ? `${title}’s workspace` : (
+            <MobileWorkspaceTitle bot={directBot} computer={directComputer} loading={computersPending} activity={activity} />
+          )}
+          className="max-shell:w-full max-shell:border-l-0 max-shell:pl-[env(safe-area-inset-left)]"
           wide={panelTab !== "details"}
         >
           {panel}
@@ -1061,8 +1065,8 @@ const ThreadHeader = memo(function ThreadHeader({
   const showMembers = Boolean(isGroup && canOpenPanel);
   const hasStatusStrip = Boolean(bot?.archived || liveScreen || showComputer || showMembers);
   return (
-    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-2 border-b border-line bg-surface pl-1 pr-1.5 shell:h-14 shell:flex-nowrap shell:gap-3 shell:px-6">
-      <div className="flex min-h-14 min-w-0 flex-1 items-center gap-2 py-1.5 shell:min-h-0 shell:gap-3 shell:py-0">
+    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-1 border-b border-line bg-surface pr-1 shell:h-14 shell:flex-nowrap shell:gap-3 shell:px-6">
+      <div className="flex min-h-14 min-w-0 flex-1 items-center gap-1.5 py-1.5 shell:min-h-0 shell:gap-3 shell:py-0">
         <BackLink />
         {bot ? (
           // A bot and this chat are one thing: its name opens its details.
@@ -1070,7 +1074,7 @@ const ThreadHeader = memo(function ThreadHeader({
             <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={36} mood={activity === "controlling" ? "idle" : activity} />
           </Link>
         ) : isGroup ? (
-          <GroupAvatar />
+          <GroupAvatar className={showMembers ? "max-shell:hidden" : undefined} />
         ) : null}
         <div className="flex min-w-0 flex-1 flex-col">
           <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">
@@ -1097,7 +1101,8 @@ const ThreadHeader = memo(function ThreadHeader({
         </div>
       </div>
       {hasStatusStrip && (
-        <div className="order-3 flex basis-full min-w-0 flex-wrap items-center gap-2 pb-2 pl-3 pr-2.5 shell:order-2 shell:basis-auto shell:flex-nowrap shell:p-0">
+        <div className={cn("flex min-w-0 items-center gap-2 shell:order-2 shell:basis-auto shell:flex-nowrap shell:p-0",
+          liveScreen ? "order-3 basis-full flex-wrap px-3 pb-1" : "order-2")}>
           {bot?.archived && (
             <Pill className="text-subtle max-shell:h-7 max-shell:px-2.5">
               <Icon.Archive size={13} strokeWidth={2} />
@@ -1108,7 +1113,7 @@ const ThreadHeader = memo(function ThreadHeader({
             <button
               type="button"
               onClick={liveScreen.onOpen}
-              className="inline-flex shrink-0 cursor-pointer rounded-full"
+              className="inline-flex shrink-0 cursor-pointer items-center rounded-full max-shell:min-h-11"
               aria-label={liveScreen.controlling ? "Open private browser control" : "Open live browser screen"}
             >
               <Pill tone={liveScreen.controlling ? "accent" : "ready"} dot className="max-shell:h-7 max-shell:px-2.5">
@@ -1121,21 +1126,27 @@ const ThreadHeader = memo(function ThreadHeader({
               <button
                 type="button"
                 onClick={onOpenPanel}
-                className="inline-flex min-w-0 max-w-full cursor-pointer rounded-full shell:max-w-[180px] wide:max-w-none"
+                className="inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-full max-shell:min-h-11 shell:max-w-[180px] wide:max-w-none"
+                aria-haspopup="dialog"
                 aria-label={computer ? `Computer ${computer.name}: ${computer.state}. Show details` : "Show computer details"}
               >
-                <ComputerPill computer={computer} />
+                <ComputerPill computer={computer} compact={!liveScreen} />
               </button>
             ) : (
               <ComputerPill computer={computer} className="shell:max-w-[180px] wide:max-w-none" />
             ))}
-          {showMembers && <Button size="sm" onClick={onOpenPanel} className="shell:h-9 shell:px-3.5">Members</Button>}
+          {showMembers && (
+            <Button size="sm" aria-haspopup="dialog" onClick={onOpenPanel} className="max-shell:min-h-11 max-[380px]:size-11 max-[380px]:px-0 shell:h-9 shell:px-3.5">
+              <Icon.Group className="min-[380px]:hidden" />
+              <span className="max-[380px]:sr-only">Members</span>
+            </Button>
+          )}
         </div>
       )}
-      <div className="order-2 flex shrink-0 items-center gap-1 shell:order-3 shell:gap-3">
+      <div className="order-2 flex shrink-0 items-center shell:order-3 shell:gap-3">
         {voiceControl}
         {!isGroup && canOpenPanel && (
-          <IconButton label="Show details" className="max-shell:hidden" onClick={onOpenPanel}>
+          <IconButton label="Show details" className={showComputer ? "max-shell:hidden" : undefined} onClick={onOpenPanel}>
             <Icon.Panel size={18} />
           </IconButton>
         )}
@@ -1159,15 +1170,16 @@ const ThreadHeader = memo(function ThreadHeader({
   );
 });
 
-function ComputerPill({ computer, className }: { computer?: Computer; className?: string }) {
-  const style = cn("min-w-0 max-w-full max-shell:h-7 max-shell:px-2.5", className);
+function ComputerPill({ computer, compact, className }: { computer?: Computer; compact?: boolean; className?: string }) {
+  const style = cn("min-w-0 max-w-full max-shell:h-8 max-shell:px-2.5", compact && "max-[380px]:h-10 max-[380px]:min-w-11 max-[380px]:justify-center max-[380px]:px-1.5", className);
   if (!computer) {
-    return <Pill className={style}><Icon.Computers size={13} /> Computer</Pill>;
+    return <Pill className={style}><Icon.Computers size={16} /><span className={compact ? "max-[380px]:hidden" : undefined}>Computer</span></Pill>;
   }
   return (
     <StatusPill state={computer.state} className={style}>
-      <span className="min-w-0 truncate font-mono">{computer.name}</span>
-      <span className="shrink-0">· {statusWord(computer.state)}</span>
+      {compact && <Icon.Computers size={15} className="shell:hidden" />}
+      <span className={cn("min-w-0 truncate font-mono", compact && "max-shell:hidden")}>{computer.name}</span>
+      <span className={cn("shrink-0", compact && "max-[380px]:hidden")}><span className={compact ? "max-shell:hidden" : undefined}>· </span>{statusWord(computer.state)}</span>
     </StatusPill>
   );
 }

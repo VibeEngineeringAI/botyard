@@ -6,6 +6,7 @@ import { useConfiguredProvider } from "../chat/FirstChat.tsx";
 import { useViewer } from "../../lib/viewer.tsx";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
+import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { qk } from "../../lib/queryKeys.ts";
@@ -30,6 +31,7 @@ export function NewBotDialog({ open, onClose, bots }: { open: boolean; onClose: 
 
 function NewBotDialogOpen({ onClose, bots }: { onClose: () => void; bots: readonly Bot[] }) {
   const pictureId = useId();
+  const roomy = useMediaQuery(BREAKPOINTS.shell);
   const { isAdmin } = useViewer();
   const provider = useConfiguredProvider(isAdmin);
   const navigate = useNavigate();
@@ -93,14 +95,15 @@ function NewBotDialogOpen({ onClose, bots }: { onClose: () => void; bots: readon
   return (
     <Dialog
       open
+      className="max-shell:phone-form"
       onClose={close}
       title="New bot"
-      description="Name it or pick a starting point. It asks what you need in its chat."
+      description={roomy ? "Name it or pick a starting point. It asks what you need in its chat." : "Name your bot or pick a role."}
       onSubmit={submit}
       footer={
         <>
           {/* Carries what's been chosen so far in history state, not the address. */}
-          <Link to="/chats/new" state={newBotState(draft)} replace={onNewPage} onClick={close} className="mr-auto self-center text-[13px]">
+          <Link to="/chats/new" state={newBotState(draft)} replace={onNewPage} onClick={close} className="mr-auto inline-flex items-center self-center text-[13px] max-shell:min-h-11">
             More options
           </Link>
           <Button disabled={guard.sending} onClick={close}>
@@ -113,7 +116,7 @@ function NewBotDialogOpen({ onClose, bots }: { onClose: () => void; bots: readon
       }
     >
       <div className="flex flex-col gap-4">
-        <fieldset disabled={create.isPending} className="m-0 flex flex-col gap-4 border-0 p-0">
+        <fieldset disabled={create.isPending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
           <div className="flex items-center gap-3">
             <PicturePreview draft={draft} />
             <Field label="Name" error={nameError} className="min-w-0 flex-1">
@@ -121,7 +124,8 @@ function NewBotDialogOpen({ onClose, bots }: { onClose: () => void; bots: readon
                 <Input
                   ref={nameRef}
                   id={id}
-                  autoFocus
+                  autoFocus={roomy}
+                  enterKeyHint="done"
                   aria-describedby={describedBy}
                   aria-invalid={invalid || undefined}
                   maxLength={40}
@@ -139,7 +143,7 @@ function NewBotDialogOpen({ onClose, bots }: { onClose: () => void; bots: readon
             </Field>
           </div>
           <span className="sr-only" aria-live="polite">{!typedName && draft.name && `Name set to ${draft.name}`}</span>
-          <fieldset className="m-0 border-0 p-0">
+          <fieldset className="m-0 min-w-0 border-0 p-0">
             <legend className="mb-2 p-0 text-[13px] font-medium">
               Starting point <span className="font-normal text-subtle">(optional)</span>
             </legend>

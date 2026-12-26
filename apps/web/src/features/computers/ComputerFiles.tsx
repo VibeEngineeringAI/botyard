@@ -77,6 +77,9 @@ function FileManager({ computer }: { computer: Computer }) {
   /** The file just previewed, to put focus back on. */
   const [returnTo, setReturnTo] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
+  // A search only filters the loaded entries. Typing must never send commands to the guest.
+  const [filter, setFilter] = useState<string | null>(null);
+  const find = useRef<HTMLButtonElement>(null);
   const [asking, setAsking] = useState<Asking | null>(null);
 
   const folder = useQuery({
@@ -90,6 +93,7 @@ function FileManager({ computer }: { computer: Computer }) {
   const open = (next: string | null) => {
     setPreview(null);
     setReturnTo(null);
+    setFilter(null);
     setPath(next);
     // What was clicked is about to go away; keep the keyboard in the file manager.
     region.current?.focus();
@@ -218,7 +222,7 @@ function FileManager({ computer }: { computer: Computer }) {
       tabIndex={-1}
       aria-label={`Files on ${computer.name}`}
       className={cn(
-        "@container flex h-full min-h-0 min-w-0 flex-col overflow-hidden rounded-panel border bg-surface outline-none",
+        "@container flex h-full min-h-0 min-w-0 flex-col overflow-auto rounded-panel border bg-surface outline-none",
         dragging ? "border-accent" : "border-line",
       )}
       onDragEnter={onDrag}
@@ -233,11 +237,25 @@ function FileManager({ computer }: { computer: Computer }) {
         startUpload([...event.dataTransfer.files]);
       }}
     >
-      <div className="flex items-center gap-1 border-b border-line px-2 py-1.5">
-        <IconButton label="Home folder" size="sm" className="touch-target" onClick={() => open(null)}>
-          <HomeIcon />
-        </IconButton>
-        <Breadcrumbs path={here} onOpen={open} />
+      <div className={cn(
+        "flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5 @max-md:flex-wrap @max-md:gap-y-0 @max-md:pt-0",
+        preview && "@max-md:hidden",
+      )}>
+        <div className="flex min-w-0 flex-1 items-center gap-1 @max-md:basis-full">
+          <IconButton label="Home folder" size="sm" className="shrink-0 max-shell:size-11" onClick={() => open(null)}>
+            <HomeIcon />
+          </IconButton>
+          <Breadcrumbs path={here} onOpen={open} />
+          <IconButton
+            label="Up one folder"
+            size="lg"
+            className="shrink-0 @md:hidden"
+            disabled={!here || here === "/"}
+            onClick={() => here && open(parentPath(here))}
+          >
+            <Icon.Send size={18} className="-rotate-90" />
+          </IconButton>
+        </div>
         <input
           ref={picker}
           type="file"
@@ -250,19 +268,62 @@ function FileManager({ computer }: { computer: Computer }) {
             startUpload(files);
           }}
         />
+        {filter !== null && (
+          <Input
+            type="search"
+            aria-label="Find in folder"
+            placeholder="Find in folder"
+            autoFocus
+            autoCapitalize="off"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
+            enterKeyHint="done"
+            disabled={!!preview}
+            className="min-w-0 flex-1 max-shell:min-h-11 max-shell:text-[16px] @md:max-w-48"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Enter") event.currentTarget.blur();
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                setFilter(null);
+                find.current?.focus();
+              }
+            }}
+          />
+        )}
         <IconButton
-          label={`Upload files (up to ${UPLOAD_LIMIT} each)`}
+          ref={find}
+          label={filter === null ? "Find in folder" : "Close search"}
           size="sm"
-          className="touch-target"
+          className="shrink-0 max-shell:size-11"
+          disabled={!!preview || !folder.data}
+          onClick={() => setFilter(filter === null ? "" : null)}
+        >
+          {filter === null ? <Icon.Search size={18} /> : <Icon.Close size={18} />}
+        </IconButton>
+        <Button
+          aria-label={`Upload files (up to ${UPLOAD_LIMIT} each)`}
+          title={`Upload files (up to ${UPLOAD_LIMIT} each)`}
+          size="sm"
+          variant="ghost"
+          className={cn(
+            "shrink-0 max-shell:min-h-11 @max-md:flex-1 @max-md:bg-sunken @max-md:text-accent @md:w-[30px] @md:px-0",
+            filter !== null && "@max-md:hidden",
+          )}
           disabled={!canUpload}
           onClick={() => picker.current?.click()}
         >
-          <UploadIcon size={16} />
-        </IconButton>
+          <UploadIcon size={17} />
+          <span className="@md:hidden">Upload</span>
+        </Button>
         <IconButton
           label="Refresh"
           size="sm"
-          className="touch-target"
+          className={cn("shrink-0 max-shell:size-11", filter !== null && "@max-md:hidden")}
           disabled={folder.isFetching}
           onClick={() => void client.invalidateQueries({ queryKey: filesKey(computer.id), refetchType: "active" })}
         >
@@ -270,7 +331,7 @@ function FileManager({ computer }: { computer: Computer }) {
         </IconButton>
         <Menu
           trigger={
-            <IconButton label="Folder actions" size="sm" className="touch-target">
+            <IconButton label="Folder actions" size="sm" className="max-shell:size-11">
               <Icon.More size={18} />
             </IconButton>
           }
@@ -283,17 +344,20 @@ function FileManager({ computer }: { computer: Computer }) {
       </div>
 
       {paused && !transfer && (
-        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-sunken px-3 py-2">
-          <div className="min-w-0 flex-1 basis-40">
-            <p role="status" className="m-0 text-sm font-medium text-ink">{paused.interruption.message}</p>
-            <p className="m-0 truncate text-xs text-subtle"><bdi>{paused.files[0]?.name}</bdi> · {bytes(paused.interruption.offset)} sent</p>
+        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line bg-sunken px-3 py-2">
+          <div className="min-w-0 flex-1 basis-40 @max-md:basis-full">
+            <p role="status" className="m-0 text-sm font-medium text-ink [overflow-wrap:anywhere]">{paused.interruption.message}</p>
+            <p className="m-0 flex gap-2 text-xs text-subtle">
+              <bdi className="min-w-0 flex-1 truncate">{paused.files[0]?.name}</bdi>
+              <span className="shrink-0">{bytes(paused.interruption.offset)} sent</span>
+            </p>
             <p className="mt-1 mb-0 text-xs text-subtle">Resume within 10 minutes. After a reload, select the same file again.</p>
           </div>
-          <Button size="sm" className="max-shell:min-h-11" variant="primary" disabled={transferring} onClick={() => {
+          <Button size="sm" className="max-shell:min-h-11 @max-md:flex-1" variant="primary" disabled={transferring} onClick={() => {
             setPaused(null);
             upload.mutate({ folder: paused.folder, files: paused.files });
           }}>Resume</Button>
-          <Button size="sm" className="max-shell:min-h-11" variant="ghost" onClick={() => {
+          <Button size="sm" className="max-shell:min-h-11 @max-md:flex-1" variant="ghost" onClick={() => {
             paused.interruption.discard();
             setPaused(null);
           }}>Discard</Button>
@@ -324,13 +388,14 @@ function FileManager({ computer }: { computer: Computer }) {
           }}
         />
       ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div key={path} className="min-h-14 flex-1 overflow-y-auto">
           <QueryState query={folder} errorTitle="Couldn't open this folder">
             {(listing) => (
               <Listing
                 listing={listing}
+                filter={filter ?? ""}
                 showHidden={showHidden}
-                emptyHint={locked ? undefined : "Drop files here, or use the upload button above."}
+                emptyHint={locked ? undefined : `Upload files up to ${UPLOAD_LIMIT} each.`}
                 focusName={returnTo}
                 onShowHidden={() => setShowHidden(true)}
                 onOpen={(entry) => {
@@ -368,8 +433,8 @@ function TransferStatus({ transfer, onCancel }: { transfer: Transfer; onCancel: 
   const status = cancelled ? "Cancelling…" : phase === "retrying" ? "Retrying connection…"
     : phase === "checking" ? "Checking for an unfinished upload…" : publishing ? "Copying to the computer…" : null;
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-line px-3 py-2">
-      <div className="min-w-0 flex-1 basis-36">
+    <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2">
+      <div className="min-w-0 flex-1 basis-36 @max-md:basis-full">
         <p className="m-0 flex gap-2 text-[12px] text-subtle">
           <span className="min-w-0 flex-1 truncate" title={label}>
             <bdi>{label}</bdi>
@@ -383,9 +448,9 @@ function TransferStatus({ transfer, onCancel }: { transfer: Transfer; onCancel: 
         </div>
       </div>
       {(phase === "uploading" || (phase === "retrying" && label.startsWith("Uploading") && done < total)) && (
-        <Button size="sm" className="max-shell:min-h-11" disabled={cancelled} onClick={() => transfer.controller.abort("pause")}>Pause</Button>
+        <Button size="sm" className="max-shell:min-h-11 @max-md:flex-1" disabled={cancelled} onClick={() => transfer.controller.abort("pause")}>Pause</Button>
       )}
-      <Button size="sm" className="max-shell:min-h-11" disabled={cancelled} onClick={onCancel}>
+      <Button size="sm" className="max-shell:min-h-11 @max-md:flex-1" disabled={cancelled} onClick={onCancel}>
         Cancel
       </Button>
     </div>
@@ -413,9 +478,10 @@ function Breadcrumbs({ path, onOpen }: { path: string | null; onOpen: (path: str
             <button
               type="button"
               aria-label={i === 0 ? "Top folder" : undefined}
+              title={crumb.path}
               aria-current={path !== null && i === crumbs.length - 1 ? "location" : undefined}
               onClick={() => onOpen(crumb.path)}
-              className="touch-target max-w-[24ch] cursor-pointer truncate rounded-control px-1.5 py-1 text-subtle hover:bg-sunken hover:text-ink focus-visible:-outline-offset-2 aria-[current]:text-ink"
+              className="touch-target max-w-[min(24ch,55cqw)] cursor-pointer truncate rounded-control px-1.5 py-1 text-subtle hover:bg-sunken hover:text-ink focus-visible:-outline-offset-2 aria-[current]:text-ink max-shell:min-h-11 max-shell:min-w-11 max-shell:text-[13px]"
             >
               <bdi>{crumb.name}</bdi>
             </button>
@@ -428,6 +494,7 @@ function Breadcrumbs({ path, onOpen }: { path: string | null; onOpen: (path: str
 
 function Listing({
   listing,
+  filter,
   showHidden,
   emptyHint,
   focusName,
@@ -436,6 +503,7 @@ function Listing({
   actions,
 }: {
   listing: FolderListing;
+  filter: string;
   showHidden: boolean;
   emptyHint?: string;
   focusName: string | null;
@@ -443,8 +511,13 @@ function Listing({
   onOpen: (entry: FileEntry) => void;
   actions: (entry: FileEntry) => MenuItem[];
 }) {
-  const shown = showHidden ? listing.entries : listing.entries.filter((e) => !e.name.startsWith("."));
-  const hidden = listing.entries.length - shown.length;
+  const needle = filter.toLowerCase();
+  const matches = needle ? listing.entries.filter((entry) => entry.name.toLowerCase().includes(needle)) : listing.entries;
+  const shown = showHidden ? matches : matches.filter((entry) => !entry.name.startsWith("."));
+  const hidden = matches.length - shown.length;
+  const emptyTitle = needle
+    ? hidden ? "Only hidden items match." : "No matching files or folders"
+    : hidden ? "Only hidden files here" : "This folder is empty";
   const missing = listing.total - listing.entries.length;
   const back = useRef<HTMLButtonElement>(null);
   useEffect(() => back.current?.focus(), []);
@@ -453,11 +526,11 @@ function Listing({
     <>
       {shown.length === 0 ? (
         <EmptyState
-          title={hidden > 0 ? "Only hidden files here" : "This folder is empty"}
+          title={emptyTitle}
           icon={<FolderIcon />}
           action={hidden > 0 ? <Button size="sm" onClick={onShowHidden}>Show hidden files</Button> : undefined}
         >
-          {emptyHint}
+          {needle ? !hidden && "Try a different name." : emptyHint}
         </EmptyState>
       ) : (
         <ul aria-label="Files and folders" className="m-0 list-none p-1">
@@ -468,27 +541,29 @@ function Listing({
                 type="button"
                 disabled={!entry.usable || entry.kind === "other"}
                 onClick={() => onOpen(entry)}
-                className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-control px-2 text-left text-[13px] text-ink focus-visible:-outline-offset-2 disabled:cursor-default disabled:text-subtle pointer-coarse:min-h-11"
+                className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-control px-2 text-left text-[13px] text-ink focus-visible:-outline-offset-2 disabled:cursor-default disabled:text-subtle pointer-coarse:min-h-11 @max-md:min-h-14 @max-md:py-1.5 @max-md:text-[15px]"
               >
                 <span className={cn("shrink-0", entry.opensAsFolder ? "text-accent" : "text-subtle")}>
                   {entry.opensAsFolder ? <FolderIcon size={17} /> : <Icon.File size={17} />}
                 </span>
-                <span className="min-w-0 flex-1 truncate" title={entry.name}>
-                  <bdi>{entry.name}</bdi>
-                  {entry.opensAsFolder && <span className="sr-only"> (folder)</span>}
-                  {entry.kind === "link" && <span className="text-subtle"> (link)</span>}
-                  {entry.kind === "other" && <span className="text-subtle"> (not a regular file)</span>}
-                </span>
-                {entry.kind === "file" && <span className="shrink-0 font-mono text-[12px] text-subtle">{bytes(entry.size)}</span>}
-                <span className="hidden w-[72px] shrink-0 text-right text-[12px] text-subtle @md:block">
-                  <LocalTime at={entry.modifiedAt} show="shortWhen" />
+                <span className="flex min-w-0 flex-1 flex-col @md:contents">
+                  <span className="min-w-0 [overflow-wrap:anywhere] @max-md:line-clamp-2 @md:flex-1 @md:truncate" title={entry.name}>
+                    <bdi>{entry.name}</bdi>
+                    {entry.opensAsFolder && <span className="sr-only"> (folder)</span>}
+                    {entry.kind === "link" && <span className="text-subtle"> (link)</span>}
+                    {entry.kind === "other" && <span className="text-subtle"> (not a regular file)</span>}
+                  </span>
+                  <span className="flex flex-wrap gap-x-2 text-[12px] text-subtle @md:contents">
+                    {entry.kind === "file" && <span className="shrink-0 font-mono">{bytes(entry.size)}</span>}
+                    <LocalTime at={entry.modifiedAt} show="shortWhen" className="shrink-0 @md:w-[72px] @md:text-right" />
+                  </span>
                 </span>
               </button>
               {entry.usable ? (
                 <Menu
                   trigger={
-                    <IconButton label={`Actions for ${entry.name}`} size="sm" className="touch-target">
-                      <Icon.More size={16} />
+                    <IconButton label={`Actions for ${entry.name}`} size="sm" className="max-shell:size-11">
+                      <Icon.More size={18} />
                     </IconButton>
                   }
                   items={actions(entry)}
@@ -540,21 +615,21 @@ function Preview({
   const size = query.data?.size ?? (entry.kind === "file" ? entry.size : undefined);
   const tooLarge = size !== undefined && size > TRANSFER_LIMIT;
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line px-2 py-2">
-        <IconButton ref={back} label="Back to folder" size="sm" className="touch-target" onClick={onBack}>
-          <Icon.Back size={16} />
+    <div className="flex min-h-0 flex-1 flex-col @max-md:min-h-44">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-2 py-2">
+        <IconButton ref={back} label="Back to folder" size="sm" className="max-shell:size-11" onClick={onBack}>
+          <Icon.Back size={18} />
         </IconButton>
-        <div className="min-w-[9ch] flex-1">
-          <h3 className="m-0 truncate text-[13px] font-medium" title={entry.name}>
+        <div className="min-w-[9ch] flex-1 @max-md:basis-[calc(100%-3.25rem)]">
+          <h3 className="m-0 text-[13px] font-medium [overflow-wrap:anywhere] @max-md:max-h-16 @max-md:overflow-y-auto @max-md:text-[15px] @md:truncate" title={entry.name}>
             <bdi>{entry.name}</bdi>
           </h3>
           {size !== undefined && <p className="m-0 font-mono text-[12px] text-subtle">{bytes(size)}</p>}
         </div>
         {query.data?.text && (
-          <CopyButton value={query.data.text} label={query.data.truncated ? "the shown text" : "the file's text"} />
+          <CopyButton className="max-shell:min-h-11 @max-md:flex-1" value={query.data.text} label={query.data.truncated ? "the shown text" : "the file's text"} />
         )}
-        <Button size="sm" loading={downloading} disabled={tooLarge || busy} title={tooLarge ? `Files over ${DOWNLOAD_LIMIT} can't be downloaded here.` : undefined} onClick={onDownload}>
+        <Button size="sm" className="max-shell:min-h-11 @max-md:flex-1" loading={downloading} disabled={tooLarge || busy} title={tooLarge ? `Files over ${DOWNLOAD_LIMIT} can't be downloaded here.` : undefined} onClick={onDownload}>
           Download
         </Button>
       </div>
@@ -651,7 +726,7 @@ function AskDialog({
   };
   const error = problem ?? (change.error ? errorMessage(change.error) : null);
   const field = (label: string, hint?: string): ReactNode => (
-    <Field label={label} hint={hint} error={error}>
+    <Field label={label} hint={hint} error={error} className="[overflow-wrap:anywhere]">
       {({ id, describedBy, invalid }) => (
         <Input
           id={id}
@@ -659,6 +734,9 @@ function AskDialog({
           aria-invalid={invalid || undefined}
           autoFocus
           autoCapitalize="off"
+          autoCorrect="off"
+          enterKeyHint={asking.type === "go" ? "go" : "done"}
+          className="max-shell:min-h-11 max-shell:text-[16px]"
           autoComplete="off"
           spellCheck={false}
           value={value}
@@ -685,25 +763,25 @@ function AskDialog({
   switch (asking.type) {
     case "go":
       return (
-        <Dialog open onClose={close} onSubmit={submit} title="Go to folder" footer={footer("Open")}>
+        <Dialog open className="max-shell:phone-form" onClose={close} onSubmit={submit} title="Go to folder" footer={footer("Open")}>
           {field("Folder path")}
         </Dialog>
       );
     case "new-folder":
       return (
-        <Dialog open onClose={close} onSubmit={submit} title="New folder" footer={footer("Create")}>
+        <Dialog open className="max-shell:phone-form" onClose={close} onSubmit={submit} title="New folder" footer={footer("Create")}>
           {field("Name", `In ${folder}`)}
         </Dialog>
       );
     case "rename":
       return (
-        <Dialog open onClose={close} onSubmit={submit} title={`Rename ${asking.entry.name}`} footer={footer("Rename")}>
+        <Dialog open className="max-shell:phone-form" onClose={close} onSubmit={submit} title={<span className="block truncate">Rename <bdi>{asking.entry.name}</bdi></span>} footer={footer("Rename")}>
           {field("New name", "An existing file is never replaced.")}
         </Dialog>
       );
     case "delete":
       return (
-        <Dialog open onClose={close} onSubmit={submit} title={`Delete ${asking.entry.name}?`} footer={footer("Delete", true)}>
+        <Dialog open className="max-shell:phone-form" onClose={close} onSubmit={submit} title={<span className="block truncate">Delete <bdi>{asking.entry.name}</bdi>?</span>} footer={footer("Delete", true)}>
           <p className="m-0 break-all font-mono text-[12.5px]">{joinPath(folder, asking.entry.name)}</p>
           <p className="m-0 mt-2 text-[13px] text-subtle">
             {asking.entry.kind === "link"

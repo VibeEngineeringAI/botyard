@@ -9,11 +9,13 @@ import { formatDateTime, formatShortWhen, formatTime } from "../../lib/time.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import {
   BotAvatar,
   Button,
   Card,
   Dialog,
+  Drawer,
   EmptyState,
   Field,
   Icon,
@@ -37,6 +39,7 @@ import {
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { EventLog } from "./EventLog.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
+import { WorkspaceTool, type ComputerTool } from "./WorkspaceTool.tsx";
 import { useBotMap, useConversationRefs } from "./hooks.ts";
 import { canOperate, holderView, humanSpan, imageLabel, inUseLabel, isRunning, phaseLabel, SHARED_COMPUTER_NOTE, shutdownCountdown, type ConversationRef } from "./model.ts";
 import { PolicyPanel } from "./PolicyPanel.tsx";
@@ -64,6 +67,15 @@ interface Filter {
   botId: string;
 }
 
+interface ToolSelection {
+  id: string;
+  tool: ComputerTool;
+}
+
+function hasTools(computer: Computer, bot: Bot | undefined, isAdmin: boolean) {
+  return isAdmin && bot?.computer.enabled && !bot.archived && canOperate(computer);
+}
+
 /** /computers: the coordinator's fleet. Filter column, table (cards on phones), event log, and for admins the policy panel. */
 export function ComputersPage() {
   const { isAdmin } = useViewer();
@@ -75,6 +87,7 @@ export function ComputersPage() {
   const [filter, setFilter] = useState<Filter>({ state: "all", botId: "" });
   const [startOpen, setStartOpen] = useState(false);
   const [stopIdleOpen, setStopIdleOpen] = useState(false);
+  const [selection, setSelection] = useState<ToolSelection>();
   const [logComputerId, setLogComputerId] = useState("");
   const logRef = useRef<HTMLDivElement>(null);
   const viewEvents = (c: Computer) => {
@@ -86,6 +99,9 @@ export function ComputersPage() {
   };
 
   const items = computers.data?.items ?? [];
+  // Opening a file takes a lease. Keep the workspace open when that moves an
+  // idle computer out of the selected filter, but follow its actual state.
+  const selected = selection && items.find((c) => c.id === selection.id);
   const running = items.filter(isRunning).length;
   const max = policy.data?.maxConcurrent;
   const idle = items.filter((c) => c.state === "idle");
@@ -105,17 +121,17 @@ export function ComputersPage() {
           actions={
             <>
               <ActionHint reason={idle.length === 0 && (computers.isPending ? "Loading computers…" : computers.isError ? "Computers unavailable" : "No idle computers")}>
-                <Button disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
-                  Stop all idle
+                <Button aria-label="Stop all idle" className="max-shell:px-2" disabled={idle.length === 0} onClick={() => setStopIdleOpen(true)}>
+                  <span>Stop <span className="max-shell:hidden">all </span>idle</span>
                 </Button>
               </ActionHint>
-              <Button variant="primary" icon={<Icon.Play size={14} />} onClick={() => setStartOpen(true)}>
+              <Button variant="primary" className="max-shell:w-11 max-shell:px-0" icon={<Icon.Play size={16} />} onClick={() => setStartOpen(true)}>
                 <span className="max-shell:sr-only">Start computer</span>
               </Button>
             </>
           }
         />
-        <div className="flex flex-col gap-5 p-4 shell:p-6">
+        <div className="flex flex-col gap-3 p-3 shell:gap-5 shell:p-6">
           <p role="note" className="m-0 flex items-start gap-2 text-[13px] text-subtle">
             <Icon.Info size={16} className="mt-0.5 shrink-0" />
             {SHARED_COMPUTER_NOTE}
@@ -125,17 +141,17 @@ export function ComputersPage() {
             <label htmlFor="state-filter" className="sr-only">
               Show computers that are
             </label>
-            <Select id="state-filter" className="shell:!w-[220px]" value={filter.state} onChange={(e) => setFilter({ ...filter, state: e.target.value as StateFilter })}>
+            <Select id="state-filter" className="min-w-0 shell:!w-[220px]" value={filter.state} onChange={(e) => setFilter({ ...filter, state: e.target.value as StateFilter })}>
               {STATE_FILTERS.map((f) => (
                 <option key={f.key} value={f.key}>
-                  {f.label} ({count(f.states)})
+                  {f.key === "all" ? "All states" : f.label} ({count(f.states)})
                 </option>
               ))}
             </Select>
             <label htmlFor="bot-filter" className="sr-only">
               Show computers of
             </label>
-            <Select id="bot-filter" className="shell:!w-[220px]" value={filter.botId} onChange={(e) => setFilter({ ...filter, botId: e.target.value })}>
+            <Select id="bot-filter" className="min-w-0 shell:!w-[220px]" value={filter.botId} onChange={(e) => setFilter({ ...filter, botId: e.target.value })}>
               <option value="">All bots</option>
               {[...new Set(items.map((c) => c.botId))].map((id) => (
                 <option key={id} value={id}>
@@ -169,7 +185,7 @@ export function ComputersPage() {
                   <EmptyState title="Nothing matches this filter" action={<Button onClick={() => setFilter({ state: "all", botId: "" })}>Show all</Button>} />
                 </Card>
               ) : (
-                <ComputerList computers={shown} bots={bots} snapshotOnShutdown={policy.data?.snapshotOnShutdown ?? true} onViewEvents={viewEvents} />
+                <ComputerList computers={shown} bots={bots} snapshotOnShutdown={policy.data?.snapshotOnShutdown ?? true} onViewEvents={viewEvents} onTool={setSelection} />
               )
             }
           </QueryState>
@@ -191,6 +207,17 @@ export function ComputersPage() {
       )}
       <StartDialog open={startOpen} onClose={() => setStartOpen(false)} bots={botList} computers={items} />
       <StopIdleDialog open={stopIdleOpen} onClose={() => setStopIdleOpen(false)} idle={idle} snapshot={policy.data?.snapshotOnShutdown ?? true} />
+      {selection && (
+        <Drawer open wide onClose={() => setSelection(undefined)}
+          className="max-shell:w-full max-shell:border-l-0 max-shell:pl-[env(safe-area-inset-left)]"
+          title={`${selection.tool === "files" ? "Files" : "Terminal"} on ${selected?.name ?? "computer"}`}>
+          {selected && hasTools(selected, bots.get(selected.botId), isAdmin) ? (
+            <div className="h-full p-2">
+              <WorkspaceTool tool={selection.tool} computer={selected} />
+            </div>
+          ) : <p role="status" className="p-4 text-sm">This computer is no longer available.</p>}
+        </Drawer>
+      )}
     </div>
   );
 }
@@ -273,6 +300,7 @@ interface ListProps {
   bots: ReadonlyMap<string, Bot>;
   snapshotOnShutdown: boolean;
   onViewEvents: (c: Computer) => void;
+  onTool: (selection: ToolSelection) => void;
 }
 
 /**
@@ -280,7 +308,7 @@ interface ListProps {
  * here: each countdown cell subscribes to the shared clock itself, so a tick
  * re-renders a few cells instead of the whole list.
  */
-function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: ListProps) {
+function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents, onTool }: ListProps) {
   const { mayManage, isAdmin } = useViewer();
   const wide = useMediaQuery(BREAKPOINTS.shell);
   const conversations = useConversationRefs(computers);
@@ -330,7 +358,7 @@ function ComputerList({ computers, bots, snapshotOnShutdown, onViewEvents }: Lis
       ) : (
         <ul aria-label="Computers" className="m-0 flex list-none flex-col gap-3 p-0">
           {computers.map((c) => (
-            <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} conversations={conversations} {...handlers} />
+            <ComputerCard key={c.id} c={c} bot={bots.get(c.botId)} conversations={conversations} onTool={onTool} {...handlers} />
           ))}
         </ul>
       )}
@@ -403,14 +431,17 @@ function mib(n: number) {
   return n >= 1024 ? bytes(n * 1024 * 1024) : `${n} MiB`;
 }
 
-function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
+function Identity({ c, bot, mobile }: { c: Computer; bot?: Bot; mobile?: boolean }) {
   const specs = [`${c.memoryMiB} MiB`, c.diskMiB !== undefined ? `${mib(c.diskMiB)} disk` : null, c.image ? imageLabel(c.image) : distroName(c.distro)].filter(Boolean).join(" · ");
   return (
     <div className="flex min-w-0 items-center gap-2.5">
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" /> : <span className="size-7 shrink-0 rounded-[7px] bg-sunken" />}
+      {bot ? mobile ? (
+        <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={40}
+          mood={c.state === "busy" || c.state === "booting" ? "working" : "idle"} />
+      ) : <BotAvatar color={bot.color} glyph={bot.glyph} size="sm" /> : <span className="size-7 shrink-0 rounded-[7px] bg-sunken" />}
       <span className="flex min-w-0 flex-col gap-0.5">
-        <span className="truncate font-mono text-[13px]">{c.name}</span>
-        <span className="truncate text-[12px] text-subtle" title={c.image}>
+        <span className="truncate font-mono text-[13px] max-shell:text-[15px] max-shell:font-medium">{c.name}</span>
+        <span className="truncate text-[12px] text-subtle max-shell:whitespace-normal max-shell:[overflow-wrap:anywhere]" title={c.image}>
           {bot ? (
             <Link to="/chats/bots/$botId/advanced" params={{ botId: c.botId }} title={`Open ${bot.name}'s settings, including its computer`}>
               {bot.name}
@@ -420,7 +451,7 @@ function Identity({ c, bot }: { c: Computer; bot?: Bot }) {
           )}{" "}
           · {specs}
         </span>
-        <Badges c={c} bot={bot} />
+        {!mobile && <Badges c={c} bot={bot} />}
       </span>
     </div>
   );
@@ -475,7 +506,7 @@ function Badges({ c, bot }: { c: Computer; bot?: Bot }) {
   // Only admins get host details; the server leaves them out for members.
   if (c.hostId)
     items.push(
-      <span key="host" className="font-mono text-[11px] text-subtle" title="Host running this computer">
+      <span key="host" className="truncate font-mono text-[11px] text-subtle" title="Host running this computer">
         on {c.hostId}
       </span>,
     );
@@ -569,7 +600,7 @@ function Phase({ c }: { c: Computer }) {
 function StateCell({ c, align = "start" }: { c: Computer; align?: "start" | "end" }) {
   return (
     <span className={cn("flex flex-col gap-1", align === "end" ? "items-end" : "items-start")}>
-      <span className="inline-flex items-center gap-1.5">
+      <span className="inline-flex items-center gap-1.5 max-shell:flex-col max-shell:items-end">
         <StatusPill state={c.state} />
         <UpdateBadge c={c} />
       </span>
@@ -688,38 +719,52 @@ function ErrorLine({ message, failed, onViewEvents }: { message: string; failed:
   );
 }
 
-function ComputerCard({ c, bot, conversations, ...handlers }: RowProps) {
+function ComputerCard({ c, bot, conversations, onTool, ...handlers }: RowProps & Pick<ListProps, "onTool">) {
   const { isAdmin } = useViewer();
+  const tools = hasTools(c, bot, isAdmin);
   return (
     <li>
-      <Card className="flex flex-col gap-3 p-4">
-        <div className="flex items-start gap-3">
+      <Card className="flex flex-col gap-2 p-3 [overflow-wrap:anywhere]">
+        <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
-            <Identity c={c} bot={bot} />
+            <Identity c={c} bot={bot} mobile />
           </div>
           <StateCell c={c} align="end" />
         </div>
-        <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2 text-[13px]">
-          <CardFact label={inUseLabel(isAdmin)} wide>
+        <Badges c={c} bot={bot} />
+        {c.leases.length > 0 && (
+          <div className="flex flex-wrap items-baseline gap-2 text-[13px]">
+            <span className="text-subtle">{inUseLabel(isAdmin)}</span>
             <Leases c={c} conversations={conversations} />
-          </CardFact>
-          <CardFact label="Uptime">
-            <Uptime c={c} />
-          </CardFact>
-          <CardFact label="Shuts down in">
-            <Countdown c={c} />
-          </CardFact>
-          <CardFact label="Memory · disk">
-            <Usage c={c} />
-          </CardFact>
-          <CardFact label="Last snapshot">
-            <Snapshot c={c} />
-          </CardFact>
-        </dl>
+          </div>
+        )}
         {c.error && <ErrorLine message={c.error} failed={c.state === "failed"} onViewEvents={() => handlers.onViewEvents(c)} />}
-        <div className="flex justify-end">
+        <div className="flex flex-wrap justify-end gap-1.5">
+          {tools && (
+            <>
+              <Button size="sm" className="min-h-11 flex-1 max-shell:gap-1 max-shell:px-1.5 max-shell:text-accent" onClick={() => onTool({ id: c.id, tool: "terminal" })}>
+                <Icon.Terminal size={17} className="shrink-0 max-[360px]:hidden" /> Terminal
+              </Button>
+              <Button size="sm" className="min-h-11 flex-1 max-shell:gap-1 max-shell:px-1.5 max-shell:text-accent" onClick={() => onTool({ id: c.id, tool: "files" })}>
+                <Icon.File size={15} className="shrink-0 max-[360px]:hidden" /> Files
+              </Button>
+            </>
+          )}
           <Actions c={c} bot={bot} {...handlers} />
         </div>
+        <details className="group border-t border-line text-[13px]">
+          <summary className="-mb-2 flex min-h-11 cursor-pointer list-none items-center gap-1 font-medium text-subtle group-open:mb-1 [&::-webkit-details-marker]:hidden">
+            <Icon.ChevronRight size={15} className="group-open:rotate-90" /> Details
+            {c.state === "idle" && c.shutdownAt !== undefined && (
+              <span className="ml-auto text-xs font-normal">Shuts down in <Countdown c={c} /></span>
+            )}
+          </summary>
+          <dl className="m-0 grid grid-cols-2 gap-x-4 gap-y-2">
+            <CardFact label="Uptime"><Uptime c={c} /></CardFact>
+            <CardFact label="Last snapshot"><Snapshot c={c} /></CardFact>
+            <CardFact label="Memory · disk" wide><Usage c={c} /></CardFact>
+          </dl>
+        </details>
       </Card>
     </li>
   );
@@ -790,18 +835,18 @@ function Actions({ c, bot, onStop, onExec, onRestart, onColdBoot, onRestoreSnaps
       ) : canOperate(c) ? (
         <>
           {c.updateAvailable && (
-            <Button size="sm" onClick={() => onUpdate(c)}>
+            <Button size="sm" className="max-shell:hidden" onClick={() => onUpdate(c)}>
               Update
             </Button>
           )}
-          <Button size="sm" onClick={() => onStop(c)}>
+          <Button size="sm" className="max-shell:min-h-11 max-shell:px-2" onClick={() => onStop(c)}>
             Stop
           </Button>
         </>
       ) : null}
       <Menu
         trigger={
-          <IconButton label={`More actions for ${c.name}`} size="sm">
+          <IconButton label={`More actions for ${c.name}`} size="sm" className="max-shell:size-11">
             <Icon.More size={16} />
           </IconButton>
         }

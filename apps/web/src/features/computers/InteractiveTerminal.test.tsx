@@ -9,6 +9,7 @@ import { TerminalPanel } from "./InteractiveTerminal.tsx";
 
 const terminal = vi.hoisted(() => ({
   input: (_data: string) => {},
+  modes: { applicationCursorKeysMode: false },
   writes: [] as string[],
   opened: vi.fn(),
   disposed: vi.fn(),
@@ -19,12 +20,20 @@ vi.mock("@xterm/xterm", () => ({
     cols = 80;
     rows = 24;
     options = {};
+    modes = terminal.modes;
+    textarea = document.createElement("textarea");
     loadAddon() {}
-    open() { terminal.opened(); }
+    open(host: HTMLElement) {
+      terminal.opened();
+      this.textarea.setAttribute("aria-label", "Terminal input");
+      host.append(this.textarea);
+    }
     onData(callback: (data: string) => void) { terminal.input = callback; }
     onResize() {}
-    focus() {}
-    dispose() { terminal.disposed(); }
+    input(data: string) { terminal.input(data); }
+    focus() { this.textarea.focus(); }
+    blur() { this.textarea.blur(); }
+    dispose() { this.textarea.remove(); terminal.disposed(); }
     write(bytes: Uint8Array, done: () => void) { terminal.writes.push(new TextDecoder().decode(bytes)); done(); }
   },
 }));
@@ -33,6 +42,7 @@ const original = getFetch();
 beforeEach(() => {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   terminal.writes.length = 0;
+  terminal.modes.applicationCursorKeysMode = false;
   terminal.opened.mockClear();
   terminal.disposed.mockClear();
 });
@@ -63,6 +73,8 @@ it("opens only on request, sends interrupt, reattaches after switching modes and
   expect(calls).toHaveLength(0);
   await user.click(await screen.findByRole("button", { name: "Start shell" }));
   await user.click(await screen.findByRole("button", { name: "Ctrl+C" }));
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Terminal input" }));
+  expect(screen.queryByRole("group", { name: "Terminal keys" })).toBeNull();
   await waitFor(() => expect(calls).toContainEqual({ action: "input", id: "same", data: "\x03" }));
   await user.click(screen.getByRole("button", { name: "Run once" }));
   expect(screen.getByText("One command")).toBeTruthy();
@@ -100,6 +112,54 @@ async function start() {
   await user.click(await screen.findByRole("button", { name: "Start shell" }));
   return { ...ui, user };
 }
+
+function touchScreen() {
+  const match = window.matchMedia.bind(window);
+  vi.spyOn(window, "matchMedia").mockImplementation(query =>
+    Object.defineProperty(match(query), "matches", { value: query === "(hover: none) and (pointer: coarse)" }));
+}
+
+it("controls the phone keyboard explicitly and keeps focus stable across terminal shortcuts", async () => {
+  touchScreen();
+  const calls = serve(() => undefined);
+  const { user } = await start();
+  const show = await screen.findByRole("button", { name: "Show keyboard" });
+  const input = screen.getByRole("textbox", { name: "Terminal input" });
+  expect(document.activeElement).not.toBe(input);
+  await user.click(screen.getByRole("button", { name: "Up arrow" }));
+  expect(document.activeElement).not.toBe(input);
+  await user.click(show);
+  expect(document.activeElement).toBe(input);
+  for (const name of ["Left arrow", "Right arrow", "Down arrow", "Esc", "Tab", "Ctrl+C"]) {
+    await user.click(screen.getByRole("button", { name }));
+    expect(document.activeElement).toBe(input);
+  }
+  await user.click(screen.getByRole("button", { name: "Hide keyboard" }));
+  expect(document.activeElement).not.toBe(input);
+  terminal.modes.applicationCursorKeysMode = true;
+  await user.click(screen.getByRole("button", { name: "Left arrow" }));
+  expect(document.activeElement).not.toBe(input);
+  await waitFor(() => expect(calls.filter(c => c.action === "input").map(c => c.data).join(""))
+    .toBe("\x1b[A\x1b[D\x1b[C\x1b[B\x1b\t\x03\x1bOD"));
+  expect(calls.filter(c => c.action === "open")).toHaveLength(1);
+});
+
+it("offers phone keys only while live and restores the shell without automatically opening the keyboard", async () => {
+  touchScreen();
+  const calls = serve(body => body.action === "read" && !body.cursor ? output(1, "$") : undefined);
+  const { user } = await start();
+  await user.click(await screen.findByRole("button", { name: "Show keyboard" }));
+  await user.click(screen.getByRole("button", { name: "Run once" }));
+  await user.click(screen.getByRole("button", { name: "Interactive" }));
+  await screen.findByRole("group", { name: "Terminal keys" });
+  expect(document.activeElement).not.toBe(screen.getByRole("textbox", { name: "Terminal input" }));
+  expect(calls.filter(c => c.action === "open")).toHaveLength(1);
+  vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+  act(() => window.dispatchEvent(new Event("offline")));
+  await screen.findByText("Offline");
+  expect(screen.queryByRole("group", { name: "Terminal keys" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Show keyboard" })).toBeNull();
+});
 
 it("automatically continues from the last rendered cursor without duplicating output or opening a shell", async () => {
   let reads = 0;

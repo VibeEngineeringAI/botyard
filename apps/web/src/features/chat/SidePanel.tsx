@@ -41,6 +41,7 @@ const screenFallback = <Skeleton className="h-48 w-full" />;
 
 export function DirectPanel({
   bot,
+  mobile,
   computer,
   computerLoading,
   activity,
@@ -55,6 +56,7 @@ export function DirectPanel({
   screenExpandRequestId,
 }: {
   bot: Bot;
+  mobile?: boolean;
   computer?: Computer;
   computerLoading: boolean;
   activity?: Activity;
@@ -100,6 +102,7 @@ export function DirectPanel({
     <ComputerWorkspace
       key={bot.id}
       bot={bot}
+      mobile={mobile}
       computer={computer}
       loading={computerLoading}
       activity={activity}
@@ -190,7 +193,8 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
 
   const lease = computer?.leases[0];
   // Members get every holder as `in-use`; admins see the real holder.
-  const leaseLabel = !lease ? "Free" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holderLabel ?? lease.holder;
+  const holder = lease && holderView(lease.holder, undefined, lease.holderLabel);
+  const leaseLabel = !holder ? "Free" : holder.conversationId === conversationId ? "This chat" : holder.detail ?? holder.kind;
   const idleSeconds = bot.computer.idleShutdownSeconds || policy.data?.idleTimeoutSeconds;
   const idleRule = idleSeconds ? `Stops after ${describeSeconds(idleSeconds)} idle` : "Stops when idle";
   const rows: [React.ReactNode, React.ReactNode][] = [
@@ -200,7 +204,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     ],
   ];
   if (running && computer?.startedAt) rows.push(["Uptime", <span className="font-mono">{duration(now - computer.startedAt)}</span>]);
-  if (running) rows.push([inUseLabel(isAdmin), <span className={lease && leaseLabel !== "This chat" && leaseLabel !== "In use" ? "font-mono" : undefined}>{leaseLabel}</span>]);
+  if (running) rows.push([inUseLabel(isAdmin), <span className="[overflow-wrap:anywhere]">{leaseLabel}</span>]);
   rows.push(
     computer?.shutdownAt && running
       ? ["Idle stop", <span className="font-mono">in {countdown(computer.shutdownAt - now)}</span>]
