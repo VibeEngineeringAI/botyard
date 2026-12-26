@@ -1,3 +1,4 @@
+import { ComputerWorkspace, useComputerStart, type Activity, type WorkspaceTab } from "./ComputerWorkspace.tsx";
 /** Right panel: the bot's computer, capabilities, routines and webhooks (direct), or members (group). */
 import { BotWebhooks } from "../bots/BotWebhooks.tsx";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
@@ -28,7 +29,7 @@ import { useNow } from "../computers/time.ts";
 import { describeTrigger } from "../routines/trigger.tsx";
 import { formatDateTime, formatTime, isSameDay } from "../../lib/time.ts";
 
-export type SidePanelTab = "details" | "browser";
+export type SidePanelTab = WorkspaceTab;
 
 // The Browser tab is not the one shown first, so its code (the live screen) loads when it is opened,
 // or when a pointer or keyboard focus reaches the tab strip.
@@ -42,6 +43,7 @@ export function DirectPanel({
   bot,
   computer,
   computerLoading,
+  activity,
   conversationId,
   activeTab,
   onTabChange,
@@ -55,6 +57,7 @@ export function DirectPanel({
   bot: Bot;
   computer?: Computer;
   computerLoading: boolean;
+  activity?: Activity;
   conversationId: string;
   activeTab?: SidePanelTab;
   onTabChange?: (tab: SidePanelTab) => void;
@@ -94,38 +97,33 @@ export function DirectPanel({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-4" onPointerOver={(e) => preloadScreenView(e.target)} onFocus={(e) => preloadScreenView(e.target)}>
-      <Tabs<SidePanelTab>
-        label="Bot panel views"
-        value={tab}
-        onChange={setTab}
-        items={[
-          { key: "details", label: "Details", panel: <div className="pt-4">{detailsContent}</div> },
-          {
-            key: "browser",
-            label: "Browser",
-            panel: (
-              <div className="pt-4">
-                <LazyPart what="The browser view" fallback={screenFallback}>
-                  <ScreenView
-                    conversationId={conversationId}
-                    botId={bot.id}
-                    botName={bot.name}
-                    computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
-                    canTakeControl={canTakeControl && !bot.archived}
-                    pendingConsent={pendingConsent}
-                    onClearConsent={onClearConsent}
-                    defaultExpanded={defaultScreenExpanded}
-                    onExpandedConsumed={onScreenExpandedConsumed}
-                    expandRequestId={screenExpandRequestId}
-                  />
-                </LazyPart>
-              </div>
-            ),
-          },
-        ]}
-      />
-    </div>
+    <ComputerWorkspace
+      key={bot.id}
+      bot={bot}
+      computer={computer}
+      loading={computerLoading}
+      activity={activity}
+      tab={tab}
+      select={setTab}
+      allowStart={canTakeControl}
+      details={detailsContent}
+      browser={
+        <LazyPart what="The browser view" fallback={screenFallback}>
+          <ScreenView
+            conversationId={conversationId}
+            botId={bot.id}
+            botName={bot.name}
+            computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
+            canTakeControl={canTakeControl && !bot.archived}
+            pendingConsent={pendingConsent}
+            onClearConsent={onClearConsent}
+            defaultExpanded={defaultScreenExpanded}
+            onExpandedConsumed={onScreenExpandedConsumed}
+            expandRequestId={screenExpandRequestId}
+          />
+        </LazyPart>
+      }
+    />
   );
 }
 
@@ -158,7 +156,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     void client.invalidateQueries({ queryKey: qk.computers.all });
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
-  const start = useMutation({ ...oneShot, mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
+  const { start, pending: starting } = useComputerStart(bot.id);
   const snapshot = useMutation({
     ...oneShot,
     mutationFn: (id: string) => api.computers.snapshot(id),
@@ -239,7 +237,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
             </Button>
           </>
         ) : (
-          <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate()}>
+          <Button className="flex-1" variant="primary" loading={starting} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate(undefined, { onError })}>
             Start
           </Button>
         )}

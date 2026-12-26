@@ -8,7 +8,7 @@ interface BuddyProps {
   size: number;
   color?: string;
   glyph?: BotGlyph;
-  mood?: "idle" | "hello" | "working" | "speaking" | "listening";
+  mood?: "idle" | "hello" | "working" | "speaking" | "listening" | "browsing" | "typing" | "waiting";
   className?: string;
   label?: string;
 }

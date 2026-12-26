@@ -1,3 +1,6 @@
+import { lazyPage } from "../../app/routeLoading.ts";
+import { LazyPart } from "./LazyPart.tsx";
+import type { Activity } from "./ComputerWorkspace.tsx";
 import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, usePrefetchInfiniteQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,7 +10,7 @@ import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { subscribeEvents } from "../../lib/events.ts";
-import { humanSpan, isRunning } from "../computers/model.ts";
+import { canOperate, humanSpan, isRunning } from "../computers/model.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useNow } from "../computers/time.ts";
@@ -55,6 +58,7 @@ import { useVoiceCall } from "../voice/useVoiceCall.ts";
 import { VoiceCallButton } from "../voice/VoiceCallButton.tsx";
 
 // The call panel (and what it pulls in) loads only when someone opens a call.
+const LivePreview = lazyPage(() => import("../browser/LivePreview.tsx"), "LivePreview");
 const VoiceCallPanel = lazy(() => import("../voice/VoiceCallPanel.tsx").then((m) => ({ default: m.VoiceCallPanel })));
 
 /** A function whose identity never changes but which always runs the latest `fn`, for props of memoized children. */
@@ -315,7 +319,7 @@ function Thread({
   });
   const screenSession = screenQuery.data ?? null;
   const isControllingScreen = Boolean(screenSession?.mode === "human-control" && screenSession.controller?.userId === me.id);
-  const screenViewMounted = Boolean(activeScreenBot && panelTab === "browser" && (wide || panelOpen));
+  const screenViewMounted = Boolean(activeScreenBot && (isGroup || (activeScreenComputer && canOperate(activeScreenComputer))) && panelTab === "browser" && (wide || panelOpen));
   // Subscribe to group screen.changed events to highlight whichever bot opened a browser,
   // but NEVER switch away while the viewer is controlling a browser or already viewing the Browser tab.
   useEffect(() => {
@@ -399,6 +403,11 @@ function Thread({
   // Built once per change of what it shows: the thread re-renders for every streamed chunk, and the panel
   // (with a live browser screen in it) has nothing to redraw then. The same element is a bail-out for React.
   const selectedScreenBotId = activeScreenBot?.id;
+  const activity: Activity | undefined = isControllingScreen ? "controlling"
+    : conversation.awaitingApproval ? "waiting"
+    : hasActiveScreen && screenSession?.mode === "bot-active" ? "browsing"
+    : chat.status === "streaming" && messages.at(-1)?.parts.at(-1)?.type === "text" ? "typing"
+    : answering ? "working" : undefined;
   const panel = useMemo(
     () =>
       directBot ? (
@@ -406,6 +415,7 @@ function Thread({
           bot={directBot}
           computer={directComputer}
           computerLoading={computersPending}
+          activity={activity}
           conversationId={conversation.id}
           activeTab={panelTab}
           onTabChange={setPanelTab}
@@ -434,7 +444,7 @@ function Thread({
           screenExpandRequestId={screenExpandRequestId}
         />
       ) : null,
-    [directBot, directComputer, computersPending, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId],
+    [directBot, directComputer, computersPending, activity, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId],
   );
 
   const lastLive = chat.messages[chat.messages.length - 1];
@@ -594,6 +604,7 @@ function Thread({
           members={members}
           bot={directBot}
           computer={directComputer}
+          activity={activity}
           canOpenPanel={!!panel && !wide}
           onOpenPanel={openPanel}
           liveScreen={liveScreen}
@@ -747,6 +758,16 @@ function Thread({
           </FocusHandoffContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
+          {hasActiveScreen && activeScreenBot && activeScreenComputer && canOperate(activeScreenComputer)
+            && canTakeControl && !isControllingScreen && !screenViewMounted && (
+              <LazyPart what="The live preview" fallback={null}>
+                <LivePreview
+                  conversationId={conversation.id}
+                  botId={activeScreenBot.id}
+                  onOpen={() => openBrowserScreen(activeScreenBot.id, true)}
+                />
+              </LazyPart>
+            )}
           {isControllingScreen && !screenViewMounted && (
             <div
               role="status"
@@ -824,7 +845,7 @@ function Thread({
         </div>
       </main>
       {panel && wide && (
-        <aside aria-label={isGroup ? "Members" : `${title} details`} className="w-80 shrink-0 overflow-y-auto border-l border-line bg-surface">
+        <aside aria-label={isGroup ? "Members" : `${title} details`} className={cn("shrink-0 overflow-y-auto border-l border-line bg-surface", panelTab === "details" ? "w-[340px]" : "w-[min(40vw,680px)]")}>
           {panel}
         </aside>
       )}
@@ -836,7 +857,7 @@ function Thread({
             setAutoExpandScreen(false);
           }}
           title={isGroup ? "Members" : `${title} details`}
-          wide={panelTab === "browser"}
+          wide={panelTab !== "details"}
         >
           {panel}
         </Drawer>
@@ -1009,6 +1030,7 @@ const ThreadHeader = memo(function ThreadHeader({
   members,
   bot,
   computer,
+  activity,
   canOpenPanel,
   onOpenPanel,
   liveScreen,
@@ -1019,6 +1041,7 @@ const ThreadHeader = memo(function ThreadHeader({
   members: Bot[];
   bot?: Bot;
   computer?: Computer;
+  activity?: Activity;
   /** True when the details panel is not shown inline and opens as a drawer. */
   canOpenPanel: boolean;
   onOpenPanel: () => void;
@@ -1043,7 +1066,7 @@ const ThreadHeader = memo(function ThreadHeader({
         {bot ? (
           // A bot and this chat are one thing: its name opens its details.
           <Link to="/chats/bots/$botId" params={{ botId: bot.id }} tabIndex={-1} aria-hidden="true" className="shrink-0">
-            <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={36} />
+            <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={36} mood={activity === "controlling" ? "idle" : activity} />
           </Link>
         ) : isGroup ? (
           <GroupAvatar />

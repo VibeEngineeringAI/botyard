@@ -19,17 +19,29 @@ export function ExecDrawer({ computer, open, onClose }: { computer: Computer; op
   );
 }
 
+const suggestions = [
+  { label: "List files", command: "ls -lah" },
+  { label: "Disk space", command: "df -h" },
+  { label: "System info", command: "uname -a" },
+];
+
+interface ExecFormProps {
+  computer: Computer;
+  inline?: boolean;
+}
+
 /**
  * The form and this sign-in session's history for one computer. History and the
  * unsent command survive closing the drawer, but not a sign-out or a switch of
  * account or server (see execSessions.ts).
  */
-export function ExecForm({ computer }: { computer: Computer }) {
+export function ExecForm({ computer, inline }: ExecFormProps) {
   // A new session remounts the form, so a command typed before signing out is not left on screen.
-  return <SessionExecForm key={useSessionScope()} computer={computer} />;
+  return <SessionExecForm key={useSessionScope()} computer={computer} inline={inline} />;
 }
 
-function SessionExecForm({ computer }: { computer: Computer }) {
+function SessionExecForm({ computer, inline }: ExecFormProps) {
+  const input = useRef<HTMLTextAreaElement>(null);
   const history = useExecHistory(computer.id);
   const [command, setCommandState] = useState(() => getDraft(computer.id));
   const [timeout, setTimeoutSec] = useState<number>(60);
@@ -43,9 +55,12 @@ function SessionExecForm({ computer }: { computer: Computer }) {
     shown.current = true;
     return () => {
       shown.current = false;
-      if (hasRunning.current) toast.show(`The command was already sent to ${computer.name}, so it may still run. Reopen this drawer to see its output.`, "info");
+      if (hasRunning.current) {
+        const where = inline ? "Return to Terminal" : "Reopen this drawer";
+        toast.show(`The command was already sent to ${computer.name}, so it may still run. ${where} to see its output.`, "info");
+      }
     };
-  }, [toast, computer.name]);
+  }, [toast, computer.name, inline]);
   const setCommand = (v: string) => {
     setCommandState(v);
     setDraft(computer.id, v);
@@ -70,9 +85,11 @@ function SessionExecForm({ computer }: { computer: Computer }) {
     if (command.trim()) run(command.trim());
   };
   return (
-    <div className="flex flex-col gap-4 p-4">
+    <div className={cn("flex min-w-0 flex-col gap-4", inline ? "p-1" : "p-4")}>
       <p className="m-0 text-[13px] text-subtle">
-        Runs once as the bot's user, and returns when it exits. The computer boots first if it is stopped.
+        {inline
+          ? "Each run starts a new shell as the bot’s user. Commands and output stay in this session."
+          : "Runs once as the bot's user, and returns when it exits. The computer boots first if it is stopped."}
       </p>
       <form
         className="flex flex-col gap-3"
@@ -84,10 +101,11 @@ function SessionExecForm({ computer }: { computer: Computer }) {
         <Field label="Command" hint="Several lines run as one shell script. Press ⌘ Enter or Ctrl Enter to run.">
           {({ id, describedBy }) => (
             <Textarea
+              ref={input}
               id={id}
               aria-describedby={describedBy}
               rows={3}
-              className="font-mono text-[13px]"
+              className={cn("font-mono text-[13px]", inline && "min-h-28 max-shell:text-base")}
               autoComplete="off"
               spellCheck={false}
               placeholder="uname -a"
@@ -102,7 +120,25 @@ function SessionExecForm({ computer }: { computer: Computer }) {
             />
           )}
         </Field>
-        <div className="flex items-end gap-3">
+        {inline && !command && (
+          <div role="group" aria-label="Command suggestions" className="flex flex-wrap gap-1.5">
+            {suggestions.map((item) => (
+              <button
+                key={item.command}
+                type="button"
+                title={item.command}
+                className="cursor-pointer rounded-full border border-line bg-surface px-3 py-1.5 text-xs text-subtle hover:border-accent hover:text-accent touch-target"
+                onClick={() => {
+                  setCommand(item.command);
+                  input.current?.focus();
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="flex flex-wrap items-end justify-between gap-3">
           <Field label="Time limit" className="w-[160px]">
             {({ id }) => (
               <Select id={id} value={timeout} onChange={(e) => setTimeoutSec(Number(e.target.value))}>

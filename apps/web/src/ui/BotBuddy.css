@@ -49,3 +49,25 @@
   55% { transform: translate(-4%, 5%); }
   90% { transform: translate(4%, 5%); }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  .bot-buddy[data-mood="browsing"] .buddy-look {
+    animation: buddy-read 2.2s ease-in-out infinite;
+  }
+  .bot-buddy[data-mood="typing"] .buddy-shell {
+    animation: buddy-type 1s ease-in-out infinite;
+  }
+  .bot-buddy[data-mood="typing"] .buddy-look {
+    transform: translateY(3%);
+  }
+  .bot-buddy[data-mood="waiting"] .buddy-shell {
+    transform: rotate(8deg);
+  }
+  .bot-buddy[data-mood="waiting"] .buddy-eyes {
+    animation: buddy-blink 3s infinite;
+  }
+}
+@keyframes buddy-type {
+  0%, 40%, 72%, 100% { transform: translateY(0); }
+  20%, 56% { transform: translateY(3%); }
+}

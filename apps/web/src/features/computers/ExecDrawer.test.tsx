@@ -17,6 +17,19 @@ afterEach(() => {
 });
 
 describe("ExecForm", () => {
+  it("lets someone edit a terminal suggestion before running it", async () => {
+    const api = fakeApi({});
+    const user = userEvent.setup();
+    renderWithProviders(<ExecForm computer={computer} inline />);
+    await user.click(await screen.findByRole("button", { name: "List files" }));
+    const field = screen.getByLabelText("Command") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(field);
+    await user.keyboard(" /tmp");
+    expect(field.value).toBe("ls -lah /tmp");
+    expect(screen.queryByRole("group", { name: "Command suggestions" })).toBeNull();
+    expect(api.calls).toHaveLength(0);
+  });
+
   it("shows successful command output without an exit code", async () => {
     renderWithProviders(<ExecOutput command="uname" result={{ stdout: "Linux", stderr: "", exitCode: 0, timedOut: false }} />);
     expect(await screen.findByText("Linux")).toBeTruthy();

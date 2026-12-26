@@ -1,0 +1,195 @@
+import { act, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Computer } from "@botyard/core";
+import { setFetch } from "../../lib/api.ts";
+import { renderWithProviders } from "../../test/render.tsx";
+import { ComputerFiles } from "./ComputerFiles.tsx";
+import { createFolderCommand, deleteCommand, listCommand, PREVIEW_BYTES, readCommand, renameCommand } from "./guestFiles.ts";
+import { apiError, fakeApi } from "./testApi.ts";
+
+const computer = { id: "cmp_a", botId: "b", name: "atlas-01", state: "idle", leases: [] } as unknown as Computer;
+const EXEC = "POST /api/computers/cmp_a/exec";
+const ok = (stdout = "") => ({ stdout, stderr: "", exitCode: 0, timedOut: false });
+const exit = (exitCode: number, stderr = "") => ({ stdout: "", stderr, exitCode, timedOut: false });
+
+const MODE = { folder: "41ed", file: "81a4" } as const;
+function listing(path: string, items: [keyof typeof MODE, string, number?][], total = items.length) {
+  const stats = items.map(([kind, name, size = 0]) => `${MODE[kind]} ${size} 1700000000 ${name}/\n`).join("");
+  return ok(`botyard-files:${path}\0${total}\0${items.length}\0\0${stats}\0`);
+}
+const file = (text: string, size = new TextEncoder().encode(text).length) => ok(`botyard-files:${size} 1\0${btoa(text)}\n\0`);
+
+/** Answers each command from `answers`; one that is not there fails the way an unknown command would. */
+function serve(answers: Record<string, unknown>) {
+  const api = fakeApi({
+    [EXEC]: (req: { body: unknown }) => {
+      const answer = answers[(req.body as { command: string }).command];
+      return typeof answer === "function" ? answer() : (answer ?? exit(1, "unexpected command"));
+    },
+  });
+  return { answers, commands: () => api.calls.map((c) => (c.body as { command: string }).command) };
+}
+const home = listing("/home/bot", [["folder", "work"], ["file", "notes.txt", 5], ["file", ".env", 3]]);
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  setFetch((...a) => globalThis.fetch(...a));
+});
+
+async function choose(user: ReturnType<typeof userEvent.setup>, trigger: string, item: string) {
+  await user.click(screen.getByRole("button", { name: trigger }));
+  await user.click(await screen.findByRole("menuitem", { name: item }));
+}
+
+describe("ComputerFiles", () => {
+  it("opens the home folder, goes into folders, and back up by the path", async () => {
+    const user = userEvent.setup();
+    const { commands } = serve({
+      [listCommand(null)]: home,
+      [listCommand("/home/bot/work")]: listing("/home/bot/work", []),
+      [listCommand("/home")]: listing("/home", [["folder", "bot"]]),
+    });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await user.click(await screen.findByRole("button", { name: /^work/ }));
+    expect(await screen.findByText("This folder is empty")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("region", { name: "Files on atlas-01" }));
+    await user.click(within(screen.getByRole("navigation", { name: "Folder path" })).getByRole("button", { name: "home" }));
+    expect(await screen.findByRole("button", { name: /^bot/ })).toBeTruthy();
+    expect(commands()).toEqual([listCommand(null), listCommand("/home/bot/work"), listCommand("/home")]);
+  });
+
+  it("previews text as text, and returns focus to the file", async () => {
+    const user = userEvent.setup();
+    const markup = "<b>hi</b>";
+    serve({ [listCommand(null)]: home, [readCommand("/home/bot/notes.txt", 0, PREVIEW_BYTES)]: file(markup, 900_000) });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await user.click(await screen.findByRole("button", { name: /^notes\.txt/ }));
+    expect((await screen.findByLabelText("Contents of notes.txt")).textContent).toBe(markup);
+    expect(screen.getByText("Showing the beginning of the file.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Back to folder" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^notes\.txt/ }));
+  });
+
+  it("says when a file has no text to show", async () => {
+    const user = userEvent.setup();
+    serve({ [listCommand(null)]: home, [readCommand("/home/bot/notes.txt", 0, PREVIEW_BYTES)]: file("\0\x01") });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await user.click(await screen.findByRole("button", { name: /^notes\.txt/ }));
+    expect(await screen.findByText("No preview")).toBeTruthy();
+  });
+
+  it("shows hidden files on request, and says when a folder has more than it lists", async () => {
+    const user = userEvent.setup();
+    serve({ [listCommand(null)]: listing("/home/bot", [["file", ".env", 3]], 1234) });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    expect(await screen.findByText("Only hidden files here")).toBeTruthy();
+    expect(screen.getByRole("note").textContent).toContain("1,234 items");
+    await user.click(screen.getByRole("button", { name: "Show hidden files" }));
+    expect(screen.getByRole("button", { name: /^\.env/ })).toBeTruthy();
+  });
+
+  it("creates a folder, checks its name first, and lists again", async () => {
+    const user = userEvent.setup();
+    const { answers, commands } = serve({ [listCommand(null)]: home });
+    const made = createFolderCommand("/home/bot/it's new");
+    answers[made] = () => {
+      answers[listCommand(null)] = listing("/home/bot", [["folder", "it's new"]]);
+      return ok();
+    };
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    await choose(user, "Folder actions", "New folder…");
+    const name = await screen.findByLabelText("Name");
+    await user.type(name, "a/b{Enter}");
+    expect(screen.getByText("A name can't contain /.")).toBeTruthy();
+    await user.clear(name);
+    await user.type(name, "it's new{Enter}");
+    expect(await screen.findByRole("button", { name: /^it's new/ })).toBeTruthy();
+    expect(commands()).toEqual([listCommand(null), made, listCommand(null)]);
+  });
+
+  it("keeps the rename dialog open with the reason when the name is taken", async () => {
+    const user = userEvent.setup();
+    serve({ [listCommand(null)]: home, [renameCommand("/home/bot/notes.txt", "/home/bot/work")]: exit(41) });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^notes\.txt/ });
+    await choose(user, "Actions for notes.txt", "Rename…");
+    const name = await screen.findByLabelText("New name");
+    await user.clear(name);
+    await user.type(name, "work{Enter}");
+    expect(await screen.findByText("Something with that name already exists.")).toBeTruthy();
+  });
+
+  it("deletes only after a confirmation that names the full path", async () => {
+    const user = userEvent.setup();
+    const remove = deleteCommand("/home/bot/notes.txt", "file");
+    const { commands } = serve({ [listCommand(null)]: home, [remove]: ok() });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^notes\.txt/ });
+    await choose(user, "Actions for notes.txt", "Delete…");
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("/home/bot/notes.txt")).toBeTruthy();
+    expect(commands()).not.toContain(remove);
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(await screen.findByText("Deleted notes.txt.")).toBeTruthy();
+    expect(commands()).toContain(remove);
+  });
+
+  it("offers no changes in system folders, reached by typing a path", async () => {
+    const user = userEvent.setup();
+    serve({ [listCommand(null)]: home, [listCommand("/etc/apk")]: listing("/etc/apk", [["file", "world", 9]]) });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    await choose(user, "Folder actions", "Go to folder…");
+    const path = await screen.findByLabelText("Folder path", { selector: "input" });
+    await user.clear(path);
+    await user.type(path, "etc{Enter}");
+    expect(screen.getByText("Enter a full path, starting with /.")).toBeTruthy();
+    await user.clear(path);
+    await user.type(path, "/etc//ssh/../apk/{Enter}");
+    await screen.findByRole("button", { name: /^world/ });
+    await user.click(screen.getByRole("button", { name: "Actions for world" }));
+    expect(screen.getByRole("menuitem", { name: "Delete…" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("menuitem", { name: "Rename…" })).toHaveProperty("disabled", true);
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Folder actions" }));
+    expect(screen.getByRole("menuitem", { name: "New folder…" })).toHaveProperty("disabled", true);
+  });
+
+  it("downloads a file under its own name", async () => {
+    const user = userEvent.setup();
+    const saved: string[] = [];
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:x");
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    fakeApi({ [EXEC]: (req: { body: unknown }) => ((req.body as { command: string }).command === listCommand(null) ? home : file("hello")) });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^notes\.txt/ });
+    await choose(user, "Actions for notes.txt", "Download");
+    await vi.waitFor(() => expect(saved).toEqual(["notes.txt"]));
+  });
+
+  it("shows the server's reason and tries again on request", async () => {
+    const user = userEvent.setup();
+    const { answers } = serve({ [listCommand(null)]: () => apiError(429, "too_many_commands", "You already have 2 commands running.") });
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    expect(await screen.findByText("You already have 2 commands running.")).toBeTruthy();
+    answers[listCommand(null)] = home;
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("button", { name: /^work/ })).toBeTruthy();
+  });
+
+  it("sends nothing to a computer that isn't running, or when the window gets focus", async () => {
+    const { commands } = serve({ [listCommand(null)]: home });
+    const { unmount } = renderWithProviders(<ComputerFiles computer={{ ...computer, state: "stopping" }} />);
+    expect(await screen.findByText("Files aren't available")).toBeTruthy();
+    expect(commands()).toHaveLength(0);
+    unmount();
+    renderWithProviders(<ComputerFiles computer={computer} />);
+    await screen.findByRole("button", { name: /^work/ });
+    await act(async () => void document.dispatchEvent(new Event("visibilitychange")));
+    expect(commands()).toHaveLength(1);
+  });
+});
