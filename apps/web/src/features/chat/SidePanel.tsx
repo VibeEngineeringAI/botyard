@@ -12,7 +12,8 @@ import { memoryApi, memoryQk } from "../../lib/memory.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, Tabs, UserAvatar, useToast } from "../../ui/index.ts";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
+import { Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, Tabs, UserAvatar, useToast } from "../../ui/index.ts";
 import { lazyPage } from "../../app/routeLoading.ts";
 import { LazyPart } from "./LazyPart.tsx";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
@@ -477,7 +478,7 @@ export function GroupPanel({
             const c = computersByBot.get(id);
             return (
               <li key={id} className="flex items-center gap-2.5 border-b border-line py-2 last:border-b-0">
-                {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className={bot.archived ? "opacity-50" : undefined} /> : <span className="size-8 rounded-control bg-sunken" />}
+                {bot ? <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={32} className={bot.archived ? "opacity-50" : undefined} /> : <span className="size-8 rounded-control bg-sunken" />}
                 <span className="flex min-w-0 flex-1 flex-col">
                   <strong className="truncate font-semibold">{bot?.name ?? (botsKnown ? "Deleted bot" : "Bot")}</strong>
                   {bot?.archived ? (

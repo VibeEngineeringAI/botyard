@@ -17,6 +17,7 @@ import type { Bot } from "@botyard/core";
 import { errorMessage } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { BotAvatar, Button, Icon, IconButton, Input, Pill, Select, Spinner } from "../../ui/index.ts";
 import { preloadVoiceTransport } from "./loadTransport.ts";
 import type { VoiceCallState } from "./types.ts";
@@ -161,7 +162,7 @@ export function VoiceCallPanel({
             subscribeAudioLevel={voice.subscribeAudioLevel}
           />
         ) : (
-          activeBot && <BotAvatar color={activeBot.color} glyph={activeBot.glyph} size="md" />
+          activeBot && <BotBuddy name={activeBot.name} color={activeBot.color} glyph={activeBot.glyph} size={34} />
         )}
 
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -460,11 +461,13 @@ function VoicePresenceOrb({
   activeTool: string | null;
   subscribeAudioLevel: (listener: (level: number) => void) => () => void;
 }) {
+  const faceRef = useRef<HTMLSpanElement | null>(null);
   const ringRef = useRef<HTMLSpanElement | null>(null);
 
   useEffect(() => {
     const el = ringRef.current;
     if (!el) return;
+    faceRef.current?.style.removeProperty("--buddy-speech");
     if (muted && callState === "listening") {
       el.style.transform = "scale(1)";
       el.style.opacity = "0.12";
@@ -477,6 +480,9 @@ function VoicePresenceOrb({
       const opacity = 0.16 + Math.min(0.45, level * 0.5);
       target.style.transform = `scale(${scale.toFixed(3)})`;
       target.style.opacity = opacity.toFixed(3);
+      if (callState === "speaking") {
+        faceRef.current?.style.setProperty("--buddy-speech", (0.45 + Math.min(1.25, level * 2)).toFixed(3));
+      }
     });
   }, [callState, muted, subscribeAudioLevel]);
 
@@ -498,9 +504,16 @@ function VoicePresenceOrb({
           (callState === "connecting" || callState === "thinking") && "motion-safe:animate-pulse",
         )}
       />
-      <span className="relative z-10 inline-flex items-center justify-center">
+      <span ref={faceRef} className="relative z-10 inline-flex items-center justify-center">
         {bot ? (
-          <BotAvatar color={bot.color} glyph={bot.glyph} size="md" />
+          <BotBuddy
+            name={bot.name}
+            color={bot.color}
+            glyph={bot.glyph}
+            size={36}
+            mood={callState === "speaking" ? "speaking" : callState === "thinking" ? "working"
+              : callState === "listening" && !muted ? "listening" : "idle"}
+          />
         ) : (
           <span className="inline-flex size-9 items-center justify-center rounded-full bg-sunken text-ink">
             <Icon.Mic size={18} />

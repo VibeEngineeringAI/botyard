@@ -1,0 +1,51 @@
+.bot-buddy {
+  --buddy-glass: #172038;
+  --buddy-light: #f5fcff;
+  --buddy-blush: #ffadbd;
+  overflow: visible;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .bot-buddy[data-mood="listening"] .buddy-shell {
+    transform: rotate(-7deg);
+    transition: transform 180ms ease-out;
+  }
+  .buddy-mouth {
+    transform: scaleY(var(--buddy-speech, 1));
+    transition: transform 65ms linear;
+  }
+  .buddy-shell, .buddy-eyes, .buddy-mouth {
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+  .bot-buddy[data-mood="hello"] .buddy-shell,
+  :where(a, button, label):hover .bot-buddy[data-mood="idle"] .buddy-shell {
+    animation: buddy-greet 680ms ease-in-out;
+  }
+  .bot-buddy[data-mood="hello"] .buddy-eyes,
+  :where(a, button):focus-visible .bot-buddy .buddy-eyes {
+    animation: buddy-blink 850ms;
+  }
+  .bot-buddy[data-mood="working"] .buddy-look {
+    animation: buddy-read 1.8s ease-in-out infinite;
+  }
+  .bot-buddy[data-mood="working"] .buddy-eyes {
+    animation: buddy-blink 3.6s infinite;
+  }
+}
+
+@keyframes buddy-greet {
+  25% { transform: translateY(-5%) rotate(-9deg); }
+  55% { transform: rotate(6deg); }
+  80% { transform: rotate(-2deg); }
+}
+@keyframes buddy-blink {
+  0%, 68%, 78%, 100% { transform: scaleY(1); }
+  73% { transform: scaleY(.12); }
+}
+@keyframes buddy-read {
+  0%, 100% { transform: translate(-4%, 1%); }
+  40% { transform: translate(4%, 1%); }
+  55% { transform: translate(-4%, 5%); }
+  90% { transform: translate(4%, 5%); }
+}

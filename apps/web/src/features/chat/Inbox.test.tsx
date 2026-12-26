@@ -179,7 +179,7 @@ it.each([{ providers: [] }, { providers: [{ kind: "mock" }] }])("offers setup an
   });
   renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
   expect((await screen.findByText("Add a model provider")).closest("a")?.pathname).toBe("/models/providers");
-  expect(screen.getByText("Choose a chat model")).toBeTruthy();
+  expect(screen.getByText("then choose a chat model")).toBeTruthy();
   const create = screen.getByRole("button", { name: "Create your first bot" }) as HTMLButtonElement;
   await waitFor(() => expect(create.disabled).toBe(false));
   fireEvent.click(create);

@@ -149,10 +149,11 @@ describe("MessageView", () => {
       { type: "tool-show_html", toolCallId: "page", state: "output-available", input: { html: "<p>Result</p>" }, output: {} },
     ]), id: "remember-details" };
     const first = show(message);
+    // Finish lazy-loading the frame before toggling other disclosures in the same answer.
+    const source = await screen.findByRole("button", { name: "Source" }, { timeout: 4000 });
     await userEvent.click(await screen.findByText("Reasoning"));
     await userEvent.click(screen.getByRole("button", { name: "Collapse" }));
-    // The page frame's code loads on first use (ToolCall.tsx).
-    await userEvent.click(await screen.findByRole("button", { name: "Source" }));
+    await userEvent.click(source);
     first.unmount();
 
     const restored = show(message);

@@ -1,3 +1,4 @@
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, usePrefetchInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -11,7 +12,6 @@ import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useNow } from "../computers/time.ts";
 import {
-  BotAvatar,
   Button,
   Drawer,
   EmptyState,
@@ -506,7 +506,7 @@ function Thread({
           title={voiceActive ? "End voice call" : voiceAvailable === false ? (voiceReason ?? "Voice calls aren't available") : "Talk by voice"}
           onClick={handleVoiceTrigger}
           className={cn(
-            "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target",
+            "hidden size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target shell:inline-flex",
             voiceActive
               ? "border-danger bg-danger text-white hover:opacity-90"
               : "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink",
@@ -568,22 +568,22 @@ function Thread({
   // A bot that was just created speaks first: opening its empty chat starts it asking what it is for.
   const inSetup = directBot?.setup?.state === "pending" && !archivedBot && mayManage(directBot.createdBy);
   const kickedOff = useRef(false);
-  const [starting, setStarting] = useState(false);
-  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0;
+  const [greeting, setGreeting] = useState<"idle" | "starting" | "skipped" | { error: string }>("idle");
+  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0 && pending.length === 0;
+  // A successful kickoff stores a system notice before the bot's first reply.
+  const starting = greeting === "starting" && messages.length < 2;
+  const startGreeting = useCallback(() => {
+    setGreeting("starting");
+    api.conversations.kickoff(conversation.id).then(
+      ({ started }) => { if (!started) setGreeting("skipped"); },
+      (err) => setGreeting({ error: errorMessage(err) }),
+    );
+  }, [conversation.id]);
   useEffect(() => {
     if (!inSetup || !empty || kickedOff.current) return;
     kickedOff.current = true;
-    setStarting(true);
-    api.conversations
-      .kickoff(conversation.id)
-      .then(({ started }) => {
-        if (!started) setStarting(false);
-      })
-      .catch(() => setStarting(false));
-  }, [inSetup, empty, conversation.id]);
-  useEffect(() => {
-    if (messages.length > 1) setStarting(false);
-  }, [messages.length]);
+    startGreeting();
+  }, [inSetup, empty, startGreeting]);
 
   return (
     <>
@@ -629,17 +629,35 @@ function Thread({
               )
             }
           >
-            {!historyQuery.error && messages.length === 0 && (
+            {empty && directBot && !archivedBot ? (
+              <div className="flex flex-col items-center gap-2 px-6 py-8 text-center">
+                <BotBuddy name={directBot.name} color={directBot.color} glyph={directBot.glyph} size={96} mood="hello" />
+                <h2 className="m-0 max-w-full font-display text-xl font-semibold [overflow-wrap:anywhere]">
+                  Start a chat with {directBot.name}
+                </h2>
+                <p className="m-0 max-w-[44ch] text-sm text-subtle [overflow-wrap:anywhere]">
+                  {inSetup
+                    ? starting
+                      ? `${directBot.name} is getting ready. You can start typing now.`
+                      : `Tell ${directBot.name} what you’d like help with and how you want the answer to look.`
+                    : directBot.role || "Describe what you want to get done, or ask a question to get started."}
+                </p>
+                {inSetup && typeof greeting === "object" && !answering && (
+                  <>
+                    <p role="alert" className="m-0 max-w-[44ch] text-sm text-danger [overflow-wrap:anywhere]">
+                      Couldn’t start the greeting. {greeting.error}
+                    </p>
+                    <Button size="sm" onClick={startGreeting}>Retry greeting</Button>
+                  </>
+                )}
+              </div>
+            ) : empty && (
               <EmptyState
-                icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
-                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : closedGroup || groupArchived ? title : `Start ${title}`}
+                icon={archivedBot ? <BotBuddy name={archivedBot.name} color={archivedBot.color} glyph={archivedBot.glyph} size={40} /> : <GroupAvatar size="lg" />}
+                title={archivedBot ? `${archivedBot.name} is archived` : closedGroup || groupArchived ? title : `Start ${title}`}
               >
                 {archivedBot || closedGroup || groupArchived
                   ? "There are no messages in this chat."
-                  : directBot
-                  ? inSetup
-                    ? `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
-                    : directBot.role || "Ask anything. It can use its computer, skills and other bots."
                   : isGroup
                   ? "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."
                   : "There are no messages in this chat yet."}
@@ -681,6 +699,13 @@ function Thread({
                 {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
+            {/* The creation notice can be saved before kickoff fails. A nonempty chat cannot retry kickoff. */}
+            {inSetup && directBot && !answering && !starting && !pending.length && messages.length === 1 && messages[0]?.role === "system" && (
+              <p role={typeof greeting === "object" ? "alert" : undefined} className="m-0 text-center text-sm text-subtle [overflow-wrap:anywhere]">
+                {typeof greeting === "object" && <span className="text-danger">Couldn’t start the greeting. {greeting.error} </span>}
+                Send a message to tell {directBot.name} what you need.
+              </p>
+            )}
             {archivedBot && messages.length > 0 && (
               <div role="separator" aria-label={archivedDivider(archivedBot, me.id, Date.now())} className="flex items-center gap-3 text-[12px] text-subtle">
                 <span className="h-px flex-1 bg-line" />
@@ -777,6 +802,7 @@ function Thread({
                 </Suspense>
               )}
               <Composer
+                showStarters={empty && !!directBot && !starting && !inSetup && !voicePanelOpen && !voice.active}
                 conversationId={conversation.id}
                 targetName={title}
                 mentionable={mentionable}
@@ -970,7 +996,7 @@ function PendingRow({
 function WorkingRow({ bot, label }: { bot?: Bot; label?: string }) {
   return (
     <div className="flex items-center gap-3">
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <GroupAvatar />}
+      {bot ? <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={32} mood="working" /> : <GroupAvatar />}
       <Thinking label={label ?? `${bot?.name ?? "A bot"} is working`} />
     </div>
   );
@@ -1001,7 +1027,6 @@ const ThreadHeader = memo(function ThreadHeader({
   voiceControl?: ReactNode;
 }) {
   const isGroup = conversation.kind === "group";
-  const state = computer?.state ?? "stopped";
   const { user } = useViewer();
   const names = usePeopleNames(conversation);
   const directory = useDirectory(isGroup && namesMissing([conversation.ownerId, ...(conversation.memberIds ?? [])], user.id, names, true));
@@ -1018,7 +1043,7 @@ const ThreadHeader = memo(function ThreadHeader({
         {bot ? (
           // A bot and this chat are one thing: its name opens its details.
           <Link to="/chats/bots/$botId" params={{ botId: bot.id }} tabIndex={-1} aria-hidden="true" className="shrink-0">
-            <BotAvatar color={bot.color} glyph={bot.glyph} />
+            <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={36} />
           </Link>
         ) : isGroup ? (
           <GroupAvatar />
@@ -1073,12 +1098,12 @@ const ThreadHeader = memo(function ThreadHeader({
                 type="button"
                 onClick={onOpenPanel}
                 className="inline-flex min-w-0 max-w-full cursor-pointer rounded-full shell:max-w-[180px] wide:max-w-none"
-                aria-label={`Computer ${computer?.name ?? ""}: ${state}. Show details`}
+                aria-label={computer ? `Computer ${computer.name}: ${computer.state}. Show details` : "Show computer details"}
               >
-                <ComputerPill state={state} computer={computer} />
+                <ComputerPill computer={computer} />
               </button>
             ) : (
-              <ComputerPill state={state} computer={computer} className="shell:max-w-[180px] wide:max-w-none" />
+              <ComputerPill computer={computer} className="shell:max-w-[180px] wide:max-w-none" />
             ))}
           {showMembers && <Button size="sm" onClick={onOpenPanel} className="shell:h-9 shell:px-3.5">Members</Button>}
         </div>
@@ -1110,15 +1135,15 @@ const ThreadHeader = memo(function ThreadHeader({
   );
 });
 
-function ComputerPill({ state, computer, className }: { state: Computer["state"]; computer?: Computer; className?: string }) {
+function ComputerPill({ computer, className }: { computer?: Computer; className?: string }) {
+  const style = cn("min-w-0 max-w-full max-shell:h-7 max-shell:px-2.5", className);
+  if (!computer) {
+    return <Pill className={style}><Icon.Computers size={13} /> Computer</Pill>;
+  }
   return (
-    <StatusPill state={state} className={cn("min-w-0 max-w-full max-shell:h-7 max-shell:px-2.5", className)}>
-      {computer ? (
-        <>
-          <span className="min-w-0 truncate font-mono">{computer.name}</span>
-          <span className="shrink-0">· {statusWord(state)}</span>
-        </>
-      ) : undefined}
+    <StatusPill state={computer.state} className={style}>
+      <span className="min-w-0 truncate font-mono">{computer.name}</span>
+      <span className="shrink-0">· {statusWord(computer.state)}</span>
     </StatusPill>
   );
 }
@@ -1133,8 +1158,8 @@ function BotHeaderSubtitle({ bot }: { bot: Bot }) {
   if (!model) return <>{role}</>;
   return (
     <>
-      {role && <span className="max-shell:hidden">{role} · </span>}
-      <span className="font-mono">{model}</span>
+      {role}
+      <span className={cn("font-mono", role && "max-shell:hidden")}>{role && <span> · </span>}{model}</span>
     </>
   );
 }

@@ -6,6 +6,7 @@ import { providerPresetFor, TASK_KINDS, TIERED_TASKS } from "@botyard/core/rules
 import { api, errorMessage } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useViewer } from "../../lib/viewer.tsx";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Button, Icon, Select } from "../../ui/index.ts";
 
 export function useConfiguredProvider(enabled: boolean) {
@@ -54,16 +55,16 @@ function withChatModel(policy: ModelPolicy | undefined, profileId: string, usabl
 
 export function FirstChat({ onCreate }: { onCreate: () => void }) {
   const { isAdmin } = useViewer();
-  if (!isAdmin) {
-    // Providers and policies are admin-only on the server; a member just starts a chat.
-    return (
-      <section className="mx-auto w-full max-w-md px-4 py-6">
-        <h2 className="mb-4 font-display text-2xl font-semibold">Start your first chat</h2>
+  // Members can start chatting without access to the workspace model settings.
+  return (
+    <section className="m-auto flex w-full min-w-0 max-w-md flex-col items-center gap-4 px-5 py-8 text-center">
+      <BotBuddy name="Botyard" size={100} mood="hello" />
+      <h2 className="font-display text-2xl font-semibold tracking-tight">Start your first chat</h2>
+      {isAdmin ? <AdminChecklist onCreate={onCreate} /> : (
         <Button variant="primary" onClick={onCreate}>Create your first bot</Button>
-      </section>
-    );
-  }
-  return <AdminChecklist onCreate={onCreate} />;
+      )}
+    </section>
+  );
 }
 
 function AdminChecklist({ onCreate }: { onCreate: () => void }) {
@@ -79,41 +80,49 @@ function AdminChecklist({ onCreate }: { onCreate: () => void }) {
   // The checklist is advice: if it cannot load, creating a bot stays possible.
   const failed = providers.isError || policies.isError || profiles.isError;
   const ready = failed || provider === false || assigned === true;
+  const needsModel = provider && loaded && !assigned;
   return (
-    <section className="mx-auto w-full max-w-md px-4 py-6">
-      <h2 className="mb-4 font-display text-2xl font-semibold">Start your first chat</h2>
-      <ol className="m-0 list-none divide-y divide-line rounded-panel border border-line bg-surface p-0">
-        <Step number={1} done={provider}>
-          <Link to="/models/providers">{provider ? "Model provider connected" : "Add a model provider"}</Link>
-          <p className="mt-1 text-sm text-subtle">Connect the models your bots can use.</p>
-        </Step>
-        <Step number={2} done={provider ? assigned : undefined}>
-          {provider && assigned ? (
-            <>
+    <>
+      <p role="status" className="m-0 max-w-sm text-pretty text-sm text-subtle">
+        {needsModel ? "Choose a chat model first so your bot can reply."
+          : failed ? "We couldn’t check your model settings. You can still create a bot."
+          : provider === false ? "Try Botyard with preset demo replies. You can connect an AI model whenever you’re ready."
+          : assigned ? "Give your bot a name, then tell it what you’d like help with."
+          : "Checking your chat settings…"}
+      </p>
+      {needsModel && (
+        <div className="w-full rounded-panel border border-line bg-surface p-4 text-left text-sm">
+          <ChooseChatModel providers={real} profiles={profiles.data.items} policy={defaultPolicy} />
+        </div>
+      )}
+      <Button variant={needsModel ? "secondary" : "primary"} onClick={onCreate} disabled={!ready}>Create your first bot</Button>
+      {failed ? (
+        <div className="flex flex-wrap items-center justify-center gap-3 text-sm">
+          <Button onClick={() => {
+            if (providers.isError) void providers.refetch();
+            if (policies.isError) void policies.refetch();
+            if (profiles.isError) void profiles.refetch();
+          }}>Try again</Button>
+          <Link to="/models/providers">Model providers</Link>
+        </div>
+      ) : provider === false ? (
+        <div className="flex flex-wrap items-center justify-center gap-2 text-sm text-subtle">
+          <Link to="/models/providers">Add a model provider</Link>
+          <span>then choose a chat model</span>
+        </div>
+      ) : provider ? (
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-sm text-subtle [overflow-wrap:anywhere]">
+          <Link to="/models/providers">Model provider connected</Link>
+          {assigned && defaultPolicy && (
+            <span className="inline-flex min-w-0 flex-wrap items-center justify-center gap-1">
+              <Icon.Check size={14} className="text-ready" />
               <span>Chat model chosen</span>
-              <p className="mt-1 text-sm text-subtle">
-                Bots use the{" "}
-                {defaultPolicy ? <Link to="/models/policies/$policyId" params={{ policyId: defaultPolicy.id }}>{defaultPolicy.name}</Link> : "default"}{" "}
-                policy to pick a model.
-              </p>
-            </>
-          ) : provider && loaded ? (
-            <ChooseChatModel providers={real} profiles={profiles.data.items} policy={defaultPolicy} />
-          ) : (
-            <>
-              <span className="text-subtle">Choose a chat model</span>
-              <p className="mt-1 text-sm text-subtle">After you add a provider, pick the model bots chat with.</p>
-            </>
+              <Link to="/models/policies/$policyId" params={{ policyId: defaultPolicy.id }}>{defaultPolicy.name}</Link>
+            </span>
           )}
-        </Step>
-        <Step number={3}>
-          <Button variant="primary" onClick={onCreate} disabled={!ready}>Create your first bot</Button>
-          {provider && assigned === false && (
-            <p className="mt-1 text-sm text-subtle">Choose a chat model first, or your bot will have no model to answer with.</p>
-          )}
-        </Step>
-      </ol>
-    </section>
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -171,7 +180,7 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
 
   return (
     <>
-      <span>Choose a chat model</span>
+      <span className="font-medium">Choose a chat model</span>
       <p className="mt-1 text-sm text-subtle">
         {policy ? <>The <Link to="/models/policies/$policyId" params={{ policyId: policy.id }}>{policy.name}</Link> policy</> : "Your workspace"} has no model for chat yet.
       </p>
@@ -187,18 +196,23 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
         </div>
       )}
       <form
-        className="mt-2 flex gap-2"
+        className="mt-3 flex flex-col gap-2 sm:flex-row"
         onSubmit={(e) => {
           e.preventDefault();
-          if (selected) assign.mutate(selected);
+          if (selected && !assign.isPending && !quickSetup.isPending) assign.mutate(selected);
         }}
       >
-        <Select aria-label="Chat model" value={selected} onChange={(e) => setChoice(e.target.value)} disabled={!options.length}>
+        <Select className="min-w-0" aria-label="Chat model" value={selected} onChange={(e) => setChoice(e.target.value)} disabled={!options.length || assign.isPending || quickSetup.isPending}>
           {!options.length && <option value="">{loadingModels ? "Loading models…" : "No models found"}</option>}
           {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
         </Select>
-        <Button type="submit" loading={assign.isPending} disabled={!selected || quickSetup.isPending}>Use for chat</Button>
+        <Button type="submit" variant={preset ? "secondary" : "primary"} loading={assign.isPending} disabled={!selected || quickSetup.isPending}>Use for chat</Button>
       </form>
+      {!loadingModels && !options.length && !failed.length && (
+        <p className="mt-2 text-sm text-subtle">
+          Your provider didn’t list any models. <Link to="/models/profiles">Add a model manually</Link>.
+        </p>
+      )}
       {failed.length > 0 && (
         <p className="mt-1 text-sm text-subtle">
           Couldn't list the models of {failed.join(", ")}. Add one by hand in <Link to="/models/profiles">Profiles</Link>.
@@ -207,13 +221,4 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
       {error && <p role="alert" className="mt-1 text-[13px] text-danger">{error}</p>}
     </>
   );
-}
-
-function Step({ number, done, children }: { number: number; done?: boolean; children: React.ReactNode }) {
-  return <li className="flex items-start gap-3 p-4">
-    <span className="flex size-7 shrink-0 items-center justify-center rounded-full bg-sunken font-mono text-sm text-subtle">
-      {done ? <Icon.Check size={14} /> : number}
-    </span>
-    <div className="min-w-0 flex-1 self-center text-sm font-medium">{children}</div>
-  </li>;
 }

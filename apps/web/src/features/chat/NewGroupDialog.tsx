@@ -1,6 +1,6 @@
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRef, useState } from "react";
+import { memo, useCallback, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { Bot, Conversation, ConversationInput } from "@botyard/core";
 import { api, errorMessage } from "../../lib/api.ts";
@@ -8,7 +8,8 @@ import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, Checkbox, Dialog, EmptyState, Field, Icon, Input, QueryState, useToast } from "../../ui/index.ts";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
+import { Button, Checkbox, Dialog, EmptyState, Field, Icon, IconButton, Input, QueryState, useToast } from "../../ui/index.ts";
 import { checkRecipients, parseEmails, recipientProblem, unknownAddresses, useDirectory } from "./people.ts";
 import { useBots } from "./hooks.ts";
 import { activeBots } from "../bots/archive.tsx";
@@ -76,9 +77,10 @@ function NewGroupDialogOpen({ onClose }: { onClose: () => void }) {
   const guard = useTakeBack(true, [create], done);
   const close = guard.close;
 
-  const toggle = (id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
+  const toggle = useCallback((id: string) => setPicked((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id])), []);
   // A bot archived while the dialog is open drops out of the list: it no longer counts, and isn't sent.
-  const active = new Set(activeBots(bots.data?.items ?? []).map((b) => b.id));
+  const available = activeBots(bots.data?.items ?? []);
+  const active = new Set(available.map((b) => b.id));
   const chosen = picked.filter((id) => active.has(id));
   const valid = chosen.length >= 2;
 
@@ -122,24 +124,23 @@ function NewGroupDialogOpen({ onClose }: { onClose: () => void }) {
     >
       {/* What was confirmed is what is sent: the draft is locked while it waits or is on its way. Cancel is in the footer. */}
       <fieldset disabled={create.isPending} className="m-0 flex min-w-0 flex-col gap-4 border-0 p-0">
-        <fieldset className="m-0 flex flex-col gap-1 border-0 p-0">
-          <legend className="mb-1.5 text-[13px] font-medium">Pick two or more bots</legend>
+        <fieldset className="m-0 flex min-w-0 flex-col gap-1 border-0 p-0">
+          <legend className="mb-1.5 w-full text-[13px] font-medium">
+            <span className="flex flex-wrap justify-between gap-x-2">
+              <span>Pick two or more bots</span>
+              <span aria-live="polite" className="text-subtle tabular-nums">{chosen.length} selected</span>
+            </span>
+          </legend>
           <QueryState
             query={bots}
-            isEmpty={(d) => activeBots(d.items).length === 0}
+            isEmpty={() => !available.length}
             empty={
               <EmptyState icon={<Icon.Bots />} title="No bots yet" action={<Link to="/chats/new" onClick={close}>New bot</Link>}>
                 A group needs at least two bots.
               </EmptyState>
             }
           >
-            {(d) => (
-              <ul className="m-0 flex max-h-[280px] list-none flex-col gap-0.5 overflow-y-auto p-0">
-                {activeBots(d.items).map((b) => (
-                  <BotOption key={b.id} bot={b} checked={picked.includes(b.id)} onToggle={() => toggle(b.id)} />
-                ))}
-              </ul>
-            )}
+            {() => <BotPicker bots={available} chosen={chosen} onToggle={toggle} />}
           </QueryState>
         </fieldset>
 
@@ -266,17 +267,78 @@ export function AddressErrors({ error, emails }: { error: unknown; emails: strin
   );
 }
 
-function BotOption({ bot, checked, onToggle }: { bot: Bot; checked: boolean; onToggle: () => void }) {
+function BotPicker({ bots, chosen, onToggle }: { bots: Bot[]; chosen: string[]; onToggle: (id: string) => void }) {
+  const [search, setSearch] = useState("");
+  const [usedSearch, setUsedSearch] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const update = (value: string) => {
+    setSearch(value);
+    if (list.current) list.current.scrollTop = 0;
+  };
+  const query = search.trim().toLowerCase();
+  const matches = query ? bots.filter((bot) => bot.name.toLowerCase().includes(query) || bot.role?.toLowerCase().includes(query)) : bots;
+
+  return (
+    <>
+      {/* About five rows fit. Keep an active filter reachable if bots are archived while searching. */}
+      {(bots.length > 5 || usedSearch) && (
+        <div className="relative flex items-center">
+          <Icon.Search size={16} className="pointer-events-none absolute left-3 text-subtle" />
+          <Input
+            ref={input}
+            type="search"
+            aria-label="Search bots by name or role"
+            placeholder="Search bots by name or role"
+            className="pl-9 pr-11 max-shell:h-11 max-shell:text-base [&::-webkit-search-cancel-button]:hidden"
+            onFocus={() => setUsedSearch(true)}
+            value={search}
+            onChange={(e) => update(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") e.preventDefault();
+              if (e.key === "Escape" && search) {
+                e.preventDefault();
+                e.stopPropagation();
+                update("");
+              }
+            }}
+          />
+          {search && (
+            <IconButton
+              label="Clear bot search"
+              className="absolute right-0 max-shell:size-11"
+              onClick={() => {
+                update("");
+                input.current?.focus();
+              }}
+            >
+              <Icon.Close size={16} />
+            </IconButton>
+          )}
+        </div>
+      )}
+      {!matches.length && <p role="status" className="my-3 text-center text-sm text-subtle">No matching bots. Try another name or role.</p>}
+      <ul ref={list} className="m-0 flex max-h-[280px] list-none flex-col gap-0.5 overflow-y-auto p-0">
+        {matches.map((bot) => (
+          <BotOption key={bot.id} bot={bot} checked={chosen.includes(bot.id)} onToggle={onToggle} />
+        ))}
+      </ul>
+    </>
+  );
+}
+
+const BotOption = memo(function BotOption({ bot, checked, onToggle }: { bot: Bot; checked: boolean; onToggle: (id: string) => void }) {
   return (
     <li>
       <label className={`flex cursor-pointer items-center gap-2.5 rounded-control px-2 py-1.5 hover:bg-sunken touch-target${checked ? " bg-sunken" : ""}`}>
-        <input type="checkbox" name="new-group-bot" checked={checked} onChange={onToggle} className="size-4 accent-(--accent)" />
-        <BotAvatar color={bot.color} glyph={bot.glyph} />
+        <input type="checkbox" name="new-group-bot" checked={checked} onChange={() => onToggle(bot.id)} className="size-4 accent-(--accent)" />
+        <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={32} />
         <span className="flex min-w-0 flex-col">
-          <span className="font-medium">{bot.name}</span>
+          <span className="truncate font-medium">{bot.name}</span>
           <BotSubtitleLine bot={bot} />
         </span>
       </label>
     </li>
   );
-}
+});

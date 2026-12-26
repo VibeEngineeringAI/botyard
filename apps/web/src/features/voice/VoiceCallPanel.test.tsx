@@ -115,6 +115,8 @@ describe("VoiceCallPanel & useVoiceCall", () => {
     // Greeting caption appears and transitions to Listening
     expect(await screen.findByText("Hello from Atlas voice!")).toBeTruthy();
     await waitFor(() => expect(screen.getByText("Listening")).toBeTruthy());
+    const panel = screen.getByRole("region", { name: "Live voice call" });
+    expect(panel.querySelector('[data-mood="listening"]')).toBeTruthy();
 
     // Greeting transcript persisted
     await waitFor(() =>
@@ -131,6 +133,7 @@ describe("VoiceCallPanel & useVoiceCall", () => {
     // Mute and unmute
     const muteBtn = screen.getByRole("button", { name: "Mute microphone" });
     await userEvent.click(muteBtn);
+    expect(panel.querySelector('[data-mood="listening"]')).toBeNull();
     expect(screen.getByRole("button", { name: "Unmute microphone" }).getAttribute("aria-pressed")).toBe("true");
     await userEvent.click(screen.getByRole("button", { name: "Unmute microphone" }));
 
@@ -542,4 +545,37 @@ describe("VoiceCallPanel & useVoiceCall", () => {
       description: "Post links, code, or lists into chat during a voice call",
     });
   });
+});
+
+it("animates the speaking mouth from the current level without remounting and unsubscribes on close", async () => {
+  const listeners = new Set<(level: number) => void>();
+  const subscribeAudioLevel = (listener: (level: number) => void) => {
+    listeners.add(listener);
+    listener(0);
+    return () => { listeners.delete(listener); };
+  };
+  function SpeakingPanel() {
+    const controls = useVoiceCall({ conversationId: "c_atlas", botId: atlas.id, enabled: false });
+    return (
+      <VoiceCallPanel
+        bots={[atlas]}
+        selectedBotId={atlas.id}
+        onSelectBotId={() => {}}
+        onClose={() => {}}
+        voice={{ ...controls, active: true, callState: "speaking", subscribeAudioLevel }}
+      />
+    );
+  }
+
+  const view = renderWithProviders(<SpeakingPanel />);
+  const panel = await screen.findByRole("region", { name: "Live voice call" });
+  const face = panel.querySelector<SVGElement>('[data-mood="speaking"]')!;
+  const opening = () => Number(face.parentElement!.style.getPropertyValue("--buddy-speech"));
+  const quiet = opening();
+  expect(quiet).toBeGreaterThan(0);
+  for (const listener of listeners) listener(0.75);
+  expect(opening()).toBeGreaterThan(quiet);
+  expect(panel.querySelector('[data-mood="speaking"]')).toBe(face);
+  view.unmount();
+  expect(listeners.size).toBe(0);
 });

@@ -1,3 +1,4 @@
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useRouter, useRouterState } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -10,13 +11,14 @@ import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { bytes } from "../../lib/format.ts";
 import { cn } from "../../lib/cn.ts";
-import { BotAvatar, Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
+import { Button, Dialog, ErrorState, Icon, IconButton, ListSkeleton, Mono, PageHeader, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useNow } from "../chat/hooks.ts";
 import { useArchivedChat } from "./archivedChat.ts";
 import { activeBots, agoLabel, archiverName, DeleteBotDialog, hasSavedFiles, purgeDate, restoreHint, RETENTION_DAYS, savedBytes, useBotArchive, useBotLifecycle } from "./archive.tsx";
-import { isDirty, newDraft, readQuickDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft, type QuickDraft } from "./botForm.ts";
+import { isDirty, newDraft, serverError, toDraft, toInput, toPatch, validate, type BotDraft } from "./botForm.ts";
+import { readNewBotState, type NewBotSeed } from "./quickStart.ts";
 import { WorkspaceDefaultHint } from "./RoutingSection.tsx";
 import { ModelSection } from "./ModelSection.tsx";
 import { ApprovalsSection, ComputerSection, IdentitySection, MessagingSection, PurposeSection, VoiceSection } from "./Sections.tsx";
@@ -48,7 +50,7 @@ export function NewBotPage() {
   const router = useRouter();
   const state = useRouterState({ select: (s) => s.location.state });
   // What the New bot dialog carried over via "More options"; a direct visit carries nothing.
-  const incoming = readQuickDraft(state);
+  const incoming = readNewBotState(state);
   const entry = state.__TSR_key ?? state.key;
   const [carried, setCarried] = useState({ entry, seed: incoming });
   // The dialog stays reachable on this page, so a second "More options" starts the form over with its choices.
@@ -60,7 +62,7 @@ export function NewBotPage() {
   return <EditorLoader key={`new:${carried.entry ?? ""}`} seed={carried.seed} />;
 }
 
-function EditorLoader({ botId, seed }: { botId?: string; seed?: Partial<QuickDraft> }) {
+function EditorLoader({ botId, seed }: { botId?: string; seed?: NewBotSeed }) {
   const { isAdmin } = useViewer();
   const { bot, providers, bots, computers, policies, required } = useEditorData(botId, isAdmin);
   const failed = required.find((q) => q.error);
@@ -126,8 +128,8 @@ export interface BotEditorProps {
   policies?: ModelPolicy[];
   bots: Bot[];
   computer?: Computer;
-  /** For a new bot: the name, colour and shape already chosen in the New bot dialog. */
-  seed?: Partial<QuickDraft>;
+  /** For a new bot: the name, role, colour and shape already chosen in the New bot dialog. */
+  seed?: NewBotSeed;
 }
 
 export function BotEditor({ bot, providers, policies, bots, computer, seed }: BotEditorProps) {
@@ -357,7 +359,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
         leading={
           <>
             {baseline && !archived ? <BackToDetails bot={baseline} /> : <BackToList archived={!!archived} />}
-            <BotAvatar color={draft.color} glyph={draft.glyph} className={cn(archived && "opacity-50")} />
+            <BotBuddy name={draft.name} color={draft.color} glyph={draft.glyph} size={36} className={cn(archived && "opacity-50")} />
           </>
         }
         title={baseline ? (readOnly ? name : `Edit ${name}`) : "New bot"}
@@ -554,7 +556,7 @@ export function BotEditor({ bot, providers, policies, bots, computer, seed }: Bo
             </div>
           ) : (
             <p className="m-0 mb-4 rounded-panel border border-line bg-surface px-4 py-3 text-[13px] text-subtle shell:mb-5">
-              Give it a name; when you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
+              Only the name is needed; the rest has defaults you can change later. When you create it, its chat opens and it asks what you need. You don&rsquo;t write a prompt.
             </p>
           )}
           <fieldset disabled={readOnly || save.isPending} className="m-0 min-w-0 border-0 p-0 @container">

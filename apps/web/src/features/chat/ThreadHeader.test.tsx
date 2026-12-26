@@ -1,12 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Bot, Computer, Conversation } from "@botyard/core";
 import { fixtureBots, fixtureComputers, fixtureConversations } from "../../dev/fixtures.ts";
 import { resetWorkingBots } from "../../lib/events.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
-import { mockApi, resetFetch } from "../../test/mockApi.ts";
+import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testAdmin } from "../../test/viewers.ts";
 import { ToastProvider } from "../../ui/index.ts";
 import { ThreadPage } from "./ThreadPage.tsx";
@@ -26,7 +28,7 @@ function renderThread(conversationId: string) {
     routeTree: root.addChildren([chats, thread, botDetail]),
     history: createMemoryHistory({ initialEntries: [`/chats/${conversationId}`] }),
   });
-  return render(
+  render(
     <QueryClientProvider client={client}>
       <ViewerProvider user={testAdmin}>
         <ToastProvider>
@@ -35,6 +37,7 @@ function renderThread(conversationId: string) {
       </ViewerProvider>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 describe("ThreadHeader responsive layout", () => {
@@ -133,4 +136,46 @@ describe("ThreadHeader responsive layout", () => {
     await within(header).findByRole("heading", { name: "Plain Bot" });
     expect(header.querySelector(".basis-full")).toBeNull();
   });
+});
+
+it.each([false, true])("keeps a draft after a failed greeting (creation notice saved: %s)", async (noticeSaved) => {
+  const bot: Bot = { ...fixtureBots[0]!, createdBy: testAdmin.id, setup: { state: "pending", purpose: "", revision: 0 } };
+  const conversation = { ...fixtureConversations[0]!, id: "c_intro", botIds: [bot.id], ownerId: testAdmin.id };
+  let attempts = 0;
+  mockApi({
+    "GET /api/bots": () => ({ items: [bot] }),
+    "GET /api/computers": () => ({ items: [] }),
+    "GET /api/conversations/c_intro": () => conversation,
+    "GET /api/conversations/c_intro/messages": () => ({ items: attempts && noticeSaved ? [{
+      id: "m_notice", conversationId: "c_intro", role: "system", author: { type: "system" },
+      parts: [{ type: "text", text: "Atlas was just created." }], meta: {}, createdAt: 1,
+    }] : [] }),
+    "GET /api/conversations/c_intro/checkpoints": () => ({ items: [] }),
+    "GET /api/conversations/c_intro/voice/status": () => ({ available: false }),
+    "GET /api/bots/b_atlas/capabilities": () => ({ skills: [], mcpServers: [] }),
+    "POST /api/conversations/c_intro/kickoff": () => ++attempts === 1
+      ? apiError(503, "unavailable", "Please try again.") : { started: false },
+  });
+  const client = renderThread("c_intro");
+  const retry = await screen.findByRole("button", { name: "Retry greeting" });
+  expect(screen.getByText(/Couldn’t start the greeting/)).toBeTruthy();
+  const header = within(screen.getByRole("banner"));
+  expect(header.getByText("Computer")).toBeTruthy();
+  expect(header.queryByText("Stopped")).toBeNull();
+  const input = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+  await userEvent.type(input, "Compare these ideas");
+  if (noticeSaved) {
+    await act(async () => { await client.invalidateQueries({ queryKey: qk.conversations.messages("c_intro") }); });
+    expect(await screen.findByText(/Send a message to tell Atlas/)).toBeTruthy();
+    expect(screen.getByText(/Couldn’t start the greeting/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry greeting" })).toBeNull();
+    expect(input.value).toBe("Compare these ideas");
+    expect(attempts).toBe(1);
+    return;
+  }
+  await userEvent.click(retry);
+  expect(await screen.findByText(/Tell Atlas what you’d like help with/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Retry greeting" })).toBeNull();
+  expect(input.value).toBe("Compare these ideas");
+  expect(attempts).toBe(2);
 });
