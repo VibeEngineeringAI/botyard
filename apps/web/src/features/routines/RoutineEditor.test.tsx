@@ -285,11 +285,16 @@ describe("RoutineEditor", () => {
     const runNow = () => screen.getByRole("button", { name: "Run now" }) as HTMLButtonElement;
     // Clean form: Run now runs the saved routine, nothing to explain.
     await screen.findByText("Runs as Atlas");
+    const save = screen.getByRole("button", { name: "Save", description: "No changes" });
+    expect(save).toHaveProperty("disabled", true);
+    expect(screen.getByText("Runs as Atlas").parentElement?.contains(screen.getByText("No changes"))).toBe(true);
     await waitFor(() => expect(runNow().disabled).toBe(false));
     expect(screen.queryByText(/Save changes to run this version/)).toBeNull();
 
     await user.selectOptions(screen.getByLabelText("Bot"), "b_juno");
     expect(screen.getByText("Runs as Juno")).toBeTruthy();
+    expect(screen.queryByText("No changes")).toBeNull();
+    expect(save.hasAttribute("aria-describedby")).toBe(false);
     expect(runNow().disabled).toBe(true);
     expect(runNow().getAttribute("aria-describedby")).toBe(screen.getByText(/Save changes to run this version/).id);
 
