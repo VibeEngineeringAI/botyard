@@ -42,6 +42,7 @@
  * usersessions#<userId>      sess#<sha256 of token>      index of a user's sessions
  * ws#default                 mprofile#<id>               ModelProfile
  * ws#default                 mpolicy#<id>                ModelPolicy; mpolicy-default -> the default policy's id
+ * ws#default                 model-outage                providers whose failures leave messages unanswered, and when admins were last alerted
  * routing#<YYYY-MM-DD>       dec#<decisionId>            RoutingDecision (expires)
  * usage#<YYYY-MM>            seen#<DD>#<decisionId>      marker: this decision is in the totals below (expires with the decision)
  * usage#<YYYY-MM>            h#<DD>#<userId>#<botId>     one person's calls to one bot that day, per hour, task and model (expires after a week)
@@ -191,6 +192,7 @@ export const keys = {
   modelProfile: (id: string) => `mprofile#${id}`,
   modelPolicy: (id: string) => `mpolicy#${id}`,
   defaultModelPolicy: "mpolicy-default",
+  modelOutage: "model-outage",
   /** Routing decisions, one partition per UTC day (`day` as YYYY-MM-DD) so no partition grows without bound. */
   routingDay: (day: string) => `routing#${day}`,
   routingDecision: (id: string) => `dec#${id}`,

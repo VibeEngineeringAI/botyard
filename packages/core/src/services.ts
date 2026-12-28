@@ -38,7 +38,7 @@ import type {
   WebhookSignature,
   WorkspaceEvent,
 } from "./domain.ts";
-import type { Checkpoint, CompactionSettings, ModelChoice, TaskKind, Viewer } from "./management.ts";
+import type { Checkpoint, CompactionSettings, ModelChoice, ProviderOutage, TaskKind, Viewer } from "./management.ts";
 import type { ObjectInfo, TransactOp } from "./storage.ts";
 
 // --- Computers (implemented by the coordinator module) -----------------------
@@ -596,8 +596,17 @@ export interface PendingActionNotification {
   expiresAt?: number;
 }
 
+/** Bots are leaving messages unanswered because their model providers fail. Goes to admins. */
+export interface ModelOutageNotification {
+  kind: "model_outage";
+  /** When this alert was raised; identifies it, so one alert is sent once per channel. */
+  at: number;
+  providers: Pick<ProviderOutage, "name" | "reason">[];
+}
+
 export interface NotificationService {
   notifyPendingAction(event: PendingActionNotification): Promise<void>;
+  notifyModelOutage(event: ModelOutageNotification): Promise<void>;
 }
 
 // --- Installed capabilities (implemented by the marketplace module) ----------

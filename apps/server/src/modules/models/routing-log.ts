@@ -22,7 +22,7 @@ export type SummaryModel = RoutingSummary["byModel"][number] & {
  */
 export type SummaryTotals = RoutingSummary & { turns: number; from: number; to: number; byModel: SummaryModel[]; limited?: true };
 
-const attemptErrors = new Set(["rate_limited", "auth", "timeout", "unavailable", "bad_request", "empty", "not_configured", "aborted", "error"]);
+const attemptErrors = new Set(["rate_limited", "no_credit", "auth", "timeout", "unavailable", "bad_request", "empty", "not_configured", "aborted", "error"]);
 const DAY = 86_400_000;
 const PAGE_READS = 500;
 const SUMMARY_READS = 10_000;

@@ -1173,4 +1173,6 @@ export type WorkspaceEvent =
   | { type: "checkpoint.created"; conversationId: string; checkpointId: string }
   /** Admin-only events: never delivered to members. */
   | { type: "routing.decision"; decisionId: string }
-  | { type: "models.changed" };
+  | { type: "models.changed" }
+  /** Which providers leave messages unanswered changed (see `ModelOutage`). */
+  | { type: "model-outage.changed" };

@@ -89,6 +89,8 @@ export const qk = {
   /** Admin only. The `models.changed` live event refreshes `qk.models.all` (lib/events.ts). */
   models: {
     all: ["models"] as const,
+    /** Also refreshed by `model-outage.changed`. */
+    outage: ["models", "outage"] as const,
     profiles: ["models", "profiles"] as const,
     policies: ["models", "policies"] as const,
     policy: (id: string) => ["models", "policies", id] as const,

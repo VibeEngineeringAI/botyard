@@ -264,6 +264,9 @@ export function applyEventToCache(client: QueryClient, e: WorkspaceEvent): void 
       queueInvalidation(client, qk.models.all);
       queueInvalidation(client, qk.providers.all);
       return;
+    case "model-outage.changed":
+      queueInvalidation(client, qk.models.outage);
+      return;
     case "routing.decision":
       queueInvalidation(client, qk.routing.all, { slow: true });
       queueInvalidation(client, qk.usage.all, { slow: true });

@@ -15,7 +15,7 @@
 import { createHmac } from "node:crypto";
 import { connect as netConnect, type Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
-import type { NotificationChannel, NotificationWebhookFormat, PendingActionNotification } from "@botyard/core";
+import { outageSentence, type ModelOutageNotification, type NotificationChannel, type NotificationWebhookFormat, type PendingActionNotification } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { ToolServerGuard, ToolServerRefused, toolServerFetch } from "../marketplace/toolservers.ts";
@@ -25,11 +25,13 @@ const OUTBOUND_TIMEOUT_MS = 10_000;
 const SMTP_OVERALL_DEADLINE_MS = 30_000;
 const MAX_RESPONSE_BYTES = 8 * 1024;
 
+export type NotificationEvent = PendingActionNotification | ModelOutageNotification;
+
 export interface NotificationMessage {
   title: string;
   body: string;
   url: string;
-  event: PendingActionNotification;
+  event: NotificationEvent;
 }
 
 export interface SendDeps {
@@ -81,7 +83,12 @@ function safeCopy(text: string, maxLen: number): string {
 }
 
 /** Builds a safe, non-sensitive notification message with an authenticated deep link only. */
-export function buildNotificationMessage(ctx: AppContext, event: PendingActionNotification): NotificationMessage {
+export function buildNotificationMessage(ctx: AppContext, event: NotificationEvent): NotificationMessage {
+  if (event.kind === "model_outage") {
+    const url = `${ctx.config.publicUrl}/models/providers`;
+    const named = event.providers.map(({ name, reason }) => ({ name: safeCopy(name, 60), reason }));
+    return { title: "Botyard: messages are going unanswered", body: `${safeCopy(outageSentence(named), 400)} Check the providers in Botyard: ${url}`, url, event };
+  }
   const url = `${ctx.config.publicUrl}/chats/${encodeURIComponent(event.conversationId)}`;
   const botName = safeCopy(event.botName || "Bot", 40);
   const origin = event.source
@@ -188,6 +195,12 @@ function formatWebhookPayload(
       },
     };
   }
+  if (msg.event.kind === "model_outage") {
+    return {
+      contentType: "application/json",
+      body: JSON.stringify({ event: "model_outage", providers: msg.event.providers, url: msg.url }),
+    };
+  }
   return {
     contentType: "application/json",
     body: JSON.stringify({
@@ -276,8 +289,9 @@ export async function sendWebPushChannel(
       Authorization: auth,
       "Content-Encoding": "aes128gcm",
       "Content-Type": "application/octet-stream",
-      TTL: "3600",
-      // These alerts are approvals that expire: without this a dozing phone may hold the message (RFC 8030 section 5.3).
+      // An approval expires; an outage is still worth hearing about when the phone comes back.
+      TTL: msg.event.kind === "model_outage" ? "86400" : "3600",
+      // Without this a dozing phone may hold the message (RFC 8030 section 5.3).
       Urgency: "high",
     },
     new Uint8Array(encrypted),

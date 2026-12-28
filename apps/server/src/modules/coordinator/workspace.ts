@@ -6,7 +6,8 @@ import { sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { ImportError, ExportError } from "./provider.ts";
 import type { Coordinator } from "./coordinator.ts";
-import { dimensions, terminalCommand, type TerminalOptions } from "./terminal.ts";
+import { terminalCommand, type TerminalOptions } from "./terminal.ts";
+import { dimensions } from "./terminal-schema.ts";
 
 const maxBytes = 256 * 1024 * 1024;
 const sessionTtl = 10 * 60 * 1000;

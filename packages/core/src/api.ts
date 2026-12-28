@@ -72,6 +72,7 @@
  *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
  *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
  *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
+ *   GET    /api/models/outage                        -> ModelOutage                       (providers whose failures are leaving messages unanswered; empty while bots can answer)
  *   POST   /api/models/quick-setup   QuickSetupInput -> QuickSetupResult                  (idempotent preset profiles + default policy setup)
  *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId,
  *                                                       ?userId (the person a call is counted for; `none` for nobody), ?provider, ?model, ?since and ?until in epoch ms)

@@ -11,6 +11,7 @@ import type {
   JobQueue,
   MemoryService,
   ModelDirectory,
+  ModelOutageService,
   NotificationService,
   ObjectStore,
   PendingActionService,
@@ -61,6 +62,7 @@ export interface Services {
   approvals?: PendingActionService;
   notifications?: NotificationService;
   models?: ModelDirectory;
+  modelOutage?: ModelOutageService;
   text?: TextModel;
   compactor?: Compactor;
   /** Who may see a conversation (published by the chat module; used to filter live events). */
