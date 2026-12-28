@@ -530,7 +530,7 @@ export function isAdminRoute(method: string, path: string): boolean {
 }
 
 /** Live events a member must not receive. */
-export const ADMIN_EVENT_TYPES: readonly string[] = ["routing.decision", "models.changed"];
+export const ADMIN_EVENT_TYPES: readonly string[] = ["routing.decision", "models.changed", "model-outage.changed"];
 
 // --- Service other modules use (implemented by the `models` module) ----------
 
@@ -541,6 +541,21 @@ export interface ResolvedModels {
   candidates: (ModelChoice & { contextTokens: number; supports: ModelProfile["supports"]; price?: ModelProfile["price"] })[];
 }
 
+/** A provider that is leaving messages unanswered. */
+export interface ProviderOutage {
+  providerId: string;
+  name: string;
+  /** Why its last call failed: a short category, never provider response text. `outageReason` in rules.ts words it. */
+  reason: string;
+  /** The first message that went unanswered. */
+  since: number;
+}
+
+/** GET /api/models/outage. Empty while bots can answer. */
+export interface ModelOutage {
+  providers: ProviderOutage[];
+}
+
 export interface ModelDirectory {
   /** The policy a bot uses: its own, else the workspace default, else none (pinned routing). */
   policyForBot(botId: string): Promise<ModelPolicy | undefined>;
@@ -548,4 +563,9 @@ export interface ModelDirectory {
   resolve(botId: string, task: TaskKind, tier: ComplexityTier): Promise<ResolvedModels>;
   /** Stores a decision. Must never throw into the caller's turn: failures are logged. */
   record(decision: RoutingDecision): Promise<void>;
+}
+
+export interface ModelOutageService {
+  /** The providers whose failures are leaving messages unanswered right now. */
+  status(): Promise<ModelOutage>;
 }

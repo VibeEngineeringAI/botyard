@@ -257,3 +257,29 @@ export function forMemberStreamMetadata(metadata: Record<string, unknown>): Reco
   delete safe.usage;
   return safe;
 }
+
+/** What a failing provider is doing, to follow its name: "Anthropic rejected its API key". */
+export function outageReason(reason: string): string {
+  switch (reason) {
+    case "auth":
+      return "rejected its API key";
+    case "no_credit":
+      return "is out of credit";
+    case "rate_limited":
+      return "is limiting requests";
+    case "not_configured":
+      return "is not set up correctly";
+    case "bad_request":
+      return "is refusing requests";
+    default:
+      return "is not responding";
+  }
+}
+
+/** One sentence naming every failing provider and why. */
+export function outageSentence(providers: readonly { name: string; reason: string }[]): string {
+  const parts = providers.map(({ name, reason }) => `${name} ${outageReason(reason)}`);
+  const last = parts.pop();
+  if (last === undefined) return "";
+  return `${parts.length ? `${parts.join(", ")} and ${last}` : last}.`;
+}

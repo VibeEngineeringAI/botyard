@@ -58,7 +58,7 @@ function parseGraceDelay(raw: string): { value?: number; error?: string } {
 export function NotificationChannelsCard({ email }: { email: string }) {
   const client = useQueryClient();
   const toast = useToast();
-  const { user } = useViewer();
+  const { user, isAdmin } = useViewer();
   const server = getApiBaseUrl();
   const deviceScope = useMemo(() => ({ server, userId: user.id }), [server, user.id]);
   const thisDeviceChannelId = useDevicePushChannelId(deviceScope);
@@ -268,7 +268,7 @@ export function NotificationChannelsCard({ email }: { email: string }) {
         <div className="flex flex-col gap-0.5">
           <SectionLabel as="h3">Approval notifications</SectionLabel>
           <p className="m-0 text-[13px] text-subtle">
-            Get notified when a background routine, webhook, or bot pauses for your approval or needs takeover. Notifications link to Botyard and never include raw tool arguments or one-click approve links.
+            Get notified when a background routine, webhook, or bot pauses for your approval or needs takeover.{isAdmin && " Admins are also told when bots cannot answer because the model providers fail."} Notifications link to Botyard and never include raw tool arguments or one-click approve links.
           </p>
         </div>
         {!adding && (

@@ -68,6 +68,7 @@ import type {
 } from "@botyard/core";
 import type {
   ComplexityTier,
+  ModelOutage,
   ModelPolicy,
   ModelPolicyInput,
   ModelPolicyPatch,
@@ -479,6 +480,7 @@ export const api = {
 
   /** Admin only: the models the workspace may use and the policies that choose between them. */
   models: {
+    outage: () => get<ModelOutage>("/api/models/outage"),
     profiles: () => get<List<ModelProfile>>("/api/models/profiles"),
     createProfile: (input: ModelProfileInput) => post<ModelProfile>("/api/models/profiles", input),
     updateProfile: (id: string, input: ModelProfilePatch) => patch<ModelProfile>(`/api/models/profiles/${enc(id)}`, input),

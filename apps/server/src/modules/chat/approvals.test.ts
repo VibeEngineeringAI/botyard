@@ -606,6 +606,7 @@ describe("durable background approvals — routines, concurrency, recovery & sec
     const conv = await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, alice);
     const notified: unknown[] = [];
     h.ctx.services.notifications = {
+      notifyModelOutage: async () => {},
       notifyPendingAction: async (event) => {
         notified.push(event);
       },
@@ -690,6 +691,7 @@ describe("approval recovery — deadline-less pauses, post-commit failures, earl
     let failNotify = true;
     const notified: unknown[] = [];
     h.ctx.services.notifications = {
+      notifyModelOutage: async () => {},
       notifyPendingAction: async (event) => {
         if (failNotify) throw new Error("push service down");
         notified.push(event);
@@ -733,6 +735,7 @@ describe("approval recovery — deadline-less pauses, post-commit failures, earl
     let failNotify = true;
     const notified: unknown[] = [];
     h.ctx.services.notifications = {
+      notifyModelOutage: async () => {},
       notifyPendingAction: async (event) => {
         if (failNotify) throw new Error("push service down");
         notified.push(event);

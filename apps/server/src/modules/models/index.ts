@@ -5,6 +5,7 @@ import { readJson } from "../../lib/http.ts";
 import { readPatch } from "../bots/workspace.ts";
 import { catalog } from "./catalog.ts";
 import { directory } from "./directory.ts";
+import { outageTracker } from "./outage.ts";
 import { retentionDays, routingLog } from "./routing-log.ts";
 import { usageStore } from "./usage.ts";
 
@@ -28,7 +29,11 @@ const models: ServerModule = {
     const store = catalog(ctx);
     const usage = usageStore(ctx, retentionDays(ctx));
     const log = routingLog(ctx, usage);
-    ctx.services.models = directory(ctx, store, log.record);
+    const outage = outageTracker(ctx);
+    ctx.services.models = directory(ctx, store, async (decision) => {
+      await Promise.all([log.record(decision), outage.observe(decision)]);
+    });
+    ctx.services.modelOutage = { status: outage.status };
 
     let seeded = ctx.config.env.BOTYARD_SEED === "off";
     let seedPromise: Promise<void> | undefined;
@@ -74,6 +79,7 @@ const models: ServerModule = {
     app.post("/api/models/profiles", async c => c.json(await store.saveProfile(await readJson(c, ModelProfileInput)), 201));
     app.patch("/api/models/profiles/:id", async c => c.json(await store.saveProfile(await readPatch(c, ModelProfilePatch), c.req.param("id"))));
     app.delete("/api/models/profiles/:id", async c => c.json(await store.deleteProfile(c.req.param("id"))));
+    app.get("/api/models/outage", async c => c.json(await outage.status()));
     app.get("/api/models/policies", async c => c.json({ items: (await store.policies()).map(doc => doc.data) }));
     app.get("/api/models/policies/:id", async c => c.json((await store.getPolicy(c.req.param("id"))).data));
     app.post("/api/models/policies", async c => c.json(await store.savePolicy(await readJson(c, ModelPolicyInput)), 201));

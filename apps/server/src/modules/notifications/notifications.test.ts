@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { keys, newId, type NotificationChannel, type PublicNotificationChannel, type Viewer } from "@botyard/core";
+import { keys, newId, type NotificationChannel, type PublicNotificationChannel, type User, type Viewer } from "@botyard/core";
 import { createTestApp, type BotyardApp } from "../../app.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { TEST_VIEWER_HEADER } from "../../lib/auth.ts";
@@ -117,6 +117,14 @@ describe("notifications transports & VAPID crypto", () => {
     });
     expect(takeover.url).toBe("https://botyard.example.test/chats/conv_456");
     expect(takeover.title).toContain("help");
+
+    const outage = buildNotificationMessage(ctx, {
+      kind: "model_outage",
+      at: T0,
+      providers: [{ name: "Anthropic", reason: "auth" }, { name: "OpenAI", reason: "no_credit" }],
+    });
+    expect(outage.url).toBe("https://botyard.example.test/models/providers");
+    expect(outage.body).toBe("Anthropic rejected its API key and OpenAI is out of credit. Check the providers in Botyard: https://botyard.example.test/models/providers");
   });
 
   it("generates persistent encrypted VAPID keys, ES256 JWT headers, and RFC 8291 aes128gcm ciphertext", async () => {
@@ -353,6 +361,33 @@ describe("web push on phones: expired subscriptions, repeat enables, urgency and
     expect(job.attempts).toBe(1);
     expect(requests).toHaveLength(1);
     expect(await channels()).toEqual([]);
+  });
+
+  it("tells admins about a model outage, and only while it lasts", async () => {
+    const { ctx, alice, bob, enable, call, requests } = await setupPush(201);
+    // Alice is an admin; Bob has a channel too but is a member.
+    const user = (await ctx.docs.get<User>(keys.workspace, keys.user(alice.userId)))!.data;
+    await ctx.docs.put(keys.workspace, keys.user(alice.userId), { ...user, role: "admin" });
+    const mine = (await (await enable(subscription("https://push.example.test/send/admin"))).json()) as PublicNotificationChannel;
+    expect((await call(bob, "POST", "/channels", { name: "Bob's", kind: "web-push", graceDelaySeconds: 0, pushSubscription: subscription("https://push.example.test/send/member") })).status).toBe(201);
+    const providers = [{ providerId: "p", name: "Anthropic", reason: "auth", since: T0 }];
+    let down = providers;
+    ctx.services.modelOutage = { status: async () => ({ providers: down }) };
+    const raise = async (at: number) => {
+      await ctx.services.notifications!.notifyModelOutage({ kind: "model_outage", at, providers });
+      const id = `notify:model_outage:${alice.userId}:${mine.id}:${at}`;
+      await ctx.services.queue!.drain("notifications");
+      await vi.waitFor(async () => expect((await ctx.services.queue!.get("notifications", id))?.status).toBe("done"));
+    };
+
+    await raise(T0);
+    await raise(T0); // the same alert again
+    expect(requests.map((request) => request.url)).toEqual(["https://push.example.test/send/admin"]);
+    expect(requests[0]!.headers.get("ttl")).toBe("86400");
+
+    down = [];
+    await raise(T0 + 1);
+    expect(requests).toHaveLength(1);
   });
 
   it("removes a channel when a test finds its subscription gone and says the subscription expired", async () => {

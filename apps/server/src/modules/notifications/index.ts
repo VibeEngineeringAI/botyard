@@ -15,6 +15,7 @@ import {
   newId,
   type Doc,
   type Job,
+  type ModelOutageNotification,
   type PendingActionNotification,
   type PublicNotificationChannel,
   type PushSubscriptionInput,
@@ -25,6 +26,7 @@ import { viewerOf } from "../../lib/auth.ts";
 import { queryAll, readJson } from "../../lib/http.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { limitRate, tooMany } from "../../lib/ratelimit.ts";
+import { listUsers } from "../auth/users.ts";
 import { getApprovalState } from "../chat/approvals.ts";
 import {
   buildNotificationMessage,
@@ -34,6 +36,7 @@ import {
   sendWebPushChannel,
   sendWebhookChannel,
   TransientDeliveryError,
+  type NotificationEvent,
   type SendDeps,
 } from "./transports.ts";
 import { getOrCreateVapidKeys } from "./vapid.ts";
@@ -45,7 +48,7 @@ const PUSH_EXPIRED_MESSAGE = "This device's push subscription has expired. Enabl
 interface NotificationJob {
   userId: string;
   channelId: string;
-  event: PendingActionNotification;
+  event: NotificationEvent;
 }
 
 function rateLimitPerWindow(env: Record<string, string | undefined>): number {
@@ -84,7 +87,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
     setup(app, ctx) {
       let worker: { stop(): Promise<void> } | undefined;
 
-      async function deliverToChannel(channel: NotificationChannel, userEmail: string | undefined, event: PendingActionNotification) {
+      async function deliverToChannel(channel: NotificationChannel, userEmail: string | undefined, event: NotificationEvent) {
         const msg = buildNotificationMessage(ctx, event);
         if (channel.kind === "webhook") {
           await sendWebhookChannel(ctx, channel, msg, deps);
@@ -196,8 +199,11 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         });
       }
 
-      async function processJob(job: Job<NotificationJob>): Promise<void> {
-        const { userId, channelId, event } = job.payload;
+      /** Whether an alert still applies once its grace delay is over, and the person may still see it. */
+      async function stillApplies(event: NotificationEvent, user: User): Promise<boolean> {
+        if (event.kind === "model_outage") {
+          return user.role === "admin" && Boolean((await ctx.services.modelOutage?.status())?.providers.length);
+        }
         // Re-check authoritative approval#state after any grace delay: if the user already
         // answered in-app or is no longer an authorized reader, skip sending.
         const stateDoc = await getApprovalState(ctx, event.conversationId);
@@ -205,22 +211,26 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
           !stateDoc ||
           stateDoc.data.status !== "pending" ||
           stateDoc.data.generation !== event.generation ||
-          !stateDoc.data.readers.includes(userId)
+          !stateDoc.data.readers.includes(user.id)
         ) {
-          return;
+          return false;
         }
-        const userDoc = await ctx.docs.get<User>(keys.workspace, keys.user(userId));
-        if (!userDoc || userDoc.data.disabled) return;
         // Re-check live conversation access (handles members removed from group chats during grace delay).
         if (stateDoc.data.conversationKind === "run") {
-          if (stateDoc.data.ownerId !== userId) return;
-        } else if (ctx.services.conversationAccess) {
-          const visible = await ctx.services.conversationAccess.visibleTo(
-            { userId: userDoc.data.id, role: userDoc.data.role, name: userDoc.data.name, email: userDoc.data.email, via: "session" },
-            event.conversationId,
-          );
-          if (!visible) return;
+          return stateDoc.data.ownerId === user.id;
         }
+        if (!ctx.services.conversationAccess) return true;
+        return ctx.services.conversationAccess.visibleTo(
+          { userId: user.id, role: user.role, name: user.name, email: user.email, via: "session" },
+          event.conversationId,
+        );
+      }
+
+      async function processJob(job: Job<NotificationJob>): Promise<void> {
+        const { userId, channelId, event } = job.payload;
+        const userDoc = await ctx.docs.get<User>(keys.workspace, keys.user(userId));
+        if (!userDoc || userDoc.data.disabled) return;
+        if (!(await stillApplies(event, userDoc.data))) return;
         const chDoc = await ctx.docs.get<NotificationChannel>(
           keys.notifications(userId),
           keys.notificationChannel(channelId),
@@ -254,7 +264,7 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
           // Only push is retried: a webhook that timed out may have been received, and its
           // destination would show the alert twice. A repeated push replaces itself on the device.
           const retry = error instanceof TransientDeliveryError && chDoc.data.kind === "web-push";
-          ctx.log("notifications", "Failed to deliver pending-action notification.", {
+          ctx.log("notifications", "Failed to deliver a notification.", {
             userId,
             channelId: chDoc.data.id,
             kind: chDoc.data.kind,
@@ -300,27 +310,36 @@ export function createNotificationsModule(deps: SendDeps = {}): ServerModule {
         }
       });
 
+      /** Queues one delivery per person and channel. `occurrence` names the alert, so queueing it again sends nothing more. */
+      async function send(event: NotificationEvent, userIds: string[], occurrence: string): Promise<void> {
+        const { queue } = ctx.services;
+        if (!queue) return;
+        startWorker();
+        for (const userId of userIds) {
+          const channels = (await queryAll<NotificationChannel>(ctx.docs, keys.notifications(userId), {
+            prefix: keys.notificationChannel(""),
+          }))
+            .map((doc) => doc.data)
+            .filter((ch) => ch.enabled);
+          for (const ch of channels) {
+            // Enqueue per channel so each channel's own graceDelaySeconds is respected.
+            const delayMs = Math.max(0, (ch.graceDelaySeconds ?? 15) * 1000);
+            await queue.enqueue<NotificationJob>(
+              "notifications",
+              { userId, channelId: ch.id, event },
+              { id: `notify:${event.kind}:${userId}:${ch.id}:${occurrence}`, delayMs, maxAttempts: 2 },
+            );
+          }
+        }
+      }
+
       ctx.services.notifications = {
         async notifyPendingAction(event: PendingActionNotification) {
-          if (!ctx.services.queue) return;
-          startWorker();
-          for (const userId of event.userIds) {
-            const channels = (await queryAll<NotificationChannel>(ctx.docs, keys.notifications(userId), {
-              prefix: keys.notificationChannel(""),
-            }))
-              .map((doc) => doc.data)
-              .filter((ch) => ch.enabled);
-            for (const ch of channels) {
-              // Enqueue per channel so each channel's own graceDelaySeconds is respected.
-              const delayMs = Math.max(0, (ch.graceDelaySeconds ?? 15) * 1000);
-              const jobId = `notify:${event.kind}:${userId}:${ch.id}:${event.conversationId}:${event.messageId}:${event.generation}`;
-              await ctx.services.queue.enqueue<NotificationJob>(
-                "notifications",
-                { userId, channelId: ch.id, event },
-                { id: jobId, delayMs, maxAttempts: 2 },
-              );
-            }
-          }
+          await send(event, event.userIds, `${event.conversationId}:${event.messageId}:${event.generation}`);
+        },
+        async notifyModelOutage(event: ModelOutageNotification) {
+          const admins = (await listUsers(ctx)).filter((doc) => doc.data.role === "admin" && !doc.data.disabled);
+          await send(event, admins.map((doc) => doc.data.id), String(event.at));
         },
       };
 

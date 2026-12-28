@@ -334,7 +334,7 @@ Creating an endpoint (`POST /api/webhooks`) takes an optional idempotency key (t
 
 ### Notifications
 
-Each person adds their own channels on the Account page under "Approval notifications": browser push, a webhook (Slack, Discord, ntfy or generic JSON), or email to their account address. A channel is told when a bot pauses for that person's approval or asks them to take over; ordinary chat messages do not notify. A channel waits its grace delay (0 to 300 seconds; the form suggests 15, and 60 for email) and sends nothing if the request was answered in the app meanwhile.
+Each person adds their own channels on the Account page under "Approval notifications": browser push, a webhook (Slack, Discord, ntfy or generic JSON), or email to their account address. A channel is told when a bot pauses for that person's approval or asks them to take over; ordinary chat messages do not notify. An admin's channels are also told when messages go unanswered because the model providers fail (see below). A channel waits its grace delay (0 to 300 seconds; the form suggests 15, and 60 for email) and sends nothing if the request was answered in the app meanwhile.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -343,6 +343,8 @@ Each person adds their own channels on the Account page under "Approval notifica
 | `BOTYARD_NOTIFY_RATE_PER_10M` | `10` | Alerts one person is sent in ten minutes, counted over all their channels; more are dropped. |
 | `BOTYARD_NOTIFY_ALLOW` | | Hosts, addresses or CIDR ranges (as in `BOTYARD_MCP_ALLOW`) that a webhook channel may use although they are private or not on port 443. Without it a destination must be https on port 443 at a public address that is not this server. |
 | `BOTYARD_SMTP_HOST` | | Mail server for email channels; without it they cannot send. `BOTYARD_SMTP_PORT` (default `587`; `465` or `BOTYARD_SMTP_SECURE=1` connects with TLS), `BOTYARD_SMTP_USER`, `BOTYARD_SMTP_PASS` and `BOTYARD_SMTP_FROM` (default `botyard@<host>`) go with it. |
+
+**When bots cannot answer.** If every model tried for a call fails, Botyard counts that against each provider involved. (One message can make several calls: the answer, then a title for the chat.) A provider counts as down after two such calls when only a person can fix it (a rejected key, no credit), or after three over at least five minutes when it may recover (rate limits, timeouts, server errors). Admins then see a banner on every page and get one alert per channel, repeated daily while it lasts. It clears when the provider answers a message again, or when an admin changes the provider. A provider that fails while another model answers in its place raises no alert; the routing log shows those.
 
 **Browser push on a phone.** Nothing needs configuring on the server, but three things must be true: people open Botyard over https (a Tailscale `ts.net` name with its certificate counts); `BOTYARD_PUBLIC_URL` is that address, because the link in a notification is built from it; and the server can reach the browser makers' push services on port 443 (`fcm.googleapis.com` for Chrome, `updates.push.services.mozilla.com` for Firefox, `*.push.apple.com` for Safari). The phone has to reach Botyard only to enable push and to open a notification's link; the alert itself arrives through the push service.
 
