@@ -95,6 +95,7 @@ describe("FirstChat", () => {
     server({ providers: [demoProvider], profiles: [demoProfile], policies: [standard] });
     renderWithProviders(<FirstChat onCreate={() => {}} />);
     expect(await screen.findByRole("link", { name: "Add a model provider" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("preset demo replies");
     await waitFor(() => expect(createButton().disabled).toBe(false));
     expect(screen.queryByRole("combobox", { name: "Chat model" })).toBeNull();
   });
@@ -192,6 +193,19 @@ describe("FirstChat", () => {
     expect(screen.queryByRole("button", { name: "Use recommended models" })).toBeNull();
   });
 
+  it("offers manual setup when a connected provider returns no models", async () => {
+    mockApi({
+      "GET /api/providers": () => ({ items: [openai] }),
+      "GET /api/models/profiles": () => ({ items: [] }),
+      "GET /api/models/policies": () => ({ items: [standard] }),
+      "GET /api/providers/prv_oai/models": () => ({ items: [] }),
+    });
+    renderWithProviders(<FirstChat onCreate={() => {}} />);
+    const manual = await screen.findByRole("link", { name: "Add a model manually" });
+    expect(manual.getAttribute("href")).toBe("/models/profiles");
+    expect(createButton().disabled).toBe(true);
+  });
+
   it("asks a member for nothing admin-only", async () => {
     const api = server({ providers: [], profiles: [], policies: [] });
     renderWithProviders(<FirstChat onCreate={() => {}} />, undefined, { viewer: testMember });
@@ -204,4 +218,22 @@ it("keeps bot creation open when the checklist cannot load", async () => {
   mockApi({ "GET /api/providers": () => ({ items: [openai] }) });
   renderWithProviders(<FirstChat onCreate={() => {}} />);
   await waitFor(() => expect(createButton().disabled).toBe(false));
+});
+
+it("retries just the failed provider check without blocking bot creation", async () => {
+  let attempts = 0;
+  const profiles = vi.fn(() => ({ items: [demoProfile] }));
+  mockApi({
+    "GET /api/providers": () => ++attempts === 1
+      ? Response.json({ error: { code: "unavailable", message: "Try later." } }, { status: 503 })
+      : { items: [demoProvider] },
+    "GET /api/models/profiles": profiles,
+    "GET /api/models/policies": () => ({ items: [standard] }),
+  });
+  renderWithProviders(<FirstChat onCreate={() => {}} />);
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(createButton().disabled).toBe(false);
+  await userEvent.click(retry);
+  expect(await screen.findByText(/preset demo replies/)).toBeTruthy();
+  expect(profiles).toHaveBeenCalledTimes(1);
 });

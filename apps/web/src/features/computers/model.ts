@@ -54,6 +54,7 @@ export function holderView(holder: string, conversations: ReadonlyMap<string, Co
     case "webhook":
       return { kind: "Webhook delivery", detail: label || rest };
     case "api":
+      if (rest === "workspace") return { kind: "Terminal or file transfer" };
       return rest === "exec" ? { kind: "Command from this page or the API" } : { kind: "API", detail: rest };
     default:
       return { kind: holder };

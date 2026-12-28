@@ -14,6 +14,7 @@ describe("holderView", () => {
   it("reads routine, api and unknown holders", () => {
     expect(holderView("routine:run_9")).toEqual({ kind: "Routine run", detail: "run_9" });
     expect(holderView("api:exec").kind).toBe("Command from this page or the API");
+    expect(holderView("api:workspace").kind).toBe("Terminal or file transfer");
     expect(holderView("something-else")).toEqual({ kind: "something-else" });
   });
 });

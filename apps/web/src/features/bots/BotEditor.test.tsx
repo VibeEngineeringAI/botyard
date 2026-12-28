@@ -322,7 +322,7 @@ describe("BotEditor", () => {
     await userEvent.type(await screen.findByRole("textbox", { name: "Name" }), "Pike");
     await userEvent.click(screen.getByRole("radio", { name: /Pin a specific model/ }));
     await userEvent.type(screen.getByRole("combobox", { name: "Primary model" }), "openai/gpt-6-mini");
-    await userEvent.click(screen.getByRole("radio", { name: "hex" }));
+    await userEvent.click(screen.getByRole("radio", { name: "Twin antennae, hexagon badge" }));
     await userEvent.click(screen.getByRole("radio", { name: "Only bots I pick" }));
     await userEvent.click(screen.getByRole("checkbox", { name: /Juno/ }));
     await userEvent.click(screen.getByRole("checkbox", { name: /computer_exec/ }));

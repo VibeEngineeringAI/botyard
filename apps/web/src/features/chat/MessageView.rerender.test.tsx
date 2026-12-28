@@ -68,6 +68,15 @@ async function host(first: { message: ChatMessage; streaming?: boolean }) {
 }
 
 describe("a streaming answer", () => {
+  it("keeps the same companion through streaming and stops its animation when the answer ends", async () => {
+    const message = snapshot([{ type: "text", text: "Hello" }]);
+    const { show, container } = await host({ message, streaming: true });
+    const buddy = container.querySelector('[data-mood="working"]');
+    expect(buddy?.getAttribute("aria-hidden")).toBe("true");
+    show({ message, streaming: false });
+    expect(container.querySelector('[data-mood="idle"]')).toBe(buddy);
+  });
+
   it("does not redraw a finished tool call for each chunk of the text after it", async () => {
     setHideBotActivity(false);
     const intro = { type: "text", text: "Let me look." };

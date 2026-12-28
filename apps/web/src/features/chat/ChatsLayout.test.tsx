@@ -6,7 +6,7 @@ import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
 import { mockApi, resetFetch } from "../../test/mockApi.ts";
 import { renderWithProviders } from "../../test/render.tsx";
 import { testAdmin, testMember } from "../../test/viewers.ts";
-import { botChats, ChatsLayout, sharedDirectChats } from "./ChatsLayout.tsx";
+import { botChats, ChatsIndex, ChatsLayout, sharedDirectChats } from "./ChatsLayout.tsx";
 
 afterEach(() => {
   resetFetch();
@@ -77,6 +77,23 @@ describe("chat list", () => {
       ...extra,
     });
 
+  it("resumes the latest personal chat, skipping archived, missing and shared bots", async () => {
+    list({
+      "GET /api/bots": () => ({ items: [...items, bot("gone", 1, { archived: { at: 1, by: ME, byName: "Me", purgeAt: 100 } })] }),
+      "GET /api/conversations": () => ({ items: [
+        direct("shared", "b_fresh", 100, null),
+        direct("missing", "deleted", 90),
+        direct("old", "gone", 80),
+        direct("mine", "b_talked", 70),
+        direct("earlier", "b_fresh", 60),
+      ] }),
+    });
+    renderWithProviders(<ChatsIndex />, undefined, { path: "/chats" });
+    const link = await screen.findByRole("link", { name: "Resume chat" });
+    expect(link.getAttribute("href")).toBe("/chats/mine");
+    expect(screen.getByRole("heading").textContent).toContain("b_talked");
+  });
+
   it("lists bots as chats, with groups in their own section", async () => {
     list();
     renderWithProviders(<ChatsLayout />, undefined, { path: "/chats" });
@@ -142,12 +159,12 @@ describe("chat list", () => {
     await userEvent.click(await screen.findByRole("button", { name: "New bot" }));
     // The dialog's code loads on first use; a cold test run transforms it first.
     const dialog = await screen.findByRole("dialog", { name: "New bot" }, { timeout: 5000 });
-    // Name, colour and shape only; the server's defaults cover the rest.
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     expect(await within(dialog).findByText("Give the bot a name.")).toBeTruthy();
     expect(api.writes()).toEqual([]);
     await userEvent.type(within(dialog).getByRole("textbox", { name: "Name" }), "Scout");
-    await userEvent.click(within(dialog).getByRole("radio", { name: "hex" }));
+    await userEvent.click(within(dialog).getByText("Change colour and shape"));
+    await userEvent.click(within(dialog).getByRole("radio", { name: "Twin antennae, hexagon badge" }));
     await userEvent.click(within(dialog).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/chats/c_scout"));
     const [create, open] = api.writes();

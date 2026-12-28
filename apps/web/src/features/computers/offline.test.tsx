@@ -2,14 +2,13 @@
  * Run a command: the outcome of a command already sent is not lost when the drawer closes before it answers.
  * (Stop, Stop all idle, Start and Run pressed offline fail at once, see oneShot.ts, so nothing is left to send later.)
  */
-import { act, render, screen, waitFor, within } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Computer } from "@botyard/core";
 import { setFetch } from "../../lib/api.ts";
-import { ToastProvider } from "../../ui/index.ts";
+import { renderWithProviders } from "../../test/render.tsx";
 import { ExecDrawer } from "./ExecDrawer.tsx";
 import { resetExecSessions } from "./execSessions.ts";
 
@@ -48,14 +47,8 @@ function Opener() {
 }
 
 const openAndRun = async () => {
-  render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <ToastProvider>
-        <Opener />
-      </ToastProvider>
-    </QueryClientProvider>,
-  );
-  await userEvent.click(screen.getByRole("button", { name: "Run a command…" }));
+  renderWithProviders(<Opener />);
+  await userEvent.click(await screen.findByRole("button", { name: "Run a command…" }));
   const drawer = await screen.findByRole("dialog", { name: "Run a command on pike-01" });
   await userEvent.type(within(drawer).getByLabelText("Command"), "uname -a");
   await userEvent.click(within(drawer).getByRole("button", { name: "Run" }));

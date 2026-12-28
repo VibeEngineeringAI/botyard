@@ -194,7 +194,7 @@ export function PolicyForm({ saved }: { saved: CoordinatorPolicy }) {
 function ToggleRow({ label, hint, checked, onChange }: { label: string; hint: ReactNode; checked: boolean; onChange: (v: boolean) => void }) {
   return (
     <div className="flex items-start justify-between gap-3">
-      <span className="flex flex-col">
+      <span className="flex min-w-0 flex-col [overflow-wrap:anywhere]">
         <span className="text-[13px] font-medium">{label}</span>
         <span className="text-[12px] text-subtle">{hint}</span>
       </span>

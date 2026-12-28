@@ -147,6 +147,28 @@
   }
 }
 
+/* A native dialog is centred in the layout viewport. On iOS that can put the
+ * footer under the keyboard. Centre these forms in the visible area instead. */
+@utility phone-form {
+  --form-top: max(8px, env(safe-area-inset-top));
+  --form-bottom: max(8px, env(safe-area-inset-bottom));
+  --form-room: calc(var(--app-height, 100dvh) - var(--form-top) - var(--form-bottom));
+  top: var(--form-top);
+  bottom: calc(100dvh - var(--app-height, 100dvh) + var(--form-bottom));
+  max-height: var(--form-room);
+  width: min(520px, 100vw - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  & > div {
+    max-height: calc(var(--form-room) - 2px);
+  }
+  & > div > div:first-child {
+    padding: 8px 16px;
+    align-items: center;
+  }
+  & input:not([type="checkbox"], [type="radio"]), & textarea, & select {
+    font-size: 16px;
+  }
+}
+
 /*
  * Markdown (bot messages, readmes). Streamdown supplies structure; spacing and
  * type live here. These rules are unlayered on purpose so they beat the

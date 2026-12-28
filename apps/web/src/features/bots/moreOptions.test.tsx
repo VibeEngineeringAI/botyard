@@ -61,14 +61,16 @@ function open(path: string, { browser = false } = {}) {
 }
 
 const form = () => screen.findByRole("heading", { level: 1, name: "New bot" }).then(() => screen.findByRole("textbox", { name: /^Name/ }));
-const checked = (group: string) => screen.getByRole("radiogroup", { name: group }).querySelector("[aria-checked=true]")?.getAttribute("aria-label");
+const checked = (group: string) => screen.getByRole("radiogroup", { name: group }).querySelector("input:checked")?.getAttribute("aria-label");
 
 async function chooseInDialog(user: ReturnType<typeof userEvent.setup>) {
   await user.click(await screen.findByRole("button", { name: "New bot" }));
   const dialog = within(await screen.findByRole("dialog", { name: "New bot" }));
   await user.type(dialog.getByRole("textbox", { name: "Name" }), "Invoice checker");
-  await user.click(dialog.getByRole("radio", { name: PURPLE }));
-  await user.click(dialog.getByRole("radio", { name: "hex" }));
+  await user.click(dialog.getByText("Change colour and shape"));
+  await user.click(dialog.getByRole("radio", { name: "Purple" }));
+  await user.click(dialog.getByRole("radio", { name: "Twin antennae, hexagon badge" }));
+  expect(dialog.getByRole("img", { name: "Purple bot, twin antennae, hexagon badge" })).toBeTruthy();
   await user.click(dialog.getByRole("link", { name: "More options" }));
 }
 
@@ -81,8 +83,9 @@ it("opens the full form with the name, colour and shape chosen in New bot, then 
   const name = (await form()) as HTMLInputElement;
   expect(screen.queryByRole("dialog", { name: "New bot" })).toBeNull();
   expect(name.value).toBe("Invoice checker");
-  expect(checked("Colour")).toBe(PURPLE);
-  expect(checked("Glyph")).toBe("hex");
+  expect(screen.getByRole("img", { name: "Purple bot, twin antennae, hexagon badge" })).toBeTruthy();
+  expect(checked("Colour")).toBe("Purple");
+  expect(checked("Shape")).toBe("Twin antennae, hexagon badge");
   expect(screen.getByText("Unsaved changes")).toBeTruthy();
   // Nothing in the address, and the history entry no longer holds the draft once read.
   expect(router.state.location.href).toBe("/chats/new");
@@ -117,8 +120,8 @@ it("asks before browser Back discards the carried draft, and Forward doesn't bri
   router.history.forward();
   const name = (await form()) as HTMLInputElement;
   expect(name.value).toBe("");
-  expect(checked("Colour")).toBe("#16856B");
-  expect(checked("Glyph")).toBe("triangle");
+  expect(checked("Colour")).toBe("Green");
+  expect(checked("Shape")).toBe("Pointed ears, triangle badge");
   expect(screen.queryByText("Unsaved changes")).toBeNull();
 });
 
@@ -128,8 +131,8 @@ it("opens a blank form on direct entry and from an untouched dialog, and a cance
   const router = open("/chats/new");
   let name = (await form()) as HTMLInputElement;
   expect(name.value).toBe("");
-  expect(checked("Colour")).toBe("#16856B");
-  expect(checked("Glyph")).toBe("triangle");
+  expect(checked("Colour")).toBe("Green");
+  expect(checked("Shape")).toBe("Pointed ears, triangle badge");
   expect(screen.queryByText("Unsaved changes")).toBeNull();
 
   await router.navigate({ to: "/chats" });
@@ -161,8 +164,8 @@ it("starts the form over when More options is used again from the new-bot page",
 
   await chooseInDialog(user);
   await waitFor(() => expect(((screen.getByRole("textbox", { name: /^Name/ })) as HTMLInputElement).value).toBe("Invoice checker"));
-  expect(checked("Colour")).toBe(PURPLE);
-  expect(checked("Glyph")).toBe("hex");
+  expect(checked("Colour")).toBe("Purple");
+  expect(checked("Shape")).toBe("Twin antennae, hexagon badge");
   await waitFor(() => expect(router.state.location.state).not.toHaveProperty("newBotDraft"));
   expect(router.state.location.pathname).toBe("/chats/new");
   expect(router.history.length).toBe(entries);

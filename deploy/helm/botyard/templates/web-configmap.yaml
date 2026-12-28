@@ -100,6 +100,29 @@ data:
         client_max_body_size {{ $body.api | default "2m" }};
       }
 
+      # Computer workspace downloads can exceed the web pod's scratch space.
+      # Forward upload chunks as they arrive and keep the ordinary per-request API limit.
+      location ~ ^/api/computers/[^/]+/workspace(?:/[^/]+/[^/]+)?$ {
+        proxy_pass {{ $server }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $botyard_proto;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $botyard_connection;
+        {{- with $hsts }}
+        {{ . }}
+        {{- end }}
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        client_body_timeout 120s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 1200s;
+        client_max_body_size {{ $body.api | default "2m" }};
+      }
+
       # Library files are large (up to BOTYARD_LIBRARY_MAX_FILE_MIB): uploads and downloads stream
       # through without buffering to nginx temp files, with long timeouts. Only the upload, the
       # content and the download-link routes; other Library calls are ordinary API calls below.

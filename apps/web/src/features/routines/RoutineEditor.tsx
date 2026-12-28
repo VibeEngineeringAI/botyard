@@ -10,7 +10,6 @@ import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { captureSession, isCurrentSession, type SessionTicket } from "../../lib/session.ts";
 import { Button, Dialog, Field, Icon, Input, PageHeader, Pill, SectionLabel, Select, Switch, Textarea, useToast } from "../../ui/index.ts";
-import { ActionHint } from "../settings/ActionHint.tsx";
 import { useUnsavedChanges } from "../settings/useUnsavedChanges.tsx";
 import { useBotMap } from "../computers/hooks.ts";
 import { BackToList } from "./AutomationColumn.tsx";
@@ -236,6 +235,7 @@ export function RoutineEditor({ routine, defaultBotId, defaultTrigger }: { routi
   const changed = routine ? Object.keys(patchFrom(base, draft)).length > 0 : !same(draft, base);
   const dirty = !routine || changed;
   const runHintId = useId();
+  const saveHintId = useId();
   const { leaving, dialog } = useUnsavedChanges(changed, "Your unsaved routine changes will be lost.");
   const set = <K extends keyof RoutineDraft>(k: K, v: RoutineDraft[K]) => setEdits((e) => editField(e, { ...base, ...e }, k, v));
   const err = (k: keyof RoutineDraft) => (showErrors ? errors[k] : undefined);
@@ -341,6 +341,7 @@ export function RoutineEditor({ routine, defaultBotId, defaultTrigger }: { routi
   });
   // Run now runs the saved routine by id. While the form shows something else, or a save is
   // still on its way, it would run a version other than the one on screen.
+  const showSaveHint = !dirty && !save.isPending;
   const runBlocked = !!routine && (save.isPending || !runsAsShown(draft, base));
   const isCurrent = (press: RunPress) => press.routineId === routine?.id && press.routineUpdatedAt === routine.updatedAt;
   const runNow = () => {
@@ -399,7 +400,17 @@ export function RoutineEditor({ routine, defaultBotId, defaultTrigger }: { routi
     <main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-ground">
       <PageHeader
         title={routine ? routine.name : "New routine"}
-        subtitle={bot ? `Runs as ${bot.name}` : "Pick a bot to run it"}
+        subtitle={
+          <>
+            <span>{bot ? `Runs as ${bot.name}` : "Pick a bot to run it"}</span>
+            {showSaveHint && (
+              <>
+                <span aria-hidden="true"> · </span>
+                <span id={saveHintId}>No changes</span>
+              </>
+            )}
+          </>
+        }
         leading={<BackToList to="/routines" label="All routines" />}
         className="flex-wrap"
         actions={
@@ -420,11 +431,10 @@ export function RoutineEditor({ routine, defaultBotId, defaultTrigger }: { routi
                 <span className="max-shell:sr-only">Run now</span>
               </Button>
             )}
-            <ActionHint reason={!dirty && "No changes"}>
-              <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}>
-                {routine ? "Save" : "Create"}
-              </Button>
-            </ActionHint>
+            <Button variant="primary" loading={save.isPending} disabled={!dirty} onClick={submit}
+              aria-describedby={showSaveHint ? saveHintId : undefined}>
+              {routine ? "Save" : "Create"}
+            </Button>
           </>
         }
       />

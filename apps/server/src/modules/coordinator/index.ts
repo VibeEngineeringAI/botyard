@@ -1,3 +1,4 @@
+import { registerWorkspace } from "./workspace.ts";
 import { lookup } from "node:dns/promises";
 import { CoordinatorPolicy, forMemberComputer, keys, mayManage, type Bot, type Computer, type ComputerHandle, type Viewer } from "@botyard/core";
 import type { Context } from "hono";
@@ -79,6 +80,7 @@ export function coordinatorModule(provider?: ComputerProvider, backups?: UpdateB
         if (!value) throw notFound("Computer");
         return value;
       };
+      registerWorkspace(app, ctx, service, computer);
       const shaped = (c: Context, value: Computer) => c.json(forViewer(viewerOf(c), value));
       // Work that ends or copies other people's use of a computer: the bot's creator or an admin only.
       const requireManager = async (c: Context, value: Computer, message: string) => {

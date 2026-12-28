@@ -4,12 +4,13 @@
  */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createMemoryHistory, createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConversationInput, type Bot } from "@botyard/core";
 import { forMemberBot } from "@botyard/core/rules";
 import { fixtureBots, fixtureConversations } from "../../dev/fixtures.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { apiError, mockApi, resetFetch } from "../../test/mockApi.ts";
 import { testMember } from "../../test/viewers.ts";
@@ -77,10 +78,10 @@ describe("checkRecipients", () => {
   });
 });
 
-describe("new group dialog, people by email", () => {
-  function serve() {
+describe("new group dialog", () => {
+  function serve(bots: readonly Bot[] = fixtureBots) {
     return mockApi({
-      "GET /api/bots": () => ({ items: fixtureBots.map((b) => forMemberBot(b) as Bot) }),
+      "GET /api/bots": () => ({ items: bots.map((b) => forMemberBot(b) as Bot) }),
       "GET /api/computers": () => ({ items: [] }),
       "GET /api/users": () => apiError(403, "forbidden", "Only an admin can do this."),
       "POST /api/conversations": (b) => ({ ...fixtureConversations[4]!, ...(b as object), id: "g_new", memberIds: ((b as { memberEmails?: string[] }).memberEmails ?? []).map((_, i) => `u_${i}`) }),
@@ -100,6 +101,7 @@ describe("new group dialog, people by email", () => {
         </ToastProvider>
       </QueryClientProvider>,
     );
+    return client;
   }
 
   async function fill(people: string) {
@@ -112,6 +114,52 @@ describe("new group dialog, people by email", () => {
   }
 
   const createGroup = () => userEvent.click(screen.getByRole("button", { name: "Create group" }));
+
+  it("keeps a short bot list free of search controls", async () => {
+    serve(fixtureBots.slice(0, 2));
+    renderDialog();
+    await screen.findByRole("checkbox", { name: /Atlas/ });
+    expect(screen.queryByRole("searchbox")).toBeNull();
+  });
+
+  it("keeps focus when clearing a search after the bot list shrinks", async () => {
+    serve(Array.from({ length: 6 }, (_, i) => ({ ...fixtureBots[0]!, id: `bot_${i}`, name: `Helper ${i}` })));
+    const client = renderDialog();
+    const search = await screen.findByRole("searchbox");
+    await userEvent.type(search, "Helper");
+    await act(async () => { client.setQueryData(qk.bots.list, { items: fixtureBots.slice(0, 2) }); });
+    await screen.findByText(/No matching bots/);
+    await userEvent.keyboard("{Escape}");
+    expect(document.activeElement).toBe(search);
+    expect(screen.getByRole("checkbox", { name: /Atlas/ })).toBeTruthy();
+  });
+
+  it("keeps selections across name and role searches and reserves Enter for the form outside search", async () => {
+    const api = serve(Array.from({ length: 8 }, (_, i) => ({
+      ...fixtureBots[0]!, id: `b_${i}`, name: `Helper ${i}`, role: i === 7 ? "Plan trips" : "Research",
+    })));
+    renderDialog();
+    const search = await screen.findByRole<HTMLInputElement>("searchbox", { name: "Search bots by name or role" });
+    await userEvent.type(search, "helper 2");
+    await userEvent.click(screen.getByRole("checkbox", { name: /Helper 2/ }));
+    expect(screen.getByText("1 selected")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Clear bot search" }));
+    expect(document.activeElement).toBe(search);
+    await userEvent.keyboard("TRIPS");
+    expect(screen.queryByRole("checkbox", { name: /Helper 2/ })).toBeNull();
+    await userEvent.click(screen.getByRole("checkbox", { name: /Helper 7/ }));
+    expect(screen.getByText("2 selected")).toBeTruthy();
+    await userEvent.type(search, "x{Enter}");
+    expect(screen.getByText(/No matching bots/)).toBeTruthy();
+    expect(api.writes()).toHaveLength(0);
+    await userEvent.keyboard("{Escape}");
+    expect(search.value).toBe("");
+    expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
+    await userEvent.keyboard("trips");
+    await createGroup();
+    await waitFor(() => expect(api.writes()).toHaveLength(1));
+    expect(api.writes()[0]!.body).toMatchObject({ botIds: ["b_2", "b_7"] });
+  });
 
   it("does not create the group without a person typed as sam.example.com", async () => {
     const api = serve();

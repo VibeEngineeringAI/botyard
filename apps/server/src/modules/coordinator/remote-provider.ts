@@ -1,9 +1,10 @@
 // A computer provider whose guests run on separate runner processes reached over HTTP
 // (see runner-server.ts). Runners outlive API restarts, so running guests are reattached.
+import type { TerminalOptions } from "./terminal.ts";
 import { randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
 import { Readable } from "node:stream";
-import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type GuestProcess, type ScreenFrame, type SpawnProcessOptions } from "@botyard/core";
+import { CoordinatorError, type BrowserAction, type BrowserFence, type BrowserInputEvent, type BrowserObservation, type BrowserProfileScope, type ComputerSpec, type ExecOptions, type ExecResult, type GuestProcess, type ScreenFrame } from "@botyard/core";
 import { BrowserDriverError } from "./browser.ts";
 import { injectTraceHeaders } from "../../lib/telemetry.ts";
 import type { PreparedDisk } from "./disk.ts";
@@ -972,13 +973,14 @@ export class RemoteGuest implements Guest {
     }
   }
 
-  async spawn(command: string, args: string[], options: SpawnProcessOptions = {}): Promise<GuestProcess> {
+  async spawn(command: string, args: string[], options: TerminalOptions = {}): Promise<GuestProcess> {
     this.check();
     options.signal?.throwIfAborted();
     const openResp = await this.stdioCall("POST", "open", {
       body: {
         command,
         args,
+        ...(options.terminal && { terminal: options.terminal }),
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         ...(options.env !== undefined ? { env: options.env } : {}),
         ...this.fenceBody,
