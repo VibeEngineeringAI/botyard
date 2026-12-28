@@ -1,6 +1,6 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ViewerProvider } from "../../lib/viewer.tsx";
 import { setApiBaseUrl } from "../../lib/connection.ts";
 import { testAdmin, testMember } from "../../test/viewers.ts";
@@ -10,6 +10,48 @@ import { Composer, findMentions } from "./Composer.tsx";
 import { ATTACHMENT_ACCEPT } from "./attachments.ts";
 
 const [atlas, juno, , wren] = fixtureBots as [(typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0], (typeof fixtureBots)[0]];
+
+describe("Prompt starters", () => {
+  const props = { targetName: "Atlas", mentionable: [], bot: atlas, busy: false, onStop: vi.fn(), onSend: vi.fn() };
+  const starters = () => screen.queryByRole("group", { name: "Prompt starters" });
+
+  it("puts an editable draft under the caret without sending", async () => {
+    const onSend = vi.fn();
+    render(<Composer {...props} showStarters onSend={onSend} />);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+    await userEvent.click(screen.getByRole("button", { name: "Make a plan" }));
+    expect(document.activeElement).toBe(box);
+    expect(box.value).toMatch(/My goal is $/);
+    expect(starters()).toBeNull();
+    await userEvent.keyboard("a garden");
+    expect(box.value).toMatch(/My goal is a garden$/);
+    expect(onSend).not.toHaveBeenCalled();
+    await userEvent.clear(box);
+    expect(starters()).toBeTruthy();
+  });
+
+  it("only offers starters to an idle, writable direct chat that opts in", () => {
+    const view = render(<Composer {...props} />);
+    expect(starters()).toBeNull();
+    for (const state of [{ disabled: true }, { busy: true }, { answering: [atlas] }, { group: true }, { choices: [{ label: "Yes" }, { label: "No" }] }]) {
+      view.rerender(<Composer {...props} showStarters {...state} />);
+      expect(starters()).toBeNull();
+    }
+  });
+
+  it("hides starters during attachment errors and while a file is attached", async () => {
+    render(<Composer {...props} showStarters />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await userEvent.upload(input, new File(["x"], "song.mp3", { type: "audio/mpeg" }), { applyAccept: false });
+    await screen.findByRole("alert");
+    expect(starters()).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(starters()).toBeTruthy();
+    await userEvent.upload(input, new File(["hello"], "notes.txt", { type: "text/plain" }));
+    await screen.findByText("notes.txt");
+    expect(starters()).toBeNull();
+  });
+});
 
 describe("Composer", () => {
   it("sends on Enter, keeps Shift+Enter as a newline, and clears", async () => {
@@ -95,6 +137,7 @@ describe("Composer", () => {
     const onSend = vi.fn();
     render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} onSend={onSend} onStop={vi.fn()} />);
     const box = screen.getByLabelText("Message Launch room");
+    expect(screen.queryByRole("button", { name: "Mention a bot" })).toBeNull();
     await userEvent.type(box, "@");
     expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual(["AtlasResearch", "JunoOps", "WrenRelease notes"]);
     await userEvent.type(box, "w");
@@ -314,6 +357,87 @@ describe("Composer", () => {
     expect(screen.queryByRole("status")).toBeNull();
     await userEvent.type(screen.getByLabelText("Message Launch room"), "@Atlas use the EU numbers");
     expect(screen.getByRole("status").textContent).toBe("Guide Atlas’s current answer.");
+  });
+});
+
+describe("Phone mention button", () => {
+  beforeEach(() => {
+    const match = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      Object.defineProperty(match(query), "matches", { value: query === "(hover: none) and (pointer: coarse)" }),
+    );
+    return () => media.mockRestore();
+  });
+  const props = { targetName: "Atlas", bot: atlas, mentionable: [juno, wren], busy: false, onStop: vi.fn(), onSend: vi.fn() };
+  const button = () => screen.getByRole("button", { name: "Mention a bot" });
+  const input = () => screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+
+  it("keeps long group names in the label and shows a short prompt between the controls", () => {
+    const targetName = "Release planning for the mobile app";
+    render(<Composer {...props} group targetName={targetName} />);
+    expect(screen.getByLabelText<HTMLTextAreaElement>(`Message ${targetName}`).placeholder).toBe("Message group");
+  });
+
+  it("opens and dismisses the picker without editing a draft or leaving a stray @", async () => {
+    render(<Composer {...props} showStarters />);
+    await userEvent.click(button());
+    expect(button().getAttribute("aria-controls")).toBe(screen.getByRole("listbox").id);
+    expect(screen.queryByRole("group", { name: "Prompt starters" })).toBeNull();
+    expect(document.activeElement).toBe(input());
+    expect(input().value).toBe("");
+    await userEvent.click(button());
+    expect(button().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("group", { name: "Prompt starters" })).toBeTruthy();
+    await userEvent.type(input(), "draft");
+    await userEvent.click(button());
+    fireEvent.pointerDown(document.body, { pointerType: "touch" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(input().value).toBe("draft");
+  });
+
+  it("inserts a picked bot at the caret, preserves surrounding words and sends the direct handoff", async () => {
+    const onSend = vi.fn();
+    render(<Composer {...props} onSend={onSend} />);
+    await userEvent.type(input(), "Ask tomorrow");
+    input().setSelectionRange(3, 3);
+    await userEvent.click(button());
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    expect(input().value).toBe("Ask @Juno tomorrow");
+    expect(document.activeElement).toBe(input());
+    expect(input().selectionStart).toBe("Ask @Juno ".length);
+    await userEvent.keyboard("about ");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith({ text: "Ask @Juno about tomorrow", mentions: [juno.id], useComputer: true });
+  });
+
+  it("forgets a pick replaced via the button even when its name is typed again", async () => {
+    const onSend = vi.fn();
+    render(<Composer {...props} onSend={onSend} />);
+    await userEvent.type(input(), "@j");
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    input().select();
+    await userEvent.click(button());
+    await userEvent.click(screen.getByRole("option", { name: /Wren/ }));
+    await userEvent.keyboard("ask @Juno");
+    await userEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledWith({ text: "@Wren ask @Juno", mentions: [wren.id], useComputer: true });
+  });
+
+  it("reopens a dismissed typed mention without duplicating the @", async () => {
+    render(<Composer {...props} />);
+    await userEvent.type(input(), "Ask @j");
+    await userEvent.click(button());
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await userEvent.click(button());
+    await userEvent.click(screen.getByRole("option", { name: /Juno/ }));
+    expect(input().value).toBe("Ask @Juno ");
+  });
+
+  it("respects disabled chats and only appears when another bot is available", () => {
+    const view = render(<Composer {...props} disabled />);
+    expect(button().hasAttribute("disabled")).toBe(true);
+    view.rerender(<Composer {...props} mentionable={[]} />);
+    expect(screen.queryByRole("button", { name: "Mention a bot" })).toBeNull();
   });
 });
 
@@ -571,6 +695,7 @@ describe("conversation drafts and input devices", () => {
       onSend.mockClear();
       open("first");
       expect(document.activeElement === box()).toBe(fine);
+      expect(box().getAttribute("enterkeyhint")).toBe(fine ? "send" : "enter");
       await userEvent.type(box(), "one{Enter}");
       if (fine) {
         expect(onSend).toHaveBeenCalledOnce();
@@ -580,6 +705,168 @@ describe("conversation drafts and input devices", () => {
         await userEvent.click(screen.getByRole("button", { name: "Send" }));
         expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "one\ntwo" }));
       }
+    } finally {
+      media.mockRestore();
+    }
+  });
+
+  it("sends on Cmd/Ctrl+Enter even on touch devices, and does not send on Alt+Enter", async () => {
+    const touch = "(hover: none) and (pointer: coarse)";
+    const matchMedia = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      Object.defineProperty(matchMedia(query), "matches", { value: query === touch }),
+    );
+    try {
+      onSend.mockClear();
+      open("first");
+      await userEvent.type(box(), "hello");
+      fireEvent.keyDown(box(), { key: "Enter", altKey: true });
+      expect(onSend).not.toHaveBeenCalled();
+      fireEvent.keyDown(box(), { key: "Enter", metaKey: true });
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ text: "hello" }));
+      await userEvent.type(box(), "again");
+      fireEvent.keyDown(box(), { key: "Enter", ctrlKey: true });
+      expect(onSend).toHaveBeenCalledTimes(2);
+      expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ text: "again" }));
+    } finally {
+      media.mockRestore();
+    }
+  });
+
+  it("navigates mentions with Home/End, resets selection on query change, ignores Shift+Tab, and closes on blur", async () => {
+    render(<Composer targetName="Launch room" group mentionable={[atlas, juno, wren]} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Message Launch room");
+    await userEvent.type(input, "@");
+    const selectedName = () => screen.getAllByRole("option").find((o) => o.getAttribute("aria-selected") === "true")?.textContent;
+    expect(selectedName()).toBe("AtlasResearch");
+    expect(fireEvent.keyDown(input, { key: "End", shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "ArrowDown", ctrlKey: true })).toBe(true);
+    expect(selectedName()).toBe("AtlasResearch");
+    await userEvent.keyboard("{End}");
+    expect(selectedName()).toBe("WrenRelease notes");
+    await userEvent.keyboard("{Home}");
+    expect(selectedName()).toBe("AtlasResearch");
+    await userEvent.keyboard("{ArrowDown}");
+    expect(selectedName()).toBe("JunoOps");
+    // Changing the query resets the highlight back to the top match.
+    await userEvent.type(input, "w");
+    expect(selectedName()).toBe("WrenRelease notes");
+    await userEvent.keyboard("{Backspace}");
+    expect(selectedName()).toBe("AtlasResearch");
+    // Shift+Tab must not trap focus by picking an option.
+    expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(true);
+    expect(input.value).toBe("@");
+    // Blurring away from the composer closes the mention listbox.
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("keeps a tapped mention available across a touch blur, but closes on an outside tap", async () => {
+    render(<Composer targetName="Launch room" group mentionable={[atlas, juno]} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Message Launch room");
+    await userEvent.type(input, "@");
+    const option = screen.getByRole("option", { name: /Juno/ });
+    fireEvent.pointerDown(option, { pointerType: "touch" });
+    fireEvent.blur(input, { relatedTarget: null });
+    fireEvent.click(option);
+    expect(input.value).toBe("@Juno ");
+    await userEvent.type(input, "@");
+    expect(screen.getByRole("listbox")).toBeTruthy();
+    fireEvent.pointerDown(document.body);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await userEvent.keyboard("{Backspace}@");
+    expect(screen.getByRole("listbox")).toBeTruthy();
+  });
+
+  it("focuses the textarea when clicking empty space inside the composer box", async () => {
+    const { container } = render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+    const modelText = screen.getByText("anthropic/claude-sonnet-5.5");
+    await userEvent.click(modelText);
+    expect(document.activeElement).toBe(input);
+    expect(container.querySelector("form")).toBeTruthy();
+  });
+
+  it("keeps drag highlight across child boundaries and attaches dropped files", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+    const boxEl = input.closest("div")!;
+    const file = new File(["hello"], "drop.txt", { type: "text/plain" });
+    const dt = { types: ["Files"], files: [file], dropEffect: "" };
+    fireEvent.dragEnter(boxEl, { dataTransfer: dt });
+    expect(screen.getByText("Drop files to attach")).toBeTruthy();
+    // Moving onto a child fires dragenter on the child before dragleave on the parent.
+    fireEvent.dragEnter(input, { dataTransfer: dt });
+    fireEvent.dragLeave(boxEl, { dataTransfer: dt });
+    expect(screen.getByText("Drop files to attach")).toBeTruthy();
+    // Leaving the composer clears the highlight.
+    fireEvent.dragLeave(input, { dataTransfer: dt });
+    expect(screen.queryByText("Drop files to attach")).toBeNull();
+    // Dropping attaches the file and hides the overlay.
+    fireEvent.dragOver(boxEl, { dataTransfer: dt });
+    expect(screen.getByText("Drop files to attach")).toBeTruthy();
+    fireEvent.drop(boxEl, { dataTransfer: dt });
+    expect(screen.queryByText("Drop files to attach")).toBeNull();
+    expect(await screen.findByText("drop.txt")).toBeTruthy();
+  });
+
+  it("dismisses attachment errors via the close button or Escape and clears length errors on edit", async () => {
+    render(<Composer targetName="Atlas" mentionable={[]} bot={atlas} busy={false} onSend={vi.fn()} onStop={vi.fn()} />);
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    await userEvent.upload(fileInput, new File(["x"], "song.mp3", { type: "audio/mpeg" }), { applyAccept: false });
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(document.activeElement).toBe(screen.getByLabelText("Message Atlas"));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Escape also clears an error when the mention list is closed.
+    await userEvent.upload(fileInput, new File(["x"], "song.mp3", { type: "audio/mpeg" }), { applyAccept: false });
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    await userEvent.click(screen.getByLabelText("Message Atlas"));
+    await userEvent.keyboard("{Escape}");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Over-limit error displays the quiet KB counter and clears when the user edits the message.
+    await userEvent.upload(fileInput, new File(["a".repeat(110_000)], "a.txt", { type: "text/plain" }), { applyAccept: false });
+    await screen.findByText("a.txt");
+    const input = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+    await userEvent.click(input);
+    await userEvent.paste("界".repeat(20_000));
+    expect(screen.getByTitle("Message size limit").textContent).toMatch(/^\d+ \/ 195 KB$/);
+    await userEvent.keyboard("{Enter}");
+    expect(screen.getByRole("alert").textContent).toBe("This message is too long to send with these attachments. Shorten it or remove one.");
+    await userEvent.keyboard("{Backspace}");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("adapts choice match copy and avoids focusing textarea on attachment removal for touch devices", async () => {
+    const touch = "(hover: none) and (pointer: coarse)";
+    const matchMedia = window.matchMedia.bind(window);
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) =>
+      Object.defineProperty(matchMedia(query), "matches", { value: query === touch }),
+    );
+    try {
+      render(
+        <Composer
+          targetName="Atlas"
+          mentionable={[]}
+          bot={atlas}
+          busy={false}
+          onSend={vi.fn()}
+          onStop={vi.fn()}
+          choices={[{ label: "Morning digest" }, { label: "Weekly summary" }]}
+        />,
+      );
+      const input = screen.getByLabelText<HTMLTextAreaElement>("Message Atlas");
+      await userEvent.type(input, "a");
+      expect(screen.getByText(/Tap Send for/)).toBeTruthy();
+      await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(["hi"], "a.txt", { type: "text/plain" }), { applyAccept: false });
+      const removeBtn = await screen.findByRole("button", { name: "Remove a.txt" });
+      await userEvent.click(removeBtn);
+      expect(document.activeElement).not.toBe(input);
     } finally {
       media.mockRestore();
     }

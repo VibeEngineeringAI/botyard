@@ -1,3 +1,4 @@
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, Navigate, useLocation, useNavigate, useParams } from "@tanstack/react-router";
 import { Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
@@ -8,7 +9,7 @@ import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, ErrorState, Icon, Input, ListSkeleton, PageHeader, Pill, Skeleton, StatusPill, Switch, useToast } from "../../ui/index.ts";
+import { Button, ErrorState, Icon, Input, ListSkeleton, PageHeader, Pill, Skeleton, StatusPill, Switch, useToast } from "../../ui/index.ts";
 import { BotWebhooks } from "./BotWebhooks.tsx";
 import { useDevicePush } from "../account/devicePush.ts";
 import { lazyPage } from "../../app/routeLoading.ts";
@@ -321,7 +322,7 @@ function IdentityCard({
       aria-label={bot.name}
       className="flex flex-wrap items-center gap-4 rounded-panel border border-line bg-surface p-4 shell:p-5"
     >
-      <BotAvatar color={bot.color} glyph={bot.glyph} size="xl" />
+      <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={80} mood={bot.archived ? "idle" : "hello"} />
 
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         {canManage && renaming ? (

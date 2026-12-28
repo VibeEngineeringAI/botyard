@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import type { FileUIPart } from "ai";
 import { matchChoice, type ChoiceOption } from "./choices.tsx";
@@ -10,7 +10,8 @@ import { getApiBaseUrl } from "../../lib/connection.ts";
 import { useViewer } from "../../lib/viewer.tsx";
 import { cn } from "../../lib/cn.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
-import { BotAvatar, Icon, Spinner, Switch } from "../../ui/index.ts";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
+import { Icon, Spinner, Switch } from "../../ui/index.ts";
 
 export interface ComposerSend {
   text: string;
@@ -24,6 +25,8 @@ export interface ComposerSend {
 
 export interface ComposerProps {
   conversationId?: string;
+  /** Offer editable prompts in an empty, writable direct chat. */
+  showStarters?: boolean;
   /** "Atlas" or "Launch room". */
   targetName: string;
   /**
@@ -98,9 +101,15 @@ const MENTION_TAIL = /@[\p{L}\p{M}\p{N}_-]*$/u;
 /** Compares typed text with bot names whatever form the accents arrived in. */
 const fold = (s: string) => s.normalize("NFC").toLowerCase();
 
+/** Matches touch-only devices where the software keyboard has no Shift+Enter. */
+const TOUCH_KEYBOARD_QUERY = "(hover: none) and (pointer: coarse)";
+/** Quietly show remaining size budget once a draft reaches 85% of the server limit. */
+const NEAR_LIMIT_BYTES = Math.floor(MESSAGE_LIMIT_BYTES * 0.85);
+const MESSAGE_LIMIT_KB = Math.floor(MESSAGE_LIMIT_BYTES / 1024);
+
 /** Round icon buttons in the composer's toolbar. Their own class list, so nothing fights over the radius. */
 const roundButton =
-  "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target disabled:cursor-not-allowed disabled:opacity-40";
+  "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-[background-color,border-color,color,opacity,transform] duration-150 touch-target motion-safe:active:scale-[0.96] disabled:cursor-not-allowed disabled:active:scale-100";
 
 /** Memoized: the thread re-renders on every streamed chunk, and the composer has nothing to redraw then. */
 export const Composer = memo(function Composer(props: ComposerProps) {
@@ -179,7 +188,13 @@ function useDraftSaver(draftKey: string | undefined, text: string) {
 /** Browsers that size a textarea to its text in CSS (`field-sizing: content`) need no measuring on each keystroke. */
 const cssAutoGrow = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
 
-function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = false, bot, mayManageBot, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
+const STARTERS = [
+  { label: "Make a plan", draft: "Break this goal into three steps and tell me what to do first. My goal is " },
+  { label: "Draft a reply", draft: "Help me write a short, friendly reply to this message.\n\n" },
+  { label: "Brainstorm", draft: "Suggest five different ideas and explain the trade-offs. I’m working on " },
+];
+
+function ComposerForm({ draftKey, showStarters, targetName, mentionable, knownBots, group = false, bot, mayManageBot, busy, answering, onSend, onStop, disabled, choices, onChoiceMatch, voiceControl }: ComposerProps & { draftKey?: string }) {
   const [text, setText] = useState(() => {
     try {
       return (draftKey && sessionStorage.getItem(draftKey)) || "";
@@ -191,14 +206,21 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   const [afterAnswer, setAfterAnswer] = useState(false);
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
-  const [dismissed, setDismissed] = useState<string | null>(null);
+  // The phone's @ button opens the list without writing anything into the draft.
+  const [picker, setPicker] = useState<"typing" | "all" | "closed">("typing");
   /** Bots chosen from the @ list since the last send (direct chats send only these). */
   const [picked, setPicked] = useState<string[]>([]);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [reading, setReading] = useState(0);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const listboxRef = useRef<HTMLUListElement>(null);
+  const mentionButton = useRef<HTMLButtonElement>(null);
+  // The @ hint and desktop toolbar metadata do not fit on one line on a phone.
+  const roomy = useMediaQuery(BREAKPOINTS.shell);
+  const isTouch = useMediaQuery(TOUCH_KEYBOARD_QUERY) && typeof matchMedia === "function";
   useEffect(() => {
     if (window.matchMedia?.("(pointer: fine)").matches) ref.current?.focus({ preventScroll: true });
   }, []);
@@ -213,39 +235,77 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
   const listId = useId();
   const errorId = useId();
 
-  // Grow with content up to ~8 lines (200px). CSS does it where `field-sizing` is supported.
+  // Grow with content up to ~9 lines on desktop (220px) or ~5 lines on phones (144px) so the
+  // thread stays readable above the virtual keyboard. CSS does it where `field-sizing` is supported.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || cssAutoGrow) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [text]);
+    el.style.height = `${Math.min(el.scrollHeight, roomy ? 220 : 144)}px`;
+  }, [text, roomy]);
 
   const query = useMemo(() => {
-    if (!mentionable.length) return null;
+    if (!mentionable.length || disabled || picker === "closed") return null;
+    if (picker === "all") return "";
     const m = MENTION_QUERY.exec(text.slice(0, caret));
     return m ? fold(m[2]!) : null;
-  }, [text, caret, mentionable.length]);
+  }, [text, caret, mentionable.length, disabled, picker]);
   const options = useMemo(
-    () => (query === null || dismissed === text ? [] : mentionable.filter((b) => fold(b.name).startsWith(query))),
-    [query, mentionable, dismissed, text],
+    () => (query === null ? [] : mentionable.filter((b) => fold(b.name).startsWith(query))),
+    [query, mentionable],
   );
   const open = options.length > 0;
+  useEffect(() => {
+    if (!open) return;
+    // A touch selection can blur the textarea with no relatedTarget before the option receives its click.
+    const dismissOutside = (event: Event) => {
+      if (!(event.target instanceof Node) || event.target === ref.current || listboxRef.current?.contains(event.target)) return;
+      if (!mentionButton.current?.contains(event.target)) setPicker("closed");
+    };
+    document.addEventListener("pointerdown", dismissOutside, true);
+    document.addEventListener("focusin", dismissOutside, true);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside, true);
+      document.removeEventListener("focusin", dismissOutside, true);
+    };
+  }, [open]);
+  // Reset the highlighted mention to the top match whenever the typed query changes.
+  const [prevQuery, setPrevQuery] = useState(query);
+  if (prevQuery !== query) {
+    setPrevQuery(query);
+    if (active !== 0) setActive(0);
+  }
   const activeIndex = Math.min(active, Math.max(0, options.length - 1));
 
+  // Keep the keyboard-selected mention visible in long bot lists.
+  useEffect(() => {
+    if (!open) return;
+    const option = options[activeIndex];
+    if (!option) return;
+    document.getElementById(`${listId}-${option.id}`)?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeIndex, options, listId]);
+
   const pick = (b: Bot) => {
-    setPicked((p) => (p.includes(b.id) ? p : [...p, b.id]));
     // Spliced rather than String.replace, so a name holding "$&" or "$1" goes in as written.
-    const head = text.slice(0, caret);
-    const before = head.slice(0, MENTION_TAIL.exec(head)?.index ?? head.length) + `@${b.name} `;
-    const next = before + text.slice(caret);
+    const selection = picker === "all" ? ref.current : null;
+    const head = text.slice(0, selection?.selectionStart ?? caret);
+    const tail = text.slice(selection?.selectionEnd ?? caret);
+    const prefix = selection && !MENTION_QUERY.test(head)
+      ? head + (/\S$/.test(head) ? " " : "")
+      : head.slice(0, MENTION_TAIL.exec(head)?.index ?? head.length);
+    const before = prefix + `@${b.name} `;
+    const next = before + (selection ? tail.replace(/^ /, "") : tail);
+    // Replacing selected text can remove a previous pick, just like typing over it.
+    const retained = selection && picked.length ? findMentions(next, knownBots ?? mentionable) : null;
+    setPicked((ids) => [...ids.filter((id) => id !== b.id && (!retained || retained.includes(id))), b.id]);
+    setPicker("typing");
     setText(next);
     setActive(0);
     // Set now so the list closes on this render whatever activated the pick.
     setCaret(before.length);
     pendingCaret.current = before.length;
   };
-  // Put the caret after the picked name before the browser paints the new text. Waiting a frame
+  // Put the caret after the inserted text before the browser paints it. Waiting a frame
   // would leave the caret at the end, where anything typed in between would land.
   const pendingCaret = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -253,7 +313,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     const el = ref.current;
     if (at === null || !el) return;
     pendingCaret.current = null;
-    el.focus();
+    el.focus({ preventScroll: true });
     el.setSelectionRange(at, at);
   });
 
@@ -283,7 +343,8 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     setAttachError(null);
     attachmentsRef.current = attachmentsRef.current.filter((a) => a.id !== id);
     setAttachments(attachmentsRef.current);
-    ref.current?.focus();
+    // Avoid popping the on-screen keyboard on touch devices when removing an attachment.
+    if (!isTouch) ref.current?.focus({ preventScroll: true });
   };
 
   const hasComputer = !!bot?.computer.enabled;
@@ -320,6 +381,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
       ...(steering && (afterAnswer || pickedNow.length) ? { whenBusy: "queue" as const } : {}),
       ...(attachments.length ? { files: attachments.map((a) => a.part) } : {}),
     });
+    setPicker("typing");
     setText("");
     // The sent text is no longer a draft, even if the page closes before the next render.
     forgetDraft();
@@ -336,25 +398,41 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     // Safari sends the confirming Enter after compositionend, flagged only by keyCode 229.
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (open) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+      if (plain && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
         e.preventDefault();
         const d = e.key === "ArrowDown" ? 1 : -1;
         setActive((activeIndex + d + options.length) % options.length);
         return;
       }
-      if (e.key === "Enter" || e.key === "Tab") {
+      if (plain && (e.key === "Home" || e.key === "End")) {
+        e.preventDefault();
+        setActive(e.key === "Home" ? 0 : options.length - 1);
+        return;
+      }
+      if (plain && (e.key === "Enter" || e.key === "Tab")) {
         e.preventDefault();
         pick(options[activeIndex]!);
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        setDismissed(text);
+        setPicker("closed");
         return;
       }
+    } else if (e.key === "Escape" && attachError) {
+      e.preventDefault();
+      setAttachError(null);
+      return;
+    }
+    // Cmd/Ctrl+Enter sends everywhere (including tablets with a hardware keyboard).
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.altKey) {
+      e.preventDefault();
+      submit();
+      return;
     }
     // On-screen keyboards have no Shift+Enter, so on touch screens Enter is a new line and the Send button sends.
-    if (e.key === "Enter" && !e.shiftKey && !window.matchMedia?.("(hover: none) and (pointer: coarse)").matches) {
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !isTouch) {
       e.preventDefault();
       submit();
     }
@@ -368,31 +446,72 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     addFiles(files);
   };
   const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes("Files");
+  const onDragEnter = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e) || disabled) return;
+    e.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  };
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!hasFiles(e) || disabled) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "copy";
-    setDragging(true);
+    if (!dragging) setDragging(true);
+  };
+  const onDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    // Count nested enter/leave pairs so moving across child elements never drops the highlight.
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
   };
   const onDrop = (e: DragEvent<HTMLDivElement>) => {
+    dragDepth.current = 0;
     setDragging(false);
     if (!hasFiles(e) || disabled) return;
     e.preventDefault();
     addFiles([...e.dataTransfer.files]);
   };
+  const onBoxClick = (e: MouseEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input, textarea, [role='switch'], [role='listbox']")) return;
+    ref.current?.focus({ preventScroll: true });
+  };
 
   const model = botModel(bot);
-  // The @ hint does not fit on one line on a phone.
-  const roomy = useMediaQuery(BREAKPOINTS.shell);
   const steeringBot = group ? answering?.find((b) => b.id === mentionsNow[0]) : answering?.[0];
   const showHint = steeringBot && !afterAnswer && !pickedNow.length && (!group || steersInGroup(mentionsNow, answering ?? []));
-  const placeholder = attachments.length
-    ? "Add a message, or send as is"
-    : mentionable.length && roomy
-      ? group
-        ? `Message ${targetName} — type @ to mention a bot`
-        : `Message ${targetName} — type @ to bring in another bot`
-      : `Message ${targetName}`;
+  let placeholder = `Message ${targetName}`;
+  if (attachments.length) {
+    placeholder = roomy ? "Add a message, or send as is" : "Add a message";
+  } else if (!roomy) {
+    // Keep the full name in the accessible label even when it won't fit between controls.
+    if (group) placeholder = "Message group";
+    else if (targetName.length > 8) placeholder = "Message";
+  } else if (mentionable.length) {
+    placeholder += group ? " — type @ to mention a bot" : " — type @ to bring in another bot";
+  }
+  const bytes = useMemo(
+    () => (attachments.length > 0 || text.length > 10_000 ? messageBytes(text.trim(), attachments.map((a) => a.part)) : 0),
+    [text, attachments],
+  );
+  const showCapacity = bytes >= NEAR_LIMIT_BYTES;
+  const overLimit = bytes > MESSAGE_LIMIT_BYTES;
+  const usedKb = overLimit
+    ? Math.max(MESSAGE_LIMIT_KB + 1, Math.ceil(bytes / 1024))
+    : Math.min(MESSAGE_LIMIT_KB, Math.round(bytes / 1024));
+  const isDragging = dragging && !disabled;
+  const offerStarters = showStarters && bot && !group && !busy && !answering?.length && !disabled && !choices?.length
+    && !open && !text && !attachments.length && !reading && !attachError && !isDragging;
+  const groupNames = group && mentionable.length > 0 ? mentionable.map((b) => b.name).join(", ") : "";
+  const capacity = showCapacity && (
+    <span
+      title="Message size limit"
+      className={cn("ml-auto px-1 font-mono text-[11px] tabular-nums", overLimit ? "font-medium text-danger" : "text-subtle")}
+    >
+      {usedKb} / {MESSAGE_LIMIT_KB} KB
+    </span>
+  );
 
   return (
     <form
@@ -404,10 +523,13 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
     >
       {open && (
         <ul
+          ref={listboxRef}
           id={listId}
           role="listbox"
           aria-label="Mention a bot"
-          className="absolute bottom-full left-3 z-20 mb-1 flex max-h-60 w-64 flex-col overflow-y-auto rounded-[14px] border border-line bg-surface p-1 shadow-lg"
+          // The form is the containing block. Leave room above it even with the keyboard open.
+          style={{ maxHeight: "clamp(3.5rem, calc(var(--app-height, 100dvh) - 100% - 1rem - env(safe-area-inset-top)), 15rem)" }}
+          className="absolute bottom-full left-2 z-20 mb-1.5 flex w-72 flex-col gap-0.5 overflow-y-auto overscroll-contain rounded-[14px] border border-line bg-surface p-1 shadow-[0_4px_12px_color-mix(in_srgb,var(--scrim)_20%,transparent),0_12px_28px_-8px_color-mix(in_srgb,var(--scrim)_32%,transparent)] max-shell:left-2.5 max-shell:right-2.5 max-shell:w-auto"
         >
           {options.map((b, i) => (
             <li
@@ -420,22 +542,45 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => pick(b)}
               onMouseEnter={() => setActive(i)}
-              className={cn("flex cursor-pointer items-center gap-2.5 rounded-[10px] px-2 py-1.5 touch-target", i === activeIndex && "bg-sunken")}
+              className={cn(
+                "flex shrink-0 cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 py-1.5 text-[13.5px] text-ink transition-colors touch-target",
+                i === activeIndex ? "bg-sunken" : "hover:bg-sunken/60",
+              )}
             >
-              <BotAvatar color={b.color} glyph={b.glyph} size="sm" />
+              <BotBuddy name={b.name} color={b.color} glyph={b.glyph} size={30} />
               <span className="flex min-w-0 flex-col">
-                <span className="font-medium">{b.name}</span>
-                {b.role && <span className="truncate text-[12px] text-subtle">{b.role}</span>}
+                <span className="truncate font-medium leading-[1.3]">{b.name}</span>
+                {b.role && <span className="truncate text-[12px] leading-[1.3] text-subtle">{b.role}</span>}
               </span>
             </li>
           ))}
         </ul>
       )}
+      {offerStarters && (
+        <div role="group" aria-label="Prompt starters" className="flex gap-1.5 max-shell:justify-center-safe max-shell:overflow-x-auto max-shell:overscroll-x-contain max-shell:p-1 shell:flex-wrap shell:justify-center">
+          {STARTERS.map(({ label, draft }) => (
+            <button
+              key={label}
+              type="button"
+              className="touch-target shrink-0 cursor-pointer rounded-full border border-line bg-surface px-3 py-1.5 text-[13px] font-medium text-subtle hover:border-accent hover:text-accent max-[360px]:px-2"
+              onClick={() => {
+                setPicker("typing");
+                setText(draft);
+                setCaret(draft.length);
+                pendingCaret.current = draft.length;
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
       {choices?.length ? (
-        <p aria-live="polite" className="m-0 truncate px-3 text-[12px] text-subtle">
+        <p aria-live="polite" className="m-0 truncate px-3.5 text-[12px] leading-[1.35] text-subtle">
           {matched !== null ? (
             <>
-              Enter sends <strong className="font-semibold text-ink">{choices[matched]!.label}</strong>
+              {isTouch ? "Tap Send for " : "Enter sends "}
+              <strong className="font-semibold text-ink">{choices[matched]!.label}</strong>
             </>
           ) : (
             `Type ${choices.length === 2 ? "A or B" : `A to ${"ABCDE"[choices.length - 1]}`} to pick an answer, or write your own.`
@@ -443,22 +588,39 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
         </p>
       ) : null}
       {showHint && (
-        <p role="status" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-subtle">
-          <Icon.Send size={12} className="mt-0.5 shrink-0" />
-          <span>Guide {steeringBot.name}’s current answer.</span>
+        <p role="status" className="m-0 flex items-center gap-1.5 px-3.5 text-[12px] leading-4 text-subtle">
+          <Icon.Send size={12} className="shrink-0" />
+          <span className="truncate">Guide {steeringBot.name}’s current answer.</span>
         </p>
       )}
       <div
+        onClick={onBoxClick}
+        onDragEnter={onDragEnter}
         onDragOver={onDragOver}
-        onDragLeave={() => setDragging(false)}
+        onDragLeave={onDragLeave}
         onDrop={onDrop}
         className={cn(
-          "flex flex-col rounded-[22px] border bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04),0_4px_16px_-8px_rgb(0_0_0/0.12)] transition-colors focus-within:border-[color-mix(in_srgb,var(--accent)_45%,var(--line))]",
-          dragging ? "border-accent border-dashed" : "border-line",
+          "relative flex rounded-[22px] border bg-surface shadow-[0_1px_2px_color-mix(in_srgb,var(--scrim)_12%,transparent),0_6px_18px_-10px_color-mix(in_srgb,var(--scrim)_24%,transparent)] transition-[border-color,box-shadow,background-color] duration-150 max-shell:flex-wrap max-shell:items-end max-shell:gap-0.5 max-shell:rounded-[26px] max-shell:p-1 shell:flex-col",
+          disabled
+            ? "border-line bg-sunken/70 opacity-75"
+            : isDragging
+              ? "border-dashed border-accent bg-[color-mix(in_srgb,var(--accent)_5%,var(--surface))] shadow-[0_0_0_3px_color-mix(in_srgb,var(--accent)_16%,transparent)]"
+              : "border-line hover:border-[color-mix(in_srgb,var(--ink)_18%,var(--line))] focus-within:border-[color-mix(in_srgb,var(--accent)_55%,var(--line))] focus-within:shadow-[0_0_0_3px_color-mix(in_srgb,var(--accent)_14%,transparent),0_4px_14px_-8px_color-mix(in_srgb,var(--scrim)_22%,transparent)]",
         )}
       >
+        {isDragging && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[21px] bg-[color-mix(in_srgb,var(--surface)_84%,transparent)] backdrop-blur-[1px]"
+          >
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/40 bg-surface px-3 py-1 text-[12.5px] font-medium text-accent shadow-xs">
+              <Icon.Plus size={14} />
+              Drop files to attach
+            </span>
+          </div>
+        )}
         {(attachments.length > 0 || reading > 0) && (
-          <ul aria-label="Attachments" className="m-0 flex list-none gap-2 overflow-x-auto px-3 pt-3 shell:flex-wrap">
+          <ul aria-label="Attachments" aria-live="polite" className="m-0 flex list-none gap-2 overflow-x-auto overscroll-x-contain px-3 pb-0.5 pt-3 max-shell:basis-full max-shell:px-1 max-shell:pt-1 shell:flex-wrap">
             {attachments.map((a) => (
               <AttachmentChip key={a.id} attachment={a} onRemove={() => removeAttachment(a.id)} />
             ))}
@@ -479,6 +641,7 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           value={text}
           disabled={disabled}
           placeholder={placeholder}
+          enterKeyHint={isTouch ? "enter" : "send"}
           role={mentionable.length ? "combobox" : undefined}
           aria-expanded={mentionable.length ? open : undefined}
           aria-controls={open ? listId : undefined}
@@ -487,8 +650,10 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
           aria-describedby={attachError ? errorId : undefined}
           onChange={(e) => {
             const next = e.target.value;
+            setPicker("typing");
             setText(next);
             setCaret(e.target.selectionStart);
+            if (attachError?.startsWith("This message is too long")) setAttachError(null);
             // A pick lasts only while its @Name does: retyping the name later (in a quote, say) is not a pick.
             if (picked.length) {
               const still = findMentions(next, knownBots ?? mentionable);
@@ -496,20 +661,31 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
             }
           }}
           onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+          onBlur={(e) => {
+            if (!open || !e.relatedTarget) return;
+            if (e.relatedTarget === mentionButton.current || (e.relatedTarget instanceof Node && listboxRef.current?.contains(e.relatedTarget))) return;
+            setPicker("closed");
+          }}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
-          className="block max-h-[200px] min-h-[52px] w-full resize-none border-0 [field-sizing:content] bg-transparent px-4 pb-1 pt-3.5 leading-[1.45] outline-none placeholder:text-subtle max-shell:min-h-11 max-shell:pt-3 max-shell:text-[16px]"
+          className="block max-h-[min(220px,calc(var(--app-height,100dvh)*0.36))] min-h-[48px] w-full resize-none overflow-y-auto overscroll-contain border-0 [field-sizing:content] bg-transparent px-4 pb-1 pt-3.5 text-[14px] leading-[1.45] text-ink outline-none placeholder:text-subtle disabled:cursor-not-allowed max-shell:order-2 max-shell:min-w-0 max-shell:flex-1 max-shell:max-h-[min(144px,calc(var(--app-height,100dvh)*0.28),calc(var(--app-height,100dvh)-16rem))] max-shell:min-h-11 max-shell:px-0.5 max-shell:py-2.5 max-shell:text-[16px] max-shell:leading-6 max-shell:placeholder:truncate"
         />
-        <div className="flex min-w-0 items-center gap-1.5 px-2 pb-2 pt-1">
+        {!roomy && ((steering && bot) || showCapacity) && (
+          <div className="flex basis-full flex-wrap items-center px-1 pt-1">
+            {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" className="whitespace-nowrap" />}
+            {capacity}
+          </div>
+        )}
+        <div className="contents min-w-0 items-center gap-1.5 px-2 pb-2 pt-1 shell:flex">
           <button
             type="button"
             aria-label="Attach files"
             title="Attach images, PDFs or text files"
             disabled={disabled}
             onClick={() => fileInput.current?.click()}
-            className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink")}
+            className={cn(roundButton, "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink disabled:opacity-40 max-shell:order-1")}
           >
-            <Icon.Plus size={18} />
+            <Icon.Plus size={roomy ? 18 : 22} />
           </button>
           <input
             ref={fileInput}
@@ -526,34 +702,105 @@ function ComposerForm({ draftKey, targetName, mentionable, knownBots, group = fa
               addFiles(files);
             }}
           />
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+          <div className="hidden min-w-0 flex-1 flex-wrap items-center gap-1.5 shell:flex">
             {roomy && model && bot && (mayManageBot ? (
-              <Link to="/chats/bots/$botId/advanced" params={{ botId: bot.id }} title={`${bot.name}’s model, in its advanced settings`}
-                className="inline-flex h-[30px] min-w-0 max-w-[260px] items-center rounded-full border border-line px-2.5 font-mono text-[12px] font-medium text-subtle hover:bg-sunken">
+              <Link
+                to="/chats/bots/$botId/advanced"
+                params={{ botId: bot.id }}
+                title={`${bot.name}’s model, in its advanced settings`}
+                className="inline-flex h-[30px] min-w-0 max-w-[260px] items-center rounded-full border border-line/80 bg-transparent px-2.5 font-mono text-[12px] font-medium text-subtle transition-colors hover:border-line hover:bg-sunken hover:text-ink hover:no-underline"
+              >
                 <span className="truncate">{model}</span>
               </Link>
-            ) : <span className="truncate font-mono text-[12px] text-subtle">{model}</span>)}
-            {steering && bot && <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" />}
-            {group && mentionable.length > 0 && <span className="truncate text-[12px] text-subtle max-shell:hidden">Replies from: {mentionable.map((b) => b.name).join(", ")}</span>}
+            ) : (
+              <span title={model} className="truncate px-1.5 font-mono text-[12px] text-subtle">
+                {model}
+              </span>
+            ))}
+            {roomy && steering && bot && (
+              <Switch pill checked={afterAnswer} onChange={setAfterAnswer} label="After this answer" className="whitespace-nowrap" />
+            )}
+            {groupNames && (
+              <span title={`Replies from: ${groupNames}`} className="truncate px-1 text-[12px] text-subtle max-shell:hidden">
+                Replies from: {groupNames}
+              </span>
+            )}
           </div>
-          {voiceControl}
-          {busy && (
-            <button type="button" aria-label="Stop" title="Stop" onClick={onStop} className={cn(roundButton, "border-line bg-surface text-ink hover:bg-sunken")}>
-              <Icon.Stop size={16} />
-            </button>
-          )}
-          {(steering || !busy) && (
-            <button type="submit" aria-label="Send" title="Send" disabled={!canSend} className={cn(roundButton, "border-accent bg-accent text-on-accent hover:opacity-90")}>
-              <Icon.Send size={17} className="-rotate-90" />
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5 max-shell:order-3 max-shell:gap-0.5">
+            <span className="sr-only" aria-live="polite">{overLimit ? "Message is too long. Shorten it before sending." : ""}</span>
+            {roomy && capacity}
+            {!roomy && mentionable.length > 0 && (
+              <button
+                ref={mentionButton}
+                type="button"
+                aria-label="Mention a bot"
+                aria-haspopup="listbox"
+                aria-expanded={open}
+                aria-controls={open ? listId : undefined}
+                disabled={disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setPicker(open ? "closed" : "all");
+                  ref.current?.focus({ preventScroll: true });
+                }}
+                className={cn(roundButton, "border-transparent text-[20px] font-medium disabled:opacity-40", open ? "bg-sunken text-accent" : "text-subtle hover:bg-sunken hover:text-ink")}
+              >
+                @
+              </button>
+            )}
+            {voiceControl}
+            {busy && (
+              <button
+                type="button"
+                aria-label="Stop"
+                title="Stop"
+                onClick={onStop}
+                className={cn(
+                  roundButton,
+                  "border-line bg-surface text-ink hover:border-[color-mix(in_srgb,var(--ink)_20%,var(--line))] hover:bg-sunken",
+                )}
+              >
+                <Icon.Stop size={16} />
+              </button>
+            )}
+            {(steering || !busy) && (
+              <button
+                type="submit"
+                aria-label="Send"
+                title={isTouch ? "Send" : "Send (Enter)"}
+                disabled={!canSend}
+                className={cn(
+                  roundButton,
+                  canSend
+                    ? "border-accent bg-accent text-on-accent shadow-[0_1px_2px_color-mix(in_srgb,var(--scrim)_28%,transparent)] hover:opacity-90"
+                    : "border-transparent bg-sunken text-subtle disabled:opacity-75",
+                )}
+              >
+                <Icon.Send size={17} className="-rotate-90" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
       {attachError && (
-        <p id={errorId} role="alert" className="m-0 flex items-start gap-1.5 px-3 text-[12px] leading-4 text-danger">
-          <Icon.Alert size={12} className="mt-0.5 shrink-0" />
-          <span>{attachError}</span>
-        </p>
+        <div className="flex items-start justify-between gap-2 px-3.5">
+          <p id={errorId} role="alert" className="m-0 flex min-w-0 items-start gap-1.5 text-[12px] leading-4 text-danger">
+            <Icon.Alert size={12} className="mt-0.5 shrink-0" />
+            <span className="[overflow-wrap:anywhere]">{attachError}</span>
+          </p>
+          <button
+            type="button"
+            aria-label="Dismiss error"
+            title="Dismiss"
+            onClick={() => {
+              setAttachError(null);
+              if (!isTouch) ref.current?.focus({ preventScroll: true });
+            }}
+            className="inline-flex size-6 touch-target shrink-0 cursor-pointer items-center justify-center rounded-full text-subtle transition-colors hover:bg-sunken hover:text-ink"
+          >
+            <Icon.Close size={11} />
+          </button>
+        </div>
       )}
     </form>
   );
@@ -563,18 +810,20 @@ function AttachmentChip({ attachment, onRemove }: { attachment: Attachment; onRe
   const { part, kind } = attachment;
   const name = part.filename ?? "File";
   return (
-    <li className="group relative flex h-14 max-w-[220px] shrink-0 items-center gap-2.5 rounded-[14px] border border-line bg-sunken pr-8 text-[12px]">
+    <li className="group relative flex h-14 max-w-[228px] shrink-0 items-center gap-2.5 overflow-hidden rounded-[14px] border border-line bg-sunken pr-8 text-[12px] transition-colors hover:border-[color-mix(in_srgb,var(--ink)_16%,var(--line))] pointer-coarse:pr-12">
       {kind === "image" ? (
         // A data: URL made on this device from the person's own file: safe to show as is.
-        <img src={part.url} alt="" className="size-14 shrink-0 rounded-l-[13px] object-cover" />
+        <img src={part.url} alt="" className="h-full w-14 shrink-0 border-r border-line/70 object-cover" />
       ) : (
-        <span className="ml-2.5 flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-surface text-subtle">
-          <Icon.File size={18} />
+        <span className="ml-2.5 flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-line/60 bg-surface text-subtle">
+          <Icon.File size={17} />
         </span>
       )}
       <span className="flex min-w-0 flex-col">
-        <span className="truncate font-medium text-ink">{name}</span>
-        <span className="text-subtle">
+        <span title={name} className="truncate font-medium leading-[1.3] text-ink">
+          {name}
+        </span>
+        <span className="truncate text-[11.5px] leading-[1.3] tabular-nums text-subtle">
           {kind === "pdf" ? "PDF" : kind === "text" ? "Text" : "Image"} · {sizeLabel(part.url.length)}
         </span>
       </span>
@@ -583,9 +832,11 @@ function AttachmentChip({ attachment, onRemove }: { attachment: Attachment; onRe
         aria-label={`Remove ${name}`}
         title="Remove"
         onClick={onRemove}
-        className="absolute right-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full border border-line bg-surface p-0 text-subtle hover:text-ink pointer-coarse:size-8"
+        className="touch-target group/remove absolute right-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full p-0 text-subtle hover:text-ink pointer-coarse:right-1 pointer-coarse:top-1/2 pointer-coarse:-translate-y-1/2"
       >
-        <Icon.Close size={12} />
+        <span className="inline-flex size-6 items-center justify-center rounded-full border border-line bg-surface transition-colors group-hover/remove:border-[color-mix(in_srgb,var(--ink)_22%,var(--line))] pointer-coarse:size-8">
+          <Icon.Close size={12} />
+        </span>
       </button>
     </li>
   );

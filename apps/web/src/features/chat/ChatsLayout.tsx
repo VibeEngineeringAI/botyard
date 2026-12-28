@@ -1,3 +1,4 @@
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { createContext, memo, useCallback, useContext, useMemo, useRef, useState } from "react";
@@ -11,7 +12,7 @@ import { useWorkingBots } from "../../lib/events.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { lazyPage } from "../../app/routeLoading.ts";
 import {
-  BotAvatar,
+  Button,
   ColumnHeader,
   EmptyState,
   GroupAvatar,
@@ -90,7 +91,7 @@ export function ChatsLayout() {
     <NewChatContext.Provider value={openNew}>
     {firstRun ? <main className="flex min-w-0 flex-1 flex-col bg-ground">
       <ColumnHeader title="Chats" />
-      <div className="flex flex-1 items-start shell:items-center">
+      <div className="flex min-h-0 flex-1 overflow-y-auto">
         <LazyPart what="The setup steps" fallback={<ListSkeleton rows={3} label="Loading" />}><FirstChat onCreate={openNew} /></LazyPart>
       </div>
     </main> : <div className="flex min-w-0 flex-1">
@@ -120,19 +121,35 @@ export function ChatsLayout() {
 /** Shown in the main area on desktop when no chat is selected. */
 export function ChatsIndex() {
   const newChat = useNewChat();
+  const { user } = useViewer();
+  const bots = useBots();
+  const chats = useConversations();
+  if (bots.isPending || chats.isPending) {
+    return <main className="flex flex-1 items-center justify-center bg-ground" aria-label="Loading chats"><Spinner /></main>;
+  }
+  const failed = bots.isError || chats.isError;
+  const recent = chats.data?.items.find((chat) =>
+    chat.ownerId === user.id && chat.kind === "direct" && chat.lastMessageAt !== undefined
+    && bots.byId.has(chat.botIds[0]!) && !bots.byId.get(chat.botIds[0]!)?.archived
+  );
+  const bot = recent && bots.byId.get(recent.botIds[0]!);
   return (
-    <main className="flex flex-1 items-center justify-center bg-ground">
-      <EmptyState
-        icon={<Icon.Chats />}
-        title="Pick a chat"
-        action={
-          <button type="button" className="cursor-pointer border-0 bg-transparent p-0 text-[13px] font-medium text-accent hover:underline" onClick={newChat}>
-            Make a new bot
-          </button>
-        }
-      >
-        Each bot has one chat. Choose one on the left, or make another.
-      </EmptyState>
+    <main className="flex min-w-0 flex-1 overflow-y-auto bg-ground p-6">
+      <div className="m-auto flex min-w-0 max-w-md flex-col items-center gap-3 text-center">
+        <BotBuddy name={bot?.name ?? "Botyard"} color={bot?.color} glyph={bot?.glyph} size={104} mood="hello" />
+        <h1 className="m-0 max-w-full font-display text-2xl font-semibold [overflow-wrap:anywhere]">
+          {bot ? `Continue with ${bot.name}?` : failed ? "Chats unavailable" : "Who would you like to talk to?"}
+        </h1>
+        {recent && bot ? (
+          <Link to="/chats/$conversationId" params={{ conversationId: recent.id }}
+            className="rounded-control bg-accent px-5 py-2.5 text-sm font-semibold text-on-accent hover:brightness-95">
+            Resume chat
+          </Link>
+        ) : <p className="m-0 text-sm text-subtle">{failed ? "Try loading chats again from the list." : "Choose a chat on the left or create a bot for a new task."}</p>}
+        <button type="button" className="inline-flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-2 text-sm font-medium text-accent hover:underline" onClick={newChat}>
+          <Icon.Plus size={16} /> Make a new bot
+        </button>
+      </div>
     </main>
   );
 }
@@ -218,6 +235,15 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
     });
   const newChat = useNewChat();
   const scroller = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const updateSearch = (value: string) => {
+    setSearch(value);
+    if (scroller.current) scroller.current.scrollTop = 0;
+  };
+  const clearSearch = () => {
+    updateSearch("");
+    searchInput.current?.focus();
+  };
   const focusList = useCallback(() => scroller.current?.focus(), []);
 
   // The bot list answered at some point (a failed refresh keeps its last answer). Without it,
@@ -268,9 +294,9 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
             <IconButton label="New group" variant="secondary" className="max-shell:size-11" onClick={openGroup} onPointerEnter={preloadNewGroup} onFocus={preloadNewGroup}>
               <Icon.Group size={16} />
             </IconButton>
-            <IconButton label="New bot" variant="secondary" className="max-shell:size-11" onClick={newChat} onPointerEnter={preloadNewBot} onFocus={preloadNewBot}>
-              <Icon.Plus size={16} />
-            </IconButton>
+            <Button variant="primary" className="max-shell:h-11" onClick={newChat} onPointerEnter={preloadNewBot} onFocus={preloadNewBot}>
+              <Icon.Plus size={16} /> New bot
+            </Button>
           </div>
         }
       />
@@ -278,7 +304,29 @@ function ChatList({ pathname, lists }: { pathname: string; lists: InboxLists }) 
         <label htmlFor="chat-search" className="sr-only">
           Search chats
         </label>
-        <Input id="chat-search" type="search" placeholder="Search chats" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <div className="relative flex items-center">
+          <Icon.Search size={16} className="pointer-events-none absolute left-3 text-subtle" />
+          <Input
+            ref={searchInput}
+            id="chat-search"
+            type="search"
+            placeholder="Search chats"
+            className="pl-9 pr-11 max-shell:h-11 max-shell:text-base [&::-webkit-search-cancel-button]:hidden"
+            value={search}
+            onChange={(e) => updateSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Escape" || !search || e.nativeEvent.isComposing) return;
+              e.preventDefault();
+              e.stopPropagation();
+              clearSearch();
+            }}
+          />
+          {search && (
+            <IconButton label="Clear search" className="absolute right-0 max-shell:size-11" onClick={clearSearch}>
+              <Icon.Close size={16} />
+            </IconButton>
+          )}
+        </div>
       </div>
       <div ref={scroller} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto outline-none">
         {/* A search is for a chat; what waits comes back when it is cleared. */}
@@ -386,8 +434,10 @@ function Sections({
   const openDetails = useCallback((bot: Bot) => void navigate({ to: "/chats/bots/$botId", params: { botId: bot.id } }), [navigate]);
   // Not while searching: the archived list has its own rows.
   const showArchived = archivedCount > 0 && !q;
-  const nothing = !shownRows.length && !groups.length && !between.length && !older.length;
-  const noMatches = q && nothing;
+  const resultCount = shownRows.length + groups.length + between.length + older.length;
+  const nothing = resultCount === 0;
+  const noMatches = q && nothing && !pending;
+  const partial = unsure || Object.values(lists).some((list) => list.hasNextPage);
   const more = (list: InboxQuery, name: string) => {
     // A failed later page is retried where it goes; a failed list as a whole is in the list's notice.
     if (list.isFetchNextPageError) return <button className="py-2 text-sm text-accent" disabled={list.isFetching} onClick={() => void list.fetchNextPage()}>Retry loading more {name}</button>;
@@ -397,12 +447,21 @@ function Sections({
     // Nothing to show is "no chats" only once every list has answered.
     if (pending) return <ListSkeleton rows={3} label="Loading chats" />;
     if (unsure) return null;
-    return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats yet. Start one with +.</p>;
+    return <p className="m-0 px-4 py-6 text-center text-[13px] text-subtle">No chats yet. Select New bot to start one.</p>;
   }
   return (
     <SwipeList>
     <div className="flex flex-col gap-0.5 px-2 pb-4 pt-2 max-shell:px-0">
-      {noMatches && <p className="px-4 text-sm text-subtle">No chats match “{search}”.{Object.values(lists).some((list) => list.hasNextPage) && " Search covers loaded chats only."}</p>}
+      <div role="status" className={q && nothing ? "px-4 py-6 text-center text-sm [overflow-wrap:anywhere]" : "sr-only"}>
+        {noMatches ? (
+          <>
+            <p className="m-0 font-medium">No chats match “{search.trim()}”.</p>
+            <p className="mt-1 text-subtle">
+              {partial ? "Search covers loaded chats only." : "Try a bot name, its role, or words from the latest message."}
+            </p>
+          </>
+        ) : q && (pending ? "Searching chats…" : `${resultCount} matching ${resultCount === 1 ? "chat" : "chats"}`)}
+      </div>
       {(shownRows.length > 0 || showArchived) && groups.length + between.length + older.length > 0 && <SectionTitle first>Bots</SectionTitle>}
       {shownRows.map((r) => (
         <BotListItem
@@ -593,7 +652,7 @@ function BotRow({ botsKnown, bot, conversation, computer, active }: BotChat & { 
   const working = useWorkingBots(conversation?.id ?? "").size > 0;
   const body = (
     <>
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className="max-shell:size-10 max-shell:rounded-panel" /> : <GroupAvatar />}
+      {bot ? <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={34} mood={working ? "working" : "idle"} className="max-shell:size-10" /> : <GroupAvatar />}
       <span className={cn("flex min-w-0 flex-1 flex-col", rowMenuRoom)}>
         <span className="flex items-baseline justify-between gap-2">
           <strong className="mr-auto truncate font-semibold">{bot?.name || conversation?.title || (botsKnown ? "Deleted bot" : "Chat")}</strong>

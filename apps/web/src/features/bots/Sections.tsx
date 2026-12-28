@@ -1,12 +1,13 @@
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { ApprovalAction, ApprovalCondition, ApprovalProfile, ApprovalRule, ApprovalScope, Bot, BotGlyph, Computer } from "@botyard/core";
 import { LIVE_PROVIDER_DEFAULTS } from "@botyard/core/rules";
 import { api } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { qk } from "../../lib/queryKeys.ts";
-import { BotAvatar, Button, Checkbox, Field, Icon, Input, Mono, Pill, Select, StatusPill, Switch, Textarea, glyphPaths } from "../../ui/index.ts";
+import { BotAvatar, Button, Checkbox, Field, Icon, Input, Mono, Pill, Select, StatusPill, Switch, Textarea } from "../../ui/index.ts";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
 import { BOT_COLORS, BOT_GLYPHS, DISK_CHOICES, KNOWN_TOOLS, MAX_APPROVAL_RULES, MEMORY_CHOICES } from "./botForm.ts";
 import { ChipsInput, FormCard, Pair, ToggleRow, type SectionProps } from "./parts.tsx";
@@ -347,10 +348,11 @@ export function PurposeSection({
 }
 
 export function IdentitySection({ draft, update, errors }: SectionProps) {
+  const pictureId = useId();
   return (
     <FormCard title="Identity">
       <div className="flex items-center gap-3 rounded-control bg-sunken p-3" aria-live="polite">
-        <BotAvatar color={draft.color} glyph={draft.glyph} size="lg" label={`Avatar preview: ${draft.glyph} on ${draft.color}`} />
+        <PicturePreview draft={draft} />
         <div className="flex min-w-0 flex-col">
           <strong className="truncate font-display text-[16px] font-semibold">{draft.name.trim() || "Unnamed bot"}</strong>
           <span className="truncate text-[13px] text-subtle">{draft.role.trim() || "No role yet"}</span>
@@ -383,12 +385,12 @@ export function IdentitySection({ draft, update, errors }: SectionProps) {
           )}
         </Field>
       </Pair>
-      <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
+      <fieldset className="@container min-w-0 m-0 flex flex-col gap-1.5 border-0 p-0">
         <legend className="mb-1.5 p-0 text-[13px] font-medium">Colour</legend>
         <div className="flex flex-wrap items-center gap-1.5">
-          <div role="radiogroup" aria-label="Colour" className="flex flex-wrap gap-1.5">
+          <div role="radiogroup" aria-label="Colour" className="grid w-fit grid-cols-4 gap-1.5 @min-[400px]:grid-cols-8">
             {BOT_COLORS.map((c) => (
-              <Swatch key={c} color={c} checked={draft.color.toUpperCase() === c} onSelect={() => update((d) => ({ ...d, color: c }))} />
+              <Swatch key={c} group={pictureId} color={c} checked={draft.color.toUpperCase() === c} onSelect={() => update((d) => ({ ...d, color: c }))} />
             ))}
           </div>
           <label className="relative inline-flex h-8 items-center gap-1.5 rounded-control border border-line px-2 text-[12px] text-subtle hover:bg-sunken touch-target">
@@ -402,55 +404,85 @@ export function IdentitySection({ draft, update, errors }: SectionProps) {
             <Mono>{draft.color.toUpperCase()}</Mono>
           </label>
         </div>
-        <span className="text-[12px] text-subtle">The tile colour in chats and lists.</span>
+        <span className="text-[12px] text-subtle">Your bot’s colour in chats and lists.</span>
         {errors.color && <span className="text-[12px] text-danger">{errors.color}</span>}
       </fieldset>
-      <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
-        <legend className="mb-1.5 p-0 text-[13px] font-medium">Glyph</legend>
-        <div role="radiogroup" aria-label="Glyph" className="flex flex-wrap gap-1.5">
+      <fieldset className="@container min-w-0 m-0 flex flex-col gap-1.5 border-0 p-0">
+        <legend className="mb-1.5 p-0 text-[13px] font-medium">Shape</legend>
+        <div role="radiogroup" aria-label="Shape" className="grid w-fit grid-cols-4 gap-1.5 @min-[400px]:grid-cols-8">
           {BOT_GLYPHS.map((g) => (
-            <GlyphOption key={g} glyph={g} checked={draft.glyph === g} onSelect={() => update((d) => ({ ...d, glyph: g }))} />
+            <GlyphOption key={g} group={pictureId} name={draft.name} color={draft.color} glyph={g} checked={draft.glyph === g} onSelect={() => update((d) => ({ ...d, glyph: g }))} />
           ))}
         </div>
-        <span className="text-[12px] text-subtle">The mark on its tile, so bots with similar colours stay distinct.</span>
+        <span className="text-[12px] text-subtle">Each shape gives your bot a headpiece and a matching badge.</span>
       </fieldset>
     </FormCard>
   );
 }
 
-export function Swatch({ color, checked, onSelect }: { color: string; checked: boolean; onSelect: () => void }) {
+interface PictureChoice {
+  group: string;
+  checked: boolean;
+  onSelect: () => void;
+}
+
+const colourNames: Record<(typeof BOT_COLORS)[number], string> = {
+  "#3867C8": "Blue",
+  "#16856B": "Green",
+  "#B95528": "Burnt orange",
+  "#854FB2": "Purple",
+  "#B43567": "Raspberry",
+  "#267F94": "Teal",
+  "#927018": "Ochre",
+  "#586274": "Slate grey",
+};
+
+const shapeNames: Record<BotGlyph, string> = {
+  circle: "Antenna, circle badge",
+  triangle: "Pointed ears, triangle badge",
+  square: "Square ears, square badge",
+  hex: "Twin antennae, hexagon badge",
+  bars: "Crest, bars badge",
+  diamond: "Crown, diamond badge",
+  ring: "Halo, ring badge",
+  cross: "Sprout, cross badge",
+};
+
+export function PicturePreview({ draft }: Pick<SectionProps, "draft">) {
+  const preset = BOT_COLORS.find((color) => color === draft.color.toUpperCase());
+  const colour = preset ? colourNames[preset] : draft.color;
   return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={checked}
-      aria-label={color}
-      onClick={onSelect}
-      className={cn("size-8 cursor-pointer rounded-control border-2 p-0.5 touch-target", checked ? "border-ink" : "border-transparent")}
-    >
-      <span className="block size-full rounded-[5px]" style={{ background: color }} />
-    </button>
+    <BotBuddy
+      key={draft.glyph}
+      name={draft.name}
+      color={draft.color}
+      glyph={draft.glyph}
+      size={48}
+      mood="hello"
+      label={`${colour} bot, ${shapeNames[draft.glyph].toLowerCase()}`}
+    />
   );
 }
 
-export function GlyphOption({ glyph, checked, onSelect }: { glyph: BotGlyph; checked: boolean; onSelect: () => void }) {
+export function Swatch({ group, color, checked, onSelect }: PictureChoice & { color: (typeof BOT_COLORS)[number] }) {
   return (
-    <button
-      type="button"
-      role="radio"
-      aria-checked={checked}
-      aria-label={glyph}
-      title={glyph}
-      onClick={onSelect}
-      className={cn(
-        "flex size-9 cursor-pointer items-center justify-center rounded-control border text-ink touch-target",
-        checked ? "border-accent bg-sunken text-accent" : "border-line bg-surface hover:bg-sunken",
-      )}
-    >
-      <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        {glyphPaths[glyph]}
-      </svg>
-    </button>
+    <label className="relative cursor-pointer" title={`${colourNames[color]} (${color})`}>
+      <input type="radio" name={`${group}-color`} aria-label={colourNames[color]} checked={checked} onChange={onSelect} className="peer sr-only" />
+      <span className="flex size-8 rounded-control border-2 border-transparent p-0.5 peer-checked:border-ink peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent touch-target">
+        <span className="block size-full rounded-[5px]" style={{ background: color }} />
+      </span>
+    </label>
+  );
+}
+
+export function GlyphOption({ group, name, color, glyph, checked, onSelect }: PictureChoice & { name: string; color: string; glyph: BotGlyph }) {
+  return (
+    <label className="relative cursor-pointer" title={shapeNames[glyph]}>
+      <input type="radio" name={`${group}-shape`} aria-label={shapeNames[glyph]} checked={checked} onChange={onSelect} className="peer sr-only" />
+      <span className="flex size-11 items-center justify-center rounded-control border border-line bg-surface hover:bg-sunken peer-checked:border-accent peer-checked:bg-sunken peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent">
+        <BotBuddy name={name} color={color} glyph={glyph} size={34} />
+      </span>
+    </label>
   );
 }
 

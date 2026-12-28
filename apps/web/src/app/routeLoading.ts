@@ -95,12 +95,14 @@ export function lazyPage<M extends Record<string, unknown>, K extends keyof M>(
     if (failure) throw failure;
   };
 
+  // When a render suspends, React expects to read the same thenable on the
+  // completing render. A completed preload can still render synchronously.
+  let renderLoad: Promise<void> | undefined;
   function LazyPageComponent(props: object) {
-    if (!component) {
-      if (!crash && !failure) use(load());
-      if (crash) throw crash.error;
-      if (failure) throw failure;
-    }
+    if (!component && !crash && !failure) renderLoad = load();
+    if (renderLoad) use(renderLoad);
+    if (crash) throw crash.error;
+    if (failure) throw failure;
     return createElement(component!, props);
   }
 

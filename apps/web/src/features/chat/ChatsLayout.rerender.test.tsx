@@ -17,16 +17,22 @@ import { incomingRequests } from "./needsYou.ts";
 import type { Bot } from "@botyard/core";
 import { sidebarWorkspace, type SidebarWorkspace } from "./ChatsLayout.fixture.ts";
 
-// Each bot row draws one BotAvatar and each group row one GroupAvatar: counting them counts row renders.
+// Each bot row draws one BotBuddy and each group row one GroupAvatar: counting them counts row renders.
 const drawn = vi.hoisted(() => ({ bots: 0, groups: 0 }));
+vi.mock("../../ui/BotBuddy.tsx", async (importOriginal) => {
+  const ui = await importOriginal<typeof import("../../ui/BotBuddy.tsx")>();
+  return {
+    ...ui,
+    BotBuddy: (props: Parameters<typeof ui.BotBuddy>[0]) => {
+      drawn.bots++;
+      return <ui.BotBuddy {...props} />;
+    },
+  };
+});
 vi.mock("../../ui/index.ts", async (importOriginal) => {
   const ui = await importOriginal<typeof import("../../ui/index.ts")>();
   return {
     ...ui,
-    BotAvatar: (props: Parameters<typeof ui.BotAvatar>[0]) => {
-      drawn.bots++;
-      return <ui.BotAvatar {...props} />;
-    },
     GroupAvatar: (props: Parameters<typeof ui.GroupAvatar>[0]) => {
       drawn.groups++;
       return <ui.GroupAvatar {...props} />;

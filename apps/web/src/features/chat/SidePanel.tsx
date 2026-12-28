@@ -1,3 +1,4 @@
+import { ComputerWorkspace, useComputerStart, type Activity, type WorkspaceTab } from "./ComputerWorkspace.tsx";
 /** Right panel: the bot's computer, capabilities, routines and webhooks (direct), or members (group). */
 import { BotWebhooks } from "../bots/BotWebhooks.tsx";
 import { BotSubtitleLine } from "./BotSubtitle.tsx";
@@ -12,7 +13,8 @@ import { memoryApi, memoryQk } from "../../lib/memory.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { useViewer } from "../../lib/viewer.tsx";
-import { BotAvatar, Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, Tabs, UserAvatar, useToast } from "../../ui/index.ts";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
+import { Button, DefinitionList, Field, Icon, Input, Pill, Skeleton, StatusPill, Tabs, UserAvatar, useToast } from "../../ui/index.ts";
 import { lazyPage } from "../../app/routeLoading.ts";
 import { LazyPart } from "./LazyPart.tsx";
 import { describeSeconds } from "../../ui/DurationInput.tsx";
@@ -27,7 +29,7 @@ import { useNow } from "../computers/time.ts";
 import { describeTrigger } from "../routines/trigger.tsx";
 import { formatDateTime, formatTime, isSameDay } from "../../lib/time.ts";
 
-export type SidePanelTab = "details" | "browser";
+export type SidePanelTab = WorkspaceTab;
 
 // The Browser tab is not the one shown first, so its code (the live screen) loads when it is opened,
 // or when a pointer or keyboard focus reaches the tab strip.
@@ -39,8 +41,10 @@ const screenFallback = <Skeleton className="h-48 w-full" />;
 
 export function DirectPanel({
   bot,
+  mobile,
   computer,
   computerLoading,
+  activity,
   conversationId,
   activeTab,
   onTabChange,
@@ -52,8 +56,10 @@ export function DirectPanel({
   screenExpandRequestId,
 }: {
   bot: Bot;
+  mobile?: boolean;
   computer?: Computer;
   computerLoading: boolean;
+  activity?: Activity;
   conversationId: string;
   activeTab?: SidePanelTab;
   onTabChange?: (tab: SidePanelTab) => void;
@@ -93,38 +99,34 @@ export function DirectPanel({
   }
 
   return (
-    <div className="flex flex-col gap-4 p-4" onPointerOver={(e) => preloadScreenView(e.target)} onFocus={(e) => preloadScreenView(e.target)}>
-      <Tabs<SidePanelTab>
-        label="Bot panel views"
-        value={tab}
-        onChange={setTab}
-        items={[
-          { key: "details", label: "Details", panel: <div className="pt-4">{detailsContent}</div> },
-          {
-            key: "browser",
-            label: "Browser",
-            panel: (
-              <div className="pt-4">
-                <LazyPart what="The browser view" fallback={screenFallback}>
-                  <ScreenView
-                    conversationId={conversationId}
-                    botId={bot.id}
-                    botName={bot.name}
-                    computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
-                    canTakeControl={canTakeControl && !bot.archived}
-                    pendingConsent={pendingConsent}
-                    onClearConsent={onClearConsent}
-                    defaultExpanded={defaultScreenExpanded}
-                    onExpandedConsumed={onScreenExpandedConsumed}
-                    expandRequestId={screenExpandRequestId}
-                  />
-                </LazyPart>
-              </div>
-            ),
-          },
-        ]}
-      />
-    </div>
+    <ComputerWorkspace
+      key={bot.id}
+      bot={bot}
+      mobile={mobile}
+      computer={computer}
+      loading={computerLoading}
+      activity={activity}
+      tab={tab}
+      select={setTab}
+      allowStart={canTakeControl}
+      details={detailsContent}
+      browser={
+        <LazyPart what="The browser view" fallback={screenFallback}>
+          <ScreenView
+            conversationId={conversationId}
+            botId={bot.id}
+            botName={bot.name}
+            computerState={computer?.state ?? (computerLoading ? undefined : "stopped")}
+            canTakeControl={canTakeControl && !bot.archived}
+            pendingConsent={pendingConsent}
+            onClearConsent={onClearConsent}
+            defaultExpanded={defaultScreenExpanded}
+            onExpandedConsumed={onScreenExpandedConsumed}
+            expandRequestId={screenExpandRequestId}
+          />
+        </LazyPart>
+      }
+    />
   );
 }
 
@@ -157,7 +159,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     void client.invalidateQueries({ queryKey: qk.computers.all });
   };
   const onError = (e: unknown) => toast.error(errorMessage(e));
-  const start = useMutation({ ...oneShot, mutationFn: () => api.computers.start(bot.id), onSuccess: done, onError });
+  const { start, pending: starting } = useComputerStart(bot.id);
   const snapshot = useMutation({
     ...oneShot,
     mutationFn: (id: string) => api.computers.snapshot(id),
@@ -191,7 +193,8 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
 
   const lease = computer?.leases[0];
   // Members get every holder as `in-use`; admins see the real holder.
-  const leaseLabel = !lease ? "Free" : lease.holder === `chat:${conversationId}` ? "This chat" : holderView(lease.holder).kind === "In use" ? "In use" : lease.holderLabel ?? lease.holder;
+  const holder = lease && holderView(lease.holder, undefined, lease.holderLabel);
+  const leaseLabel = !holder ? "Free" : holder.conversationId === conversationId ? "This chat" : holder.detail ?? holder.kind;
   const idleSeconds = bot.computer.idleShutdownSeconds || policy.data?.idleTimeoutSeconds;
   const idleRule = idleSeconds ? `Stops after ${describeSeconds(idleSeconds)} idle` : "Stops when idle";
   const rows: [React.ReactNode, React.ReactNode][] = [
@@ -201,7 +204,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
     ],
   ];
   if (running && computer?.startedAt) rows.push(["Uptime", <span className="font-mono">{duration(now - computer.startedAt)}</span>]);
-  if (running) rows.push([inUseLabel(isAdmin), <span className={lease && leaseLabel !== "This chat" && leaseLabel !== "In use" ? "font-mono" : undefined}>{leaseLabel}</span>]);
+  if (running) rows.push([inUseLabel(isAdmin), <span className="[overflow-wrap:anywhere]">{leaseLabel}</span>]);
   rows.push(
     computer?.shutdownAt && running
       ? ["Idle stop", <span className="font-mono">in {countdown(computer.shutdownAt - now)}</span>]
@@ -238,7 +241,7 @@ export function ComputerCard({ bot, computer, loading, conversationId }: { bot: 
             </Button>
           </>
         ) : (
-          <Button className="flex-1" variant="primary" loading={start.isPending} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate()}>
+          <Button className="flex-1" variant="primary" loading={starting} disabled={state === "stopping" || !!bot.archived} onClick={() => start.mutate(undefined, { onError })}>
             Start
           </Button>
         )}
@@ -477,7 +480,7 @@ export function GroupPanel({
             const c = computersByBot.get(id);
             return (
               <li key={id} className="flex items-center gap-2.5 border-b border-line py-2 last:border-b-0">
-                {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} className={bot.archived ? "opacity-50" : undefined} /> : <span className="size-8 rounded-control bg-sunken" />}
+                {bot ? <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={32} className={bot.archived ? "opacity-50" : undefined} /> : <span className="size-8 rounded-control bg-sunken" />}
                 <span className="flex min-w-0 flex-1 flex-col">
                   <strong className="truncate font-semibold">{bot?.name ?? (botsKnown ? "Deleted bot" : "Bot")}</strong>
                   {bot?.archived ? (
