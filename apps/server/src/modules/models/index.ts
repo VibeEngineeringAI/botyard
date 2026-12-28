@@ -34,6 +34,7 @@ const models: ServerModule = {
       await Promise.all([log.record(decision), outage.observe(decision)]);
     });
     ctx.services.modelOutage = { status: outage.status };
+    ctx.services.usage = { providerThisMonth: usage.providerThisMonth };
 
     let seeded = ctx.config.env.BOTYARD_SEED === "off";
     let seedPromise: Promise<void> | undefined;

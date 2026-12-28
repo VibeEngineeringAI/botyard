@@ -46,6 +46,7 @@ import type {
   MarketplaceItemSummary,
   MarketplaceItemType,
   Message,
+  ProviderBalance,
   ProviderInput,
   ProviderPatch,
   PublicInstall,
@@ -339,6 +340,7 @@ export const api = {
     update: (id: string, input: ProviderPatch) => patch<PublicProvider>(`/api/providers/${enc(id)}`, input),
     remove: (id: string) => del(`/api/providers/${enc(id)}`),
     test: (id: string) => post<{ ok: boolean; message: string; latencyMs?: number }>(`/api/providers/${enc(id)}/test`),
+    balance: (id: string) => get<ProviderBalance>(`/api/providers/${enc(id)}/balance`),
     models: (id: string) => get<List<ProviderModel>>(`/api/providers/${enc(id)}/models`),
   },
 

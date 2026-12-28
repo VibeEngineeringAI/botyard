@@ -777,8 +777,8 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if (isMember()) return forbidden();
     if (opts.empty && ["/api/providers", "/api/models/profiles", "/api/models/policies"].includes(p)) return json({ items: [] });
     if (p === "/api/providers") {
-      const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
-      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1"), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
+      const provider = (id: string, name: string, kind: string, baseUrl: string, monthlyBudgetUsd?: number) => ({ id, name, kind, baseUrl, ...(monthlyBudgetUsd ? { monthlyBudgetUsd } : {}), headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
+      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1", 100), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1", 40), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
     }
     if (p === "/api/models/outage") return json({ providers: opts.outage ? [{ providerId: "p_ant", name: "Anthropic", reason: "auth", since: at(-3 * 24 * 60) }, { providerId: "p_oai", name: "OpenAI", reason: "no_credit", since: at(-60) }] : [] });
     if (p === "/api/models/policies") return json({ items: [] });
@@ -792,6 +792,13 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
         profile("pf_local", "Qwen (workshop)", "p_local", "qwen3-coder:30b", "small"),
       ] });
     }
+  }
+  if ((m = p.match(/^\/api\/providers\/([^/]+)\/balance$/))) {
+    if (isMember()) return forbidden();
+    if (m[1] === "p_or") return json({ limit: { limitUsd: 50, remainingUsd: 12.4, resets: "monthly" }, creditUsd: 31.2 });
+    if (m[1] === "p_ant") return json({ budget: { limitUsd: 100, spentUsd: 38.15, unpricedRequests: 0 } });
+    if (m[1] === "p_oai") return json({ budget: { limitUsd: 40, spentUsd: 37.62, unpricedRequests: 3 } });
+    return json({});
   }
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   // Usage and the calls behind it: admins only, like on the server.

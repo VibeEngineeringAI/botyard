@@ -22,6 +22,7 @@ export const qk = {
   providers: {
     all: ["providers"] as const,
     models: (id: string) => ["providers", id, "models"] as const,
+    balance: (id: string) => ["providers", id, "balance"] as const,
   },
 
   bots: {

@@ -7,6 +7,7 @@ import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, EmptyState, Icon, ListSkeleton, Mono, PageHeader, Pill, QueryState, useToast } from "../../ui/index.ts";
+import { balanceWarning, ProviderBalanceRows, useProviderBalance } from "./ProviderBalance.tsx";
 import { ProviderDialog } from "./ProviderDialog.tsx";
 import { DEFAULT_URL, kindLabel, presetSummary } from "./providerForm.ts";
 import { BackToModels } from "../models/ModelsLayout.tsx";
@@ -72,6 +73,8 @@ const kindHint: Record<PublicProvider["kind"], string> = {
 
 function ProviderCard({ provider: p, onEdit, onDelete, onQuickSetup }: { provider: PublicProvider; onEdit: () => void; onDelete: () => void; onQuickSetup: () => void }) {
   const test = useMutation({ mutationFn: () => api.providers.test(p.id) });
+  const balance = useProviderBalance(p);
+  const warning = balance?.data && balanceWarning(balance.data);
   const headerCount = Object.keys(p.headers).length;
   const hint = kindHint[p.kind];
   return (
@@ -89,6 +92,11 @@ function ProviderCard({ provider: p, onEdit, onDelete, onQuickSetup }: { provide
               No key
             </Pill>
           ))}
+        {warning && (
+          <Pill tone={warning.tone} dot>
+            {warning.text}
+          </Pill>
+        )}
         <span className="ml-auto text-[12px] text-subtle max-sm:w-full max-sm:ml-0">{hint}</span>
       </div>
       {p.kind !== "mock" && (
@@ -99,6 +107,7 @@ function ProviderCard({ provider: p, onEdit, onDelete, onQuickSetup }: { provide
           </dd>
           <dt className="text-subtle">Headers</dt>
           <dd className="m-0 min-w-0 truncate">{headerCount ? <Mono>{Object.keys(p.headers).join(", ")}</Mono> : "None"}</dd>
+          {balance && <ProviderBalanceRows query={balance} />}
         </dl>
       )}
       <div className="flex flex-wrap items-start gap-2">
