@@ -27,6 +27,19 @@ export const WORKSPACE_ID = "default";
 export const ProviderKind = z.enum(["openrouter", "openai", "anthropic", "google", "xai", "openai-compatible", "mock"]);
 export type ProviderKind = z.infer<typeof ProviderKind>;
 
+/** OpenRouter's own provider-routing preferences, passed through untouched. */
+export const OpenRouterRouting = z.object({
+  sort: z.enum(["price", "throughput", "latency"]).optional(),
+  order: z.array(z.string()).optional(),
+  only: z.array(z.string()).optional(),
+  ignore: z.array(z.string()).optional(),
+  allowFallbacks: z.boolean().optional(),
+  dataCollection: z.enum(["allow", "deny"]).optional(),
+  /** Only endpoints with zero data retention. */
+  zdr: z.boolean().optional(),
+});
+export type OpenRouterRouting = z.infer<typeof OpenRouterRouting>;
+
 export const Provider = z.object({
   id: z.string(),
   name: z.string().min(1).max(80),
@@ -36,6 +49,8 @@ export const Provider = z.object({
   apiKeyEnc: z.string().optional(),
   /** Extra request headers (non-secret). */
   headers: z.record(z.string(), z.string()).default({}),
+  /** OpenRouter only: applies to every call through this provider. A bot's own preferences refine it (see `mergeOpenRouterRouting`). */
+  openrouter: OpenRouterRouting.optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
@@ -49,17 +64,6 @@ export const ModelRef = z.object({
   model: z.string().min(1),
 });
 export type ModelRef = z.infer<typeof ModelRef>;
-
-/** OpenRouter's own provider-routing preferences, passed through untouched. */
-export const OpenRouterRouting = z.object({
-  sort: z.enum(["price", "throughput", "latency"]).optional(),
-  order: z.array(z.string()).optional(),
-  only: z.array(z.string()).optional(),
-  ignore: z.array(z.string()).optional(),
-  allowFallbacks: z.boolean().optional(),
-  dataCollection: z.enum(["allow", "deny"]).optional(),
-});
-export type OpenRouterRouting = z.infer<typeof OpenRouterRouting>;
 
 export const ModelRouting = z.object({
   primary: ModelRef,

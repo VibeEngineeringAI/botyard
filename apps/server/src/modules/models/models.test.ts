@@ -415,16 +415,17 @@ it("seeds a first-party provider's recommended preset into the Standard policy's
   const profiles = (await (await a.request("GET", "profiles")).json() as { items: ModelProfile[] }).items;
   const id = (provider: string, model: string) => profiles.find(p => p.provider === provider && p.model === model)!.id;
   expect(profiles.map(p => `${p.provider}/${p.model}`).sort()).toEqual([
-    "claude/claude-haiku-5-5", "claude/claude-opus-5-5", "claude/claude-sonnet-5-5",
+    "claude/claude-haiku-5-5", "claude/claude-opus-5-6", "claude/claude-sonnet-5-6",
     // Gemini's Everyday and Heavy share a model: one profile.
     "gem/gemini-2.5-flash", "gem/gemini-2.5-pro", "or/openrouter/auto", "prv_demo/demo",
   ]);
-  expect(profiles.find(p => p.model === "claude-opus-5-5")).toMatchObject({ label: "Claude Opus 5.5 (claude)", tier: "large", contextTokens: 200_000, supports: { reasoning: true } });
+  expect(profiles.find(p => p.model === "claude-opus-5-6")).toMatchObject({ label: "Claude Opus 5.6 (claude)", tier: "large", contextTokens: 1_000_000, workingTokens: 200_000, supports: { reasoning: true } });
+  expect(profiles.find(p => p.model === "claude-haiku-5-5")).toMatchObject({ contextTokens: 1_000_000, workingTokens: 100_000 });
   const policy = (await a.service.policyForBot("b"))!;
   const or = id("or", "openrouter/auto");
   const fast = [id("claude", "claude-haiku-5-5"), id("gem", "gemini-2.5-flash"), or];
-  const standard = [id("claude", "claude-sonnet-5-5"), id("gem", "gemini-2.5-pro"), or];
-  const complex = [id("claude", "claude-opus-5-5"), id("gem", "gemini-2.5-pro"), or];
+  const standard = [id("claude", "claude-sonnet-5-6"), id("gem", "gemini-2.5-pro"), or];
+  const complex = [id("claude", "claude-opus-5-6"), id("gem", "gemini-2.5-pro"), or];
   expect(policy).toMatchObject({ name: "Standard", isDefault: true });
   expect(policy.tasks.chat).toEqual({ simple: fast, standard, complex });
   expect(policy.tasks.title).toEqual({ simple: [], standard: fast, complex: [] });
@@ -435,7 +436,7 @@ it("seeds a first-party provider's recommended preset into the Standard policy's
 it("quick setup creates missing profiles, reuses matching ones and points the default policy at them", async () => {
   const a = await setup();
   await provider(a.ctx.docs, "claude", "anthropic");
-  const sonnet = await a.profile("claude-sonnet-5-5", { provider: "claude", label: "My Sonnet" });
+  const sonnet = await a.profile("claude-sonnet-5-6", { provider: "claude", label: "My Sonnet" });
   const voiceProfile = await a.profile("realtime", { provider: "claude" });
   const base = await a.policy("Mine", { voice: { standard: [voiceProfile.id] }, title: { standard: [voiceProfile.id] } });
   const changed = vi.fn();
@@ -443,9 +444,11 @@ it("quick setup creates missing profiles, reuses matching ones and points the de
   const res = await a.request("POST", "quick-setup", { providerId: "claude" });
   expect(res.status).toBe(200);
   const { profiles, policy } = await res.json() as { profiles: ModelProfile[]; policy: ModelPolicy };
-  expect(profiles.map(p => p.model)).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
+  expect(profiles.map(p => p.model)).toEqual(["claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"]);
   expect(profiles[1]).toEqual(sonnet);
   const [haiku, , opus] = profiles;
+  expect(haiku?.workingTokens).toBe(100_000);
+  expect(opus?.workingTokens).toBe(200_000);
   expect(policy).toMatchObject({ id: base.id, name: "Mine", isDefault: true });
   expect(policy.updatedAt).toBeGreaterThan(base.updatedAt);
   expect(policy.tasks.chat).toEqual({ simple: [haiku!.id], standard: [sonnet.id], complex: [opus!.id] });
@@ -526,5 +529,129 @@ it("seeds profiles and the Standard policy once providers arrive after models.se
   const policies = (await (await a.request("GET", "policies")).json() as { items: ModelPolicy[] }).items;
   const profiles = (await (await a.request("GET", "profiles")).json() as { items: ModelProfile[] }).items;
   expect(policies.map(p => p.name)).toEqual(["Standard"]);
-  expect(profiles.map(p => p.model).sort()).toEqual(["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]);
+  expect(profiles.map(p => p.model).sort()).toEqual(["claude-haiku-5-5", "claude-opus-5-6", "claude-sonnet-5-6"]);
+});
+
+it("clears maxOutputTokens, workingTokens and effort with null and refuses workingTokens larger than contextTokens", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "p", "openai");
+  const badCreate = await a.request("POST", "profiles", {
+    label: "Too wide",
+    provider: "p",
+    model: "m",
+    tier: "medium",
+    contextTokens: 32_000,
+    workingTokens: 64_000,
+  });
+  expect(badCreate.status).toBe(400);
+  expect((await badCreate.json()).error.message).toMatch(/Working tokens/i);
+
+  const made = await a.profile("m", {
+    contextTokens: 200_000,
+    workingTokens: 100_000,
+    maxOutputTokens: 16_000,
+    effort: "high",
+    supports: { tools: true, images: true, reasoning: true },
+  });
+  const patch = (body: object) => a.request("PATCH", `profiles/${made.id}`, body);
+
+  expect((await patch({ workingTokens: 250_000 })).status).toBe(400);
+  expect((await patch({ contextTokens: 50_000 })).status).toBe(400);
+  // Shrinking contextTokens while clearing workingTokens succeeds.
+  const cleared = (await (await patch({ contextTokens: 50_000, workingTokens: null, maxOutputTokens: null, effort: null })).json()) as ModelProfile;
+  expect(cleared.contextTokens).toBe(50_000);
+  expect(cleared).not.toHaveProperty("workingTokens");
+  expect(cleared).not.toHaveProperty("maxOutputTokens");
+  expect(cleared).not.toHaveProperty("effort");
+  const stored = (await a.ctx.docs.get<ModelProfile>(keys.workspace, keys.modelProfile(made.id)))!.data;
+  expect(stored).not.toHaveProperty("workingTokens");
+  expect(stored).not.toHaveProperty("maxOutputTokens");
+  expect(stored).not.toHaveProperty("effort");
+});
+
+it("quick setup for OpenRouter substitutes unavailable recommended models with openrouter/auto, uses live details for named models, and falls back when the list fails", async () => {
+  const a = await setup();
+  await provider(a.ctx.docs, "or", "openrouter");
+  // Allow only fast + standard, disallow complex (anthropic/claude-opus-5.6).
+  const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+    data: [
+      {
+        id: "openai/gpt-6-luna",
+        name: "GPT-6 Luna",
+        context_length: 1_050_000,
+        top_provider: { max_completion_tokens: 32_000 },
+        architecture: { input_modalities: ["text", "image"] },
+        supported_parameters: ["tools"],
+      },
+      {
+        id: "anthropic/claude-sonnet-5.6",
+        name: "Claude Sonnet 5.6",
+        context_length: 1_000_000,
+        top_provider: { max_completion_tokens: 64_000 },
+        architecture: { input_modalities: ["text", "image"] },
+        supported_parameters: ["tools", "reasoning"],
+        pricing: { prompt: "0.000002", completion: "0.00001", overrides: [{ min_prompt_tokens: 150_000 }] },
+      },
+      {
+        id: "deepseek/deepseek-r1",
+        name: "DeepSeek R1",
+        context_length: 163_840,
+        top_provider: { max_completion_tokens: 16_384 },
+        architecture: { input_modalities: ["text"] },
+        supported_parameters: ["tools", "reasoning"],
+        pricing: { prompt: "0.0000005", completion: "0.000002", overrides: [{ min_prompt_tokens: 64_000 }] },
+      },
+    ],
+  }));
+
+  // Force one transaction retry to verify the network read happens before the transaction, never inside it.
+  const realTransact = a.ctx.docs.transact.bind(a.ctx.docs);
+  let conflicted = false;
+  const { ConditionFailedError } = await import("@botyard/core");
+  vi.spyOn(a.ctx.docs, "transact").mockImplementation(async (pk, ops) => {
+    if (!conflicted) {
+      conflicted = true;
+      throw new ConditionFailedError("simulated workspace conflict");
+    }
+    return realTransact(pk, ops);
+  });
+
+  const res = await a.request("POST", "quick-setup", { providerId: "or" });
+  expect(res.status).toBe(200);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  const first = (await res.json()) as { profiles: ModelProfile[]; policy: ModelPolicy };
+  expect(first.profiles.map(p => p.model)).toEqual(["openai/gpt-6-luna", "anthropic/claude-sonnet-5.6", "openrouter/auto"]);
+  expect(first.profiles[1]).toMatchObject({
+    contextTokens: 1_000_000,
+    workingTokens: 150_000,
+    supports: { tools: true, images: true, reasoning: true },
+  });
+
+  // The preset keeps reasoning off for the fast model even though OpenRouter lists it.
+  expect(first.profiles[0]!.supports.reasoning).toBe(false);
+  // The listed output limit is not saved: a profile's limit is what every call would ask for.
+  for (const profile of first.profiles) expect(profile).not.toHaveProperty("maxOutputTokens");
+
+  // Named model taken from the list gets its real context, workingTokens and capabilities instead of 128,000.
+  const namedRes = await a.request("POST", "quick-setup", { providerId: "or", complexModel: "deepseek/deepseek-r1" });
+  expect(namedRes.status).toBe(200);
+  const named = (await namedRes.json()) as { profiles: ModelProfile[] };
+  expect(named.profiles[0]!.id).toBe(first.profiles[0]!.id);
+  expect(named.profiles[1]!.id).toBe(first.profiles[1]!.id);
+  expect(named.profiles[2]).toMatchObject({
+    model: "deepseek/deepseek-r1",
+    label: "DeepSeek R1 (or)",
+    contextTokens: 163_840,
+    workingTokens: 64_000,
+    supports: { tools: true, images: false, reasoning: true },
+  });
+
+  // If the list cannot be read, quickSetup uses the preset as is.
+  await provider(a.ctx.docs, "or_offline", "openrouter");
+  fetcher.mockResolvedValueOnce(new Response("down", { status: 503 }));
+  const offlineRes = await a.request("POST", "quick-setup", { providerId: "or_offline" });
+  expect(offlineRes.status).toBe(200);
+  const offline = (await offlineRes.json()) as { profiles: ModelProfile[] };
+  expect(offline.profiles.map(p => p.model)).toEqual(["openai/gpt-6-luna", "anthropic/claude-sonnet-5.6", "anthropic/claude-opus-5.6"]);
+  expect(offline.profiles.map(p => p.workingTokens)).toEqual([200_000, 200_000, 200_000]);
 });

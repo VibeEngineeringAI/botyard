@@ -12,7 +12,7 @@ import { BotAvatar, Button, Card, EmptyState, Mono, PageHeader, Pill, QueryState
 import { RoutingIcon } from "../../ui/modelIcons.tsx";
 import { useProfileMap } from "../models/hooks.ts";
 import { COMPLEXITY_LABEL, TASKS, TASK_INFO, tokens } from "../models/logic.ts";
-import { botLabel, countersOf, summaryCost, useCallCost, type RoutingTotals } from "./cost.ts";
+import { attemptErrorLabel, botLabel, countersOf, summaryCost, useCallCost, type RoutingTotals } from "./cost.ts";
 import { BackToModels } from "../models/ModelsLayout.tsx";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
 import { nameLists } from "../usage/names.ts";
@@ -287,7 +287,7 @@ function DecisionsSection({ filters, setFilters, bots, botMap, botList, profiles
 
 function attemptsText(d: RoutingDecision): string | undefined {
   if (d.attempts.length <= 1) return undefined;
-  const failures = d.attempts.filter((a) => !a.ok && a.error).map((a) => a.error!.replace(/_/g, " "));
+  const failures = d.attempts.filter((a) => !a.ok && a.error).map((a) => attemptErrorLabel(a.error!));
   return `${d.attempts.length} tries${failures.length ? ` · ${[...new Set(failures)].join(", ")}` : ""}`;
 }
 

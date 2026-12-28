@@ -3,7 +3,7 @@
  * 3-slot policy mapping (Fast / Everyday / Heavy) used by both server quick-setup
  * and the web policy editor.
  */
-import type { ProviderKind } from "./domain.ts";
+import type { OpenRouterRouting, ProviderKind } from "./domain.ts";
 import type { ModelPolicy, ModelTier, TaskKind } from "./management.ts";
 
 export interface PresetModelSpec {
@@ -13,6 +13,8 @@ export interface PresetModelSpec {
   label: string;
   tier: ModelTier;
   contextTokens: number;
+  /** See `ModelProfile.workingTokens`. */
+  workingTokens?: number;
   supports: { tools: boolean; images: boolean; reasoning: boolean };
 }
 
@@ -29,15 +31,15 @@ export interface ProviderPreset {
 export const PROVIDER_PRESETS: Record<ProviderPreset["kind"], ProviderPreset> = {
   anthropic: {
     kind: "anthropic",
-    fast: { model: "claude-haiku-5-5", label: "Claude Haiku 5.5", tier: "small", contextTokens: 200_000, supports: { tools: true, images: true, reasoning: false } },
-    standard: { model: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", tier: "medium", contextTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
-    complex: { model: "claude-opus-5-5", label: "Claude Opus 5.5", tier: "large", contextTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
+    fast: { model: "claude-haiku-5-5", label: "Claude Haiku 5.5", tier: "small", contextTokens: 1_000_000, workingTokens: 100_000, supports: { tools: true, images: true, reasoning: false } },
+    standard: { model: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", tier: "medium", contextTokens: 1_000_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
+    complex: { model: "claude-opus-5-6", label: "Claude Opus 5.6", tier: "large", contextTokens: 1_000_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
   },
   openai: {
     kind: "openai",
-    fast: { model: "gpt-6-luna", label: "GPT-6 Luna", tier: "small", contextTokens: 200_000, supports: { tools: true, images: true, reasoning: false } },
-    standard: { model: "gpt-6.2-sol", label: "GPT-6.2 Sol", tier: "medium", contextTokens: 272_000, supports: { tools: true, images: true, reasoning: true } },
-    complex: { model: "gpt-6.2-astra", label: "GPT-6.2 Astra", tier: "large", contextTokens: 272_000, supports: { tools: true, images: true, reasoning: true } },
+    fast: { model: "gpt-6-luna", label: "GPT-6 Luna", tier: "small", contextTokens: 1_050_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: false } },
+    standard: { model: "gpt-6.2-sol", label: "GPT-6.2 Sol", tier: "medium", contextTokens: 1_050_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
+    complex: { model: "gpt-6.3-astra", label: "GPT-6.3 Astra", tier: "large", contextTokens: 1_050_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
   },
   google: {
     kind: "google",
@@ -53,11 +55,44 @@ export const PROVIDER_PRESETS: Record<ProviderPreset["kind"], ProviderPreset> = 
   },
   openrouter: {
     kind: "openrouter",
-    fast: { model: "openrouter/auto", label: "OpenRouter Auto", tier: "medium", contextTokens: 128_000, supports: { tools: true, images: true, reasoning: false } },
-    standard: { model: "openrouter/auto", label: "OpenRouter Auto", tier: "medium", contextTokens: 128_000, supports: { tools: true, images: true, reasoning: false } },
-    complex: { model: "openrouter/auto", label: "OpenRouter Auto", tier: "medium", contextTokens: 128_000, supports: { tools: true, images: true, reasoning: false } },
+    fast: { model: "openai/gpt-6-luna", label: "GPT-6 Luna", tier: "small", contextTokens: 1_050_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: false } },
+    standard: { model: "anthropic/claude-sonnet-5.6", label: "Claude Sonnet 5.6", tier: "medium", contextTokens: 1_000_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
+    complex: { model: "anthropic/claude-opus-5.6", label: "Claude Opus 5.6", tier: "large", contextTokens: 1_000_000, workingTokens: 200_000, supports: { tools: true, images: true, reasoning: true } },
   },
 };
+
+/** OpenRouter's own router, for an account that may not use a recommended model. */
+export const OPENROUTER_AUTO: PresetModelSpec = {
+  model: "openrouter/auto", label: "OpenRouter Auto", tier: "medium", contextTokens: 128_000, supports: { tools: true, images: true, reasoning: false },
+};
+
+/**
+ * How much of a model's window conversations should fill before they are summarized: all of a small
+ * window, 200,000 tokens of a large one, and never past `priceStepTokens`, the prompt size from which
+ * the model charges more per token.
+ */
+export function recommendedWorkingTokens(contextTokens: number, priceStepTokens?: number): number {
+  return Math.max(1000, Math.min(contextTokens, 200_000, priceStepTokens ?? Infinity));
+}
+
+/**
+ * The preferences a call through OpenRouter uses. A bot's own win over the provider's, except that a bot
+ * can only tighten privacy: `dataCollection: "deny"`, `zdr` and an `only` list set on the provider always
+ * hold, and its `ignore` list is added to. When both have an `only` list, the ones in both remain; none in
+ * common leaves the provider's, so a conflict never widens what the workspace allows.
+ */
+export function mergeOpenRouterRouting(provider: OpenRouterRouting | undefined, bot: OpenRouterRouting | undefined): OpenRouterRouting | undefined {
+  if (!provider || !bot) return provider ?? bot;
+  const merged: OpenRouterRouting = { ...provider, ...bot };
+  if (provider.dataCollection === "deny") merged.dataCollection = "deny";
+  if (provider.zdr) merged.zdr = true;
+  if (provider.ignore?.length) merged.ignore = [...new Set([...provider.ignore, ...(bot.ignore ?? [])])];
+  if (provider.only?.length) {
+    const both = provider.only.filter((slug) => bot.only?.includes(slug));
+    merged.only = both.length ? both : provider.only;
+  }
+  return merged;
+}
 
 export function providerPresetFor(kind: ProviderKind): ProviderPreset | undefined {
   if (kind === "mock" || kind === "openai-compatible") return undefined;

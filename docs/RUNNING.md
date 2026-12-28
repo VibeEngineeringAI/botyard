@@ -219,6 +219,14 @@ The demo model (`prv_demo`, model `demo`) needs no key. On first start, any of t
 
 With `BOTYARD_SEED=on`, the sample bots route to the first configured real provider (preferring OpenRouter, then OpenAI, Anthropic, Google Gemini, xAI Grok) with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API), `google`, `xai`, or any `openai-compatible` endpoint. The first-party providers need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
 
+**Connecting OpenRouter.** An admin can press **Connect with OpenRouter** instead of pasting a key. When Botyard is open at an `https://` address or `http://localhost`, OpenRouter sends you straight back. At any other address, and in the desktop and mobile apps, OpenRouter shows a code to paste. Either way the sign-in is good for 10 minutes and the server must be able to reach `openrouter.ai`. It needs a signed-in admin; scripts save a key through `POST /api/providers`.
+
+**OpenRouter privacy.** A provider's *Only providers that don't keep our data* (`openrouter.zdr`) and *Don't let providers store or train on our prompts* (`openrouter.dataCollection: "deny"`) apply to every bot that uses it. A bot's own routing can be stricter, never looser.
+
+**When a model call fails.** A call that fails before any of the answer has arrived moves on to the next model in the list. The last model in the list, and one already answering earlier in the same turn, is retried up to twice first for temporary failures (rate limits, timeouts from the provider, HTTP 5xx, dropped connections), waiting as long as the provider asks, up to 20 seconds per call. An account that is out of credit, a rejected key and a refused request are not retried. An answer that has started to arrive is never restarted.
+
+**Context and output size.** A model profile keeps the model's real context window and, separately, **Summarize above** (`workingTokens`): the size at which older messages are summarized, 200,000 tokens or less for recommended models, so long chats stay affordable. With **Max output** empty, a call asks for up to 4,096 tokens, or 16,384 for a model that reasons, because reasoning counts toward the limit.
+
 ### Bot setup, reviews and prompt caching
 
 Nobody writes a bot's system prompt. A new bot knows only its name: it opens the conversation by saying what it assumes it is for, asks a few questions (offering up to five answers to click), and its instructions are then written from the answers by the model assigned to the **Write instructions** task. The bot's page shows what it is set up to do and lets its manager start setup again; admins can also read the instructions that were written.

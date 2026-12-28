@@ -758,3 +758,18 @@ it("rejects a limit that is not a positive whole number", async () => {
   // Someone outside the conversation learns nothing from a bad limit either.
   expect((await request(root + "/checkpoints?limit=0", "GET", "stranger")).status).toBe(404);
 });
+
+it("sizes the summarizer call from contextTokens rather than workingTokens", async () => {
+  const { summaryBudget } = await import("./summary.ts");
+  h.ctx.services.models = {
+    policyForBot: async () => policy,
+    resolve: async () => ({
+      policy,
+      candidates: [{ provider: "p", model: "m", contextTokens: 100_000, workingTokens: 2_000, supports: { tools: false, images: false, reasoning: false } }],
+    }),
+    record: async () => {},
+  };
+  const budget = await summaryBudget(h.ctx, options);
+  // If summaryBudget had used workingTokens (2,000), allowance would be < 1,800.
+  expect(budget.allowance).toBeGreaterThan(80_000);
+});

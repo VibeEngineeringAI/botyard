@@ -74,6 +74,8 @@ Without any API keys, Botyard starts with a key-less built-in demo model so you 
 - `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) — Google Gemini
 - `XAI_API_KEY` — xAI Grok
 
+Or add one later under **Admin → Models → Providers**. For OpenRouter, **Connect with OpenRouter** signs you in there and saves a key for you, with nothing to copy.
+
 Set `BOTYARD_SEED=on` before first start to create four sample bots (Atlas, Juno, Pike, Wren) and a starter group chat.
 
 > **Back up your secret key:** On local SQLite installs without `BOTYARD_SECRET_KEY`, Botyard generates a key at `<BOTYARD_DATA_DIR>/secret-key` (`0600`). Back up that file — losing it makes stored provider keys and webhook secrets unreadable.

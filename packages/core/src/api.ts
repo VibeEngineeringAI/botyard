@@ -90,11 +90,16 @@
  *   POST   /api/providers            ProviderInput   -> PublicProvider
  *   PATCH  /api/providers/:id        ProviderPatch   -> PublicProvider
  *   DELETE /api/providers/:id                        -> { ok: true }
- *   POST   /api/providers/:id/test                   -> { ok: boolean, code: string, message: string, latencyMs?: number }
+ *   POST   /api/providers/:id/test                   -> ProviderTestResult
  *                                                                                          (checks the address and the saved key without spending tokens. `code`: ok,
  *                                                                                          key_not_checked (an OpenAI-compatible server that answers without a key),
- *                                                                                          no_key, key_rejected, rate_limited, timeout, unreachable, bad_response, provider_error)
- *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
+ *                                                                                          key_limited (the key works but may not list models), no_key, key_rejected, no_credit,
+ *                                                                                          rate_limited, timeout, unreachable, bad_response, provider_error)
+ *   GET    /api/providers/:id/models                 -> { items: ProviderModel[] }        (OpenRouter: only the models the key's account settings allow)
+ *   POST   /api/providers/openrouter/connect        OpenRouterConnectInput -> OpenRouterConnectStart
+ *                                                                                          (starts OpenRouter's sign-in, which ends in an API key; good for 10 minutes)
+ *   POST   /api/providers/openrouter/connect/finish OpenRouterConnectFinish -> PublicProvider
+ *                                                                                          (trades the code once, for the person who started it, and stores the key)
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
  *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
  *   GET    /api/bots                                 -> { items: Bot[] }                  (archived bots included, with `archived` set, so their names still resolve)
@@ -304,6 +309,7 @@ import {
   MemoryEntry,
   NotificationChannelKind,
   NotificationWebhookFormat,
+  OpenRouterRouting,
   Provider,
   Routine,
   WebhookEndpoint,
@@ -312,6 +318,7 @@ import {
   type PublicInstall,
   type PublicWebhookEndpoint,
 } from "./domain.ts";
+import type { TokenPrice } from "./pricing.ts";
 import type { ModelPolicy, ModelProfile } from "./management.ts";
 import type { MemoryUsage } from "./services.ts";
 
@@ -388,13 +395,78 @@ export interface StorageTestResult {
   objects: { ok: boolean; message: string; latencyMs: number };
 }
 
-export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true })
+export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true, openrouter: true })
   .partial({ headers: true })
   .extend({ apiKey: z.string().min(1).optional() });
 export type ProviderInput = z.infer<typeof ProviderInput>;
 /** `apiKey: null` removes the stored key. */
-export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string().min(1).nullable().optional() });
+export const ProviderPatch = ProviderInput.partial().extend({
+  apiKey: z.string().min(1).nullable().optional(),
+  /** Replaces the stored preferences as a whole; `null` removes them. */
+  openrouter: OpenRouterRouting.nullable().optional(),
+});
 export type ProviderPatch = z.infer<typeof ProviderPatch>;
+
+/** A model as its provider's list describes it. Only what the provider states; anything it leaves out is absent. */
+export interface ProviderModel {
+  id: string;
+  name?: string;
+  /** The model's context window in tokens. */
+  contextLength?: number;
+  /** Suggested `ModelProfile.workingTokens` for it (see `recommendedWorkingTokens`). Present with `contextLength`. */
+  workingTokens?: number;
+  maxOutputTokens?: number;
+  supports?: { tools?: boolean; images?: boolean; reasoning?: boolean };
+  /** Its standard price in USD per million tokens. */
+  price?: TokenPrice;
+  /** When the provider stops serving it (epoch ms). */
+  retiresAt?: number;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  code:
+    | "ok" | "key_not_checked" | "key_limited" | "no_key" | "key_rejected" | "no_credit" | "rate_limited"
+    | "timeout" | "unreachable" | "bad_response" | "provider_error";
+  message: string;
+  latencyMs?: number;
+  /** OpenRouter only: the key's own spending limit and use, in USD. */
+  key?: ProviderKeyStatus;
+}
+
+export interface ProviderKeyStatus {
+  usedUsd?: number;
+  /** Absent: the key has no limit of its own. */
+  limitUsd?: number;
+  remainingUsd?: number;
+  /** How often the limit starts over, e.g. "monthly". Absent: never. */
+  limitReset?: string;
+  expiresAt?: number;
+}
+
+export const OpenRouterConnectInput = z.object({
+  /** The origin of the page asking, e.g. `https://botyard.example.com`. Must be one the server accepts. Absent: the person copies a code. */
+  origin: z.string().max(300).optional(),
+  /** Give this provider the new key. Absent: a new provider is added. */
+  providerId: z.string().min(1).optional(),
+});
+export type OpenRouterConnectInput = z.infer<typeof OpenRouterConnectInput>;
+
+export interface OpenRouterConnectStart {
+  /** Where to send the person. */
+  url: string;
+  /** Names this attempt; sent back when finishing. */
+  state: string;
+  /**
+   * `redirect`: OpenRouter returns to `<origin>/models/providers?state=…&code=…` (on denial, without a code).
+   * `code`: OpenRouter shows a code to copy, because it only returns to https addresses and to localhost.
+   */
+  mode: "redirect" | "code";
+  expiresAt: number;
+}
+
+export const OpenRouterConnectFinish = z.object({ state: z.string().min(1).max(200), code: z.string().trim().min(1).max(1000) });
+export type OpenRouterConnectFinish = z.infer<typeof OpenRouterConnectFinish>;
 
 /**
  * `instructions` is accepted from the bot's manager (its creator or an admin).

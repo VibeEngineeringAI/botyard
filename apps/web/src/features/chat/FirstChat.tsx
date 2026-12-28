@@ -151,6 +151,14 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
           model: modelId,
           tier: "medium",
           ...(info?.contextLength && info.contextLength >= 1000 && { contextTokens: Math.floor(info.contextLength) }),
+          ...(info?.workingTokens && info.workingTokens >= 1000 && { workingTokens: Math.floor(info.workingTokens) }),
+          ...(info?.supports && {
+            supports: {
+              tools: info.supports.tools ?? true,
+              images: info.supports.images ?? false,
+              reasoning: info.supports.reasoning ?? false,
+            },
+          }),
         });
         profileId = created.id;
       }

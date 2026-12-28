@@ -157,6 +157,27 @@ describe("RoutingPage", () => {
     expect(api.calls.some((c) => c.path.startsWith("/api/conversations/conv_1") && c.method === "GET")).toBe(false);
   });
 
+  it("labels no_credit attempt errors readably in both the table and the drawer", async () => {
+    const outOfCredit = decision("rd_credit", {
+      chosen: { profileId: "pf_haiku", provider: "prv_or", model: "anthropic/claude-haiku-5.5" },
+      attempts: [
+        { profileId: "pf_sonnet", provider: "prv_or", model: "anthropic/claude-sonnet-5.5", ok: false, error: "no_credit", ms: 200 },
+        { profileId: "pf_haiku", provider: "prv_or", model: "anthropic/claude-haiku-5.5", ok: true, ms: 700 },
+      ],
+    });
+    const api = server();
+    api.setFirst([outOfCredit]);
+    render();
+    const table = await screen.findByRole("table", { name: "Routing decisions" });
+    const row = within(table).getAllByRole("row")[1]!;
+    expect(row.textContent).toContain("2 tries · out of credit");
+
+    await userEvent.click(within(table).getByRole("button", { name: /Open the decision from/ }));
+    const drawer = within(await screen.findByRole("dialog", { name: "Routing decision" }));
+    const attempts = within(drawer.getByRole("region", { name: "Attempts" })).getAllByRole("listitem");
+    expect(attempts[0]!.textContent).toContain("Out of credit");
+  });
+
   it("names the rolling window, marks a capped scan as partial and words estimates and unknown prices", async () => {
     const from = Date.UTC(2026, 10, 27, 0, 5);
     const totals: RoutingTotals = {

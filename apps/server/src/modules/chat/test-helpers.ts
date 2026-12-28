@@ -49,8 +49,11 @@ export interface Harness extends BotyardApp {
  * `shared`: another harness whose stores and clock this one uses, as a second
  * server process on the same database would.
  */
+const noWait = (_ms: number, signal?: AbortSignal) =>
+  signal?.aborted ? Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError")) : Promise.resolve();
+
 export async function startHarness(options: ChatOptions = {}, env: Record<string, string> = {}, shared?: Harness, modules: ServerModule[] = []): Promise<Harness> {
-  const chat = createChatModule({ demoDelayMs: 0, ...options });
+  const chat = createChatModule({ demoDelayMs: 0, sleep: noWait, ...options });
   const clock = shared?.clock ?? { time: T0 };
   const app = await createTestApp({
     modules: [chat, ...modules], now: () => clock.time, testViewers: true,

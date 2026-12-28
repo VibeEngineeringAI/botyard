@@ -46,8 +46,13 @@ import type {
   MarketplaceItemSummary,
   MarketplaceItemType,
   Message,
+  OpenRouterConnectFinish,
+  OpenRouterConnectInput,
+  OpenRouterConnectStart,
   ProviderInput,
+  ProviderModel,
   ProviderPatch,
+  ProviderTestResult,
   PublicInstall,
   PublicProvider,
   PublicWebhookEndpoint,
@@ -119,11 +124,7 @@ export interface BotCapabilities {
   skills: { itemId: string; name: string; description: string }[];
   mcpServers: { itemId: string; name: string; transport: string }[];
 }
-export interface ProviderModel {
-  id: string;
-  name?: string;
-  contextLength?: number;
-}
+export type { ProviderModel, ProviderTestResult };
 export interface CronDescription {
   valid: boolean;
   description: string;
@@ -292,14 +293,6 @@ const put = <T>(path: string, body: unknown) => request<T>("PUT", path, { body }
 const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, { body });
 const del = (path: string) => request<Ok>("DELETE", path);
 
-/** What POST /api/providers/:id/test answers. `code` says which outcome it was. */
-export interface ProviderTestResult {
-  ok: boolean;
-  code?: "ok" | "key_not_checked" | "no_key" | "key_rejected" | "rate_limited" | "timeout" | "unreachable" | "bad_response" | "provider_error";
-  message: string;
-  latencyMs?: number;
-}
-
 export const api = {
   health: () => get<Health>("/api/health"),
 
@@ -350,6 +343,8 @@ export const api = {
     remove: (id: string) => del(`/api/providers/${enc(id)}`),
     test: (id: string) => post<ProviderTestResult>(`/api/providers/${enc(id)}/test`),
     models: (id: string) => get<List<ProviderModel>>(`/api/providers/${enc(id)}/models`),
+    connectOpenRouter: (input: OpenRouterConnectInput = {}) => post<OpenRouterConnectStart>("/api/providers/openrouter/connect", input),
+    finishOpenRouter: (input: OpenRouterConnectFinish) => post<PublicProvider>("/api/providers/openrouter/connect/finish", input),
   },
 
   bots: {

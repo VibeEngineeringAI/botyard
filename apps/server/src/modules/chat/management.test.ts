@@ -27,7 +27,7 @@ afterEach(async () => {
   h = undefined;
 });
 
-const CATEGORIES = ["rate_limited", "auth", "timeout", "unavailable", "bad_request", "empty", "not_configured", "aborted", "error"];
+const CATEGORIES = ["rate_limited", "no_credit", "auth", "timeout", "unavailable", "bad_request", "empty", "not_configured", "aborted", "error"];
 
 // --- A small in-test ModelDirectory --------------------------------------------------
 
@@ -59,7 +59,7 @@ async function fakeModels(harness: Harness, pol: ModelPolicy, profiles: ModelPro
       return {
         policy: fake.policy,
         candidates: [
-          ...ids.map((id) => byId.get(id)!).map((p) => ({ profileId: p.id, provider: p.provider, model: p.model, contextTokens: p.contextTokens, supports: p.supports, ...(p.price ? { price: p.price } : {}) })),
+          ...ids.map((id) => byId.get(id)!).map((p) => ({ profileId: p.id, provider: p.provider, model: p.model, contextTokens: p.contextTokens, ...(p.workingTokens !== undefined ? { workingTokens: p.workingTokens } : {}), supports: p.supports, ...(p.price ? { price: p.price } : {}) })),
           ...last.map((ref: ModelRef) => ({ ...ref, contextTokens: 128_000, supports: { tools: true, images: false, reasoning: false } })),
         ],
       };
@@ -658,6 +658,40 @@ describe("context", () => {
     expect(JSON.stringify(prompts[0])).not.toContain("OLD-AND-HUGE");
     expect(JSON.stringify(prompts[0])).toContain("left out to fit the context window");
     expect(models.decisions[0]).not.toHaveProperty("usedCheckpointId");
+  });
+
+  it("budgets compaction against workingTokens while accepting a single message that fits contextTokens", async () => {
+    const prompts: unknown[][] = [];
+    const model = scripted([{ text: "accepted" }]);
+    const realStream = model.doStream.bind(model);
+    model.doStream = async (call) => { prompts.push(call.prompt); return realStream(call); };
+    h = await policyHarness({ m: model });
+    // Large real window (100k), small working window (6k): compaction triggers early, while a 10k single message still fits.
+    const p = profile("wide", "m", "medium", { contextTokens: 100_000, workingTokens: 6_000 });
+    await fakeModels(h, policy({ chat: { simple: [p.id], standard: [p.id], complex: [p.id] } }, { compaction: { enabled: true, triggerRatio: 0.7 } }), [p]);
+    const scheduled: any[] = [];
+    h.ctx.services.compactor = {
+      async contextFor(conversationId) {
+        const stored = (await h!.ctx.docs.query<Message>(keys.messages(conversationId), { prefix: "msg#" })).items.map((d) => d.data);
+        return { pinned: [], messages: stored };
+      },
+      async compact() { return null; },
+      async schedule(conversationId, opts) { scheduled.push({ conversationId, ...opts }); },
+    };
+    const atlas = await h.addBot("Atlas");
+    const id = await direct(h, atlas.id);
+    const bigMessage = "手".repeat(5_000); // ~10,000 tokens: well past workingTokens (6,000), well within contextTokens (100,000)
+    const response = await h.send(id, bigMessage);
+    expect(response.status).toBe(200);
+    expect(streamedText(await readChunks(response))).toBe("accepted");
+    await h.idle();
+    // Sent verbatim without trimming or 413, and compaction is scheduled with the workingTokens budget.
+    expect(JSON.stringify(prompts[0])).toContain(bigMessage);
+    expect(JSON.stringify(prompts[0])).not.toContain("left out to fit the context window");
+    expect(scheduled).toEqual([expect.objectContaining({ conversationId: id, botId: atlas.id })]);
+    expect(scheduled[0].budgetTokens).toBeLessThan(Math.floor(6_000 * 0.7));
+    // Output cap still follows contextTokens, not workingTokens.
+    expect(model.doStreamCalls[0]!.maxOutputTokens).toBe(4096);
   });
 
   it("rejects an oversized verbatim request before calling the provider", async () => {

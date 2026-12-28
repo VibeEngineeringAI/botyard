@@ -10,7 +10,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { getModelCapabilities as anthropicCapabilities } from "@ai-sdk/anthropic/internal";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
-import { keys, listPrice, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
+import { keys, listPrice, mergeOpenRouterRouting, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type OpenRouterRouting, type Provider, type TaskKind } from "@botyard/core";
 import { providersFor } from "../bots/provider-store.ts";
 import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
@@ -29,6 +29,8 @@ export interface RouterOptions {
   demoDelayMs: number;
   /** How long a model may take to produce its first chunk before the next one is tried. */
   firstChunkTimeoutMs: number;
+  /** Test hook: wait before retrying a transient failure. Defaults to a real abortable timer. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Test hook: return a model to use instead of the real provider. */
   resolveModel?: (provider: Provider, ref: ModelRef) => LanguageModelV4 | undefined;
   /** Test hook: return a decision model to use instead of the real provider's. */
@@ -36,7 +38,51 @@ export interface RouterOptions {
 }
 
 /** Short, fixed error categories. They go into routing decisions; provider text never does. */
-export type ErrorCategory = "rate_limited" | "auth" | "timeout" | "unavailable" | "bad_request" | "empty" | "not_configured" | "aborted" | "error";
+export type ErrorCategory = "rate_limited" | "no_credit" | "auth" | "timeout" | "unavailable" | "bad_request" | "empty" | "not_configured" | "aborted" | "error";
+
+const NO_CREDIT_OPENAI_CODES = new Set([
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "organization_spend_limit_exceeded",
+  "project_spend_limit_exceeded",
+  "api_key_spend_limit_exceeded",
+]);
+const NO_CREDIT_ANTHROPIC_CODES = new Set(["enforced_spend_limit_reached"]);
+const MAX_ERROR_BODY_CHARS = 16_384;
+
+function hasNoCreditMarker(payload: unknown): boolean {
+  if (!payload || typeof payload !== "object") return false;
+  const err = (payload as Record<string, unknown>).error;
+  if (!err || typeof err !== "object") return false;
+  const record = err as Record<string, unknown>;
+  if (typeof record.code === "string" && NO_CREDIT_OPENAI_CODES.has(record.code)) return true;
+  if (record.type === "insufficient_quota") return true;
+  const details = record.details;
+  if (details && typeof details === "object") {
+    const code = (details as Record<string, unknown>).error_code;
+    if (typeof code === "string" && NO_CREDIT_ANTHROPIC_CODES.has(code)) return true;
+  }
+  return false;
+}
+
+/** OpenRouter holds back credit for calls still running. This refusal ends when they do, unlike an empty account. */
+function hasInFlightBudgetMarker(payload: unknown): boolean {
+  const metadata = (payload as { error?: { metadata?: { limit_source?: unknown } | null } | null } | null | undefined)?.error?.metadata;
+  return metadata?.limit_source === "openrouter_in_flight_budget";
+}
+
+/** Whether a provider's error body, parsed by the SDK or still text, carries a marker. */
+function errorBodyHas(error: { data?: unknown; responseBody?: unknown }, marker: (payload: unknown) => boolean): boolean {
+  if (marker(error.data)) return true;
+  if (typeof error.responseBody === "string" && error.responseBody.length > 0 && error.responseBody.length <= MAX_ERROR_BODY_CHARS) {
+    try {
+      return marker(JSON.parse(error.responseBody));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
 
 /** A user-facing failure to resolve or call a model. The message is a plain sentence (for admins: it may name the provider). */
 export class ModelUnavailableError extends Error {
@@ -51,12 +97,13 @@ export class ModelUnavailableError extends Error {
 export function errorCategory(error: unknown): ErrorCategory {
   const inner = (error as { lastError?: unknown })?.lastError ?? error;
   if (inner instanceof ModelUnavailableError) return inner.category;
-  const e = inner as { name?: string; statusCode?: unknown; cause?: unknown };
+  const e = inner as { name?: string; statusCode?: unknown; cause?: unknown; data?: unknown; responseBody?: unknown };
   if (e?.name === "TimeoutError") return "timeout";
   if (e?.name === "AbortError") return (e.cause as { name?: string } | undefined)?.name === "TimeoutError" ? "timeout" : "aborted";
   const status = typeof e?.statusCode === "number" ? e.statusCode : undefined;
-  if (status === 429) return "rate_limited";
-  if (status === 401 || status === 402 || status === 403) return "auth";
+  if (status === 402) return errorBodyHas(e, hasInFlightBudgetMarker) ? "rate_limited" : "no_credit";
+  if (status === 429) return errorBodyHas(e, hasNoCreditMarker) ? "no_credit" : "rate_limited";
+  if (status === 401 || status === 403) return "auth";
   if (status === 408 || status === 504) return "timeout";
   if (status !== undefined && status >= 400 && status < 500) return "bad_request";
   if (status !== undefined && status >= 500) return "unavailable";
@@ -70,6 +117,8 @@ export function memberErrorSentence(category: ErrorCategory | string | undefined
   switch (category) {
     case "rate_limited":
       return "The bot is busy right now. Try again in a moment.";
+    case "no_credit":
+      return "The bot's model is out of credit. Ask an admin to check it.";
     case "auth":
     case "not_configured":
       return "The bot's model is not set up correctly. Ask an admin to check it.";
@@ -130,7 +179,7 @@ function cachedProfile(ctx: AppContext, id: string): Promise<ModelProfile | unde
 }
 
 /** Maps Botyard's camelCase OpenRouter preferences onto OpenRouter's request field names. */
-function openRouterPreferences(routing: NonNullable<Bot["routing"]>["openrouter"]) {
+function openRouterPreferences(routing: OpenRouterRouting | undefined) {
   if (!routing) return undefined;
   const prefs: Record<string, unknown> = {};
   if (routing.sort) prefs.sort = routing.sort;
@@ -139,6 +188,7 @@ function openRouterPreferences(routing: NonNullable<Bot["routing"]>["openrouter"
   if (routing.ignore) prefs.ignore = routing.ignore;
   if (routing.allowFallbacks !== undefined) prefs.allow_fallbacks = routing.allowFallbacks;
   if (routing.dataCollection) prefs.data_collection = routing.dataCollection;
+  if (routing.zdr !== undefined) prefs.zdr = routing.zdr;
   return Object.keys(prefs).length ? prefs : undefined;
 }
 
@@ -162,7 +212,15 @@ export async function resolveModel(
     if (!profile?.enabled || profile.provider !== ref.provider || profile.model !== ref.model) {
       throw new ModelUnavailableError("The model profile is no longer available.", { category: "not_configured" });
     }
-    ref = { ...ref, supports: profile.supports, price: profile.price, contextTokens: profile.contextTokens, maxOutputTokens: profile.maxOutputTokens };
+    ref = {
+      ...ref,
+      supports: profile.supports,
+      price: profile.price,
+      contextTokens: profile.contextTokens,
+      workingTokens: profile.workingTokens,
+      maxOutputTokens: profile.maxOutputTokens,
+      effort: profile.effort,
+    };
   }
   // A model without a price of its own is charged at the provider's published price, where one is known.
   if (!ref.price) {
@@ -187,7 +245,7 @@ export async function resolveModel(
         compatibility: "strict",
         ...fetchOption,
       });
-      const prefs = openRouterPreferences(extra.bot.routing?.openrouter);
+      const prefs = openRouterPreferences(mergeOpenRouterRouting(provider.openrouter, extra.bot.routing?.openrouter));
       // `usage.include` makes OpenRouter report the cost of each call, which the daily budget uses.
       const model = openrouter.chat(ref.model, { usage: { include: true }, ...(prefs ? { provider: prefs } : {}) } as Parameters<typeof openrouter.chat>[1]);
       return { ref, kind: provider.kind, model: model as LanguageModelV4 };
@@ -274,8 +332,10 @@ export async function providerKind(ctx: AppContext, ref: ModelRef): Promise<Prov
 /** A model the router may use, with what is known about it. */
 export interface Candidate extends ModelChoice {
   contextTokens?: number;
+  workingTokens?: number;
   maxOutputTokens?: number;
   supports?: ModelProfile["supports"];
+  effort?: ModelProfile["effort"];
   price?: ModelProfile["price"];
   /** The complexity tier whose list it came from (policies only). */
   tier?: ComplexityTier;
@@ -322,6 +382,9 @@ const NOT_CONTENT = new Set<StreamPart["type"]>(["stream-start", "response-metad
 
 export function describeModelError(error: unknown): string {
   if (error instanceof ModelUnavailableError) return error.message;
+  if (errorCategory(error) === "no_credit") {
+    return "The provider account is out of credit or reached its spending limit. Add credit or raise the limit with the provider.";
+  }
   const e = error as { name?: string; message?: string; statusCode?: number };
   const status = typeof e?.statusCode === "number" ? ` (HTTP ${e.statusCode})` : "";
   // Provider error bodies can echo Authorization. Retain the HTTP status,
@@ -333,6 +396,92 @@ export function describeModelError(error: unknown): string {
 
 function abortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+const MAX_RETRIES = 2;
+const MAX_RETRY_WAIT_MS = 20_000;
+const NETWORK_ERROR_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN",
+  "EHOSTUNREACH", "ENETUNREACH", "EPIPE", "ERR_SOCKET_CLOSED",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET", "UND_ERR_CLOSED",
+]);
+
+function responseHeader(error: unknown, name: string): string | undefined {
+  const inner = (error as { lastError?: unknown })?.lastError ?? error;
+  const headers = (inner as { responseHeaders?: unknown })?.responseHeaders;
+  if (!headers || typeof headers !== "object") return undefined;
+  if (headers instanceof Headers) return headers.get(name) ?? undefined;
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+    if (k.toLowerCase() === lower && typeof v === "string") return v;
+  }
+  return undefined;
+}
+
+function isNetworkError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { name?: string; code?: unknown; cause?: unknown };
+  if (e.name === "AI_APICallError" || e.name === "AI_RetryError") return true;
+  if (error instanceof TypeError) return true;
+  if (typeof e.code === "string" && NETWORK_ERROR_CODES.has(e.code)) return true;
+  return e.cause !== undefined && e.cause !== error && isNetworkError(e.cause);
+}
+
+function isTransientError(error: unknown): boolean {
+  const inner = (error as { lastError?: unknown })?.lastError ?? error;
+  if (inner instanceof ModelUnavailableError) return false;
+  const e = inner as { name?: string; statusCode?: unknown };
+  if (e?.name === "AbortError" || e?.name === "TimeoutError") return false;
+  if (responseHeader(inner, "x-should-retry")?.trim().toLowerCase() === "false") return false;
+  const status = typeof e?.statusCode === "number" ? e.statusCode : undefined;
+  if (status !== undefined) {
+    if (status === 408 || status === 409 || status >= 500) return true;
+    if (status === 429 || status === 402) return errorCategory(inner) === "rate_limited";
+    return false;
+  }
+  return isNetworkError(inner);
+}
+
+function parseRetryAfterMs(error: unknown, nowMs = Date.now()): number | undefined {
+  const rawMs = responseHeader(error, "retry-after-ms")?.trim();
+  if (rawMs !== undefined && rawMs !== "") {
+    const ms = Number(rawMs);
+    if (Number.isFinite(ms)) return Math.max(0, ms);
+  }
+  const raw = responseHeader(error, "retry-after")?.trim();
+  if (raw !== undefined && raw !== "") {
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+    const dateMs = Date.parse(raw);
+    if (Number.isFinite(dateMs)) return Math.max(0, dateMs - nowMs);
+  }
+  return undefined;
+}
+
+function retryWaitMs(error: unknown, retryIndex: number): number {
+  const headerMs = parseRetryAfterMs(error);
+  if (headerMs !== undefined) return headerMs;
+  const base = 500 * 2 ** retryIndex;
+  return Math.round(base * (0.75 + Math.random() * 0.5));
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      reject(abortError(signal!));
+    };
+    timer = setTimeout(() => {
+      timer = undefined;
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /** [A-Za-z0-9+/=_-] */
@@ -419,6 +568,16 @@ export function defaultOutputBudget(window: number): number {
 export const REASONING_OUTPUT_FLOOR = 1024;
 
 /**
+ * The output limit for a call when neither the call nor the profile sets one. A model that reasons
+ * gets more room, or a long think would use up the whole limit and leave no answer.
+ */
+const REASONING_OUTPUT_BUDGET = 16_384;
+function outputBudgetFor({ ref, kind }: ResolvedModel, window: number): number {
+  const paysForReasoning = ref.supports?.reasoning === true && (kind === "openai" || kind === "anthropic" || kind === "openrouter");
+  return paysForReasoning ? Math.min(REASONING_OUTPUT_BUDGET, Math.ceil(window / 8)) : defaultOutputBudget(window);
+}
+
+/**
  * What a call costs at a candidate's price: the profile's own, or the
  * provider's published one (which may charge more for a long prompt).
  */
@@ -465,31 +624,47 @@ function openaiCacheKey(prompt: CallOptions["prompt"]): string {
  * calls of a conversation: they depend only on the provider kind and the profile, never on the
  * task, the step or who is reading.
  */
-function reasoningSummaryOptions(kind: "openai" | "anthropic", candidate: Candidate): NonNullable<CallOptions["providerOptions"]>[string] {
+function reasoningOptions(kind: "openai" | "anthropic" | "openrouter", candidate: Candidate): NonNullable<CallOptions["providerOptions"]>[string] {
   if (candidate.supports?.reasoning !== true) return {};
-  if (kind === "openai") return { reasoningSummary: "auto" };
-  // `display` is only accepted with adaptive thinking; a Claude model without it would reject the call.
-  return anthropicCapabilities(candidate.model).supportsAdaptiveThinking ? { thinking: { type: "adaptive", display: "summarized" } } : {};
+  if (kind === "openai") {
+    return { reasoningSummary: "auto", ...(candidate.effort ? { reasoningEffort: candidate.effort } : {}) };
+  }
+  if (kind === "anthropic") {
+    // `display` and `effort` are only accepted with adaptive thinking; a Claude model without it would reject the call.
+    return anthropicCapabilities(candidate.model).supportsAdaptiveThinking
+      ? { thinking: { type: "adaptive", display: "summarized" }, ...(candidate.effort ? { effort: candidate.effort } : {}) }
+      : {};
+  }
+  return candidate.effort ? { reasoning: { effort: candidate.effort } } : {};
 }
 
 /** Adjusts a call for the vendor it goes to. */
 function vendorOptions({ ref: candidate, kind }: ResolvedModel, options: CallOptions): CallOptions {
-  if (kind !== "openai" && kind !== "anthropic") return options;
+  if (kind !== "openai" && kind !== "anthropic" && kind !== "openrouter") return options;
   const adjusted = options.maxOutputTokens !== undefined && options.maxOutputTokens < REASONING_OUTPUT_FLOOR
     ? { ...options, maxOutputTokens: REASONING_OUTPUT_FLOOR }
     : options;
-  const summaries = reasoningSummaryOptions(kind, candidate);
+  const reasoning = reasoningOptions(kind, candidate);
   if (kind === "anthropic") {
     return {
       ...adjusted,
       prompt: markAnthropicCache(adjusted.prompt),
-      providerOptions: { ...adjusted.providerOptions, anthropic: { ...summaries, ...adjusted.providerOptions?.anthropic } },
+      providerOptions: { ...adjusted.providerOptions, anthropic: { ...reasoning, ...adjusted.providerOptions?.anthropic } },
     };
+  }
+  if (kind === "openrouter") {
+    const openrouter: NonNullable<CallOptions["providerOptions"]>[string] = {
+      ...(candidate.model.startsWith("anthropic/") ? { cache_control: { type: "ephemeral" } } : {}),
+      ...reasoning,
+    };
+    return Object.keys(openrouter).length
+      ? { ...adjusted, providerOptions: { ...adjusted.providerOptions, openrouter: { ...openrouter, ...adjusted.providerOptions?.openrouter } } }
+      : adjusted;
   }
   // Stateless: OpenAI keeps no copy of the exchange to continue from later. The history is sent each time.
   return {
     ...adjusted,
-    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: openaiCacheKey(adjusted.prompt), ...summaries, ...adjusted.providerOptions?.openai } },
+    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: openaiCacheKey(adjusted.prompt), ...reasoning, ...adjusted.providerOptions?.openai } },
   };
 }
 
@@ -516,7 +691,7 @@ function optionsFor(resolved: ResolvedModel, call: CallOptions, inputTokens: num
   if (!candidate.contextTokens) return options;
   const remaining = Math.floor(candidate.contextTokens * 0.9) - inputTokens;
   if (remaining < 1) throw new ModelUnavailableError("The request exceeds the model's context window.", { category: "bad_request" });
-  const requested = options.maxOutputTokens ?? candidate.maxOutputTokens ?? defaultOutputBudget(candidate.contextTokens);
+  const requested = options.maxOutputTokens ?? candidate.maxOutputTokens ?? outputBudgetFor(resolved, candidate.contextTokens);
   return { ...options, maxOutputTokens: Math.min(remaining, requested, candidate.maxOutputTokens ?? requested) };
 }
 
@@ -553,6 +728,8 @@ export interface FailoverOptions {
    * computer lease) until the turn's own limit. Default 90 seconds.
    */
   chunkTimeoutMs?: number;
+  /** Test hook: wait before retrying a transient failure. Defaults to a real abortable timer. */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   newCallId: () => string;
   /** Called once per model call when it has finished (or failed). Must not throw. */
   onCall?: (record: CallRecord) => void;
@@ -563,10 +740,14 @@ export interface FailoverOptions {
  * fails before producing any content (error, HTTP failure, unknown provider,
  * no first chunk within the timeout) is skipped for the next; the list already
  * continues into the next tier's candidates, so a tier that fails entirely
- * steps up. Once a candidate has produced content it answers the rest of the
- * turn: a later failure surfaces as an error rather than switching models
- * mid-answer. The only planned switch is at a step boundary, when a chat turn
- * starts using tools and the tool-use list does not include the current model.
+ * steps up. On the last candidate of a call, transient failures are retried up
+ * to twice (honouring Retry-After within a 20 s call cap). Once a candidate has
+ * produced content it becomes the locked model for later steps of the turn: if
+ * it fails on a later step before that step streams any content, it is retried
+ * first and then the task's other candidates are tried, locking onto whichever
+ * answers. A step that has already streamed content is never restarted. A
+ * planned switch still happens at a step boundary when a chat turn starts using
+ * tools and the tool-use list does not include the current model.
  */
 export class FailoverModel implements LanguageModelV4 {
   readonly specificationVersion = "v4";
@@ -655,11 +836,12 @@ export class FailoverModel implements LanguageModelV4 {
     }
   }
 
-  private lock(candidate: Candidate, task: TaskKind, index: number, record: CallRecord) {
+  private lock(candidate: Candidate, task: TaskKind, index: number, record: CallRecord, wasLocked: boolean) {
     this.locked = { candidate, task };
     record.chosen = candidate;
     record.chosenIndex = index;
-    this.answered = { provider: candidate.provider, model: candidate.model, fellBack: index > 0 };
+    const fellBack = index > 0 || (wasLocked && (this.answered?.fellBack ?? false));
+    this.answered = { provider: candidate.provider, model: candidate.model, fellBack };
   }
 
   private observe(record: CallRecord, part: StreamPart | { type: "finish"; usage: GenerateResult["usage"]; providerMetadata?: GenerateResult["providerMetadata"] }, outputEstimate = 0) {
@@ -676,134 +858,142 @@ export class FailoverModel implements LanguageModelV4 {
     this.usage.cacheReadTokens += cacheRead;
     this.usage.cacheWriteTokens += cacheWrite;
     this.usage.outputTokens += output;
-    const cost = (part.providerMetadata?.openrouter as { usage?: { cost?: unknown } } | undefined)?.usage?.cost;
+    const orUsage = (part.providerMetadata?.openrouter as { usage?: { cost?: unknown; costDetails?: { upstreamInferenceCost?: unknown } } } | undefined)?.usage;
+    const rawIsByok = (part.usage.raw as { is_byok?: unknown } | undefined)?.is_byok === true;
+    const upstreamCost = rawIsByok && typeof orUsage?.costDetails?.upstreamInferenceCost === "number" ? orUsage.costDetails.upstreamInferenceCost : undefined;
+    const providerCost = typeof orUsage?.cost === "number" ? orUsage.cost + (upstreamCost ?? 0) : upstreamCost;
     const price = record.chosen?.price;
-    const charge = typeof cost === "number" ? cost : price ? estimateCharge(price, { input, cacheRead, cacheWrite, output }) : undefined;
+    const charge = providerCost !== undefined ? providerCost : price ? estimateCharge(price, { input, cacheRead, cacheWrite, output }) : undefined;
     if (charge !== undefined) {
-      record.costEstimated = record.costEstimated === true || typeof cost !== "number";
+      record.costEstimated = record.costEstimated === true || providerCost === undefined;
       record.costUsd = (record.costUsd ?? 0) + charge;
       this.costUsd = (this.costUsd ?? 0) + charge;
     }
   }
 
-  private failed(record: CallRecord, candidate: Candidate, error: unknown, started: number) {
+  private failed(record: CallRecord, candidate: Candidate, error: unknown, started: number, callFailures: string[]) {
     record.attempts.push({ ...choiceOf(candidate), ok: false, error: errorCategory(error), ms: Math.round(performance.now() - started) });
-    this.failures.push(`${candidate.provider}/${candidate.model}: ${describeModelError(error)}`);
+    const line = `${candidate.provider}/${candidate.model}: ${describeModelError(error)}`;
+    this.failures.push(line);
+    callFailures.push(line);
   }
 
-  private allFailed(record: CallRecord, lastError: unknown): never {
+  private allFailed(record: CallRecord, lastError: unknown, callFailures: string[]): never {
     this.finish(record);
-    const detail = this.failures.length === 1 ? this.failures[0]!.replace(/^[^:]+: /, "") : this.failures.join(" ");
+    const unique = [...new Set(callFailures)];
+    const detail = unique.length === 1 ? unique[0]!.replace(/^[^:]+: /, "") : unique.join(" ");
     throw new ModelUnavailableError(`No model could answer. ${detail}`, { cause: lastError, category: errorCategory(lastError) });
   }
 
-  /** Whether the locked model keeps answering this call (same task, or the new task's list includes it). */
-  private async keepLocked(task: TaskKind): Promise<boolean> {
+  /** Ordered candidates to try for this call: locked model first when kept, followed by the rest of the task's list. */
+  private async candidatesToTry(task: TaskKind): Promise<{ ordered: Candidate[]; wasLocked: boolean }> {
+    const list = await this.candidatesFor(task);
     const locked = this.locked;
-    if (!locked) return false;
-    if (locked.task === task) return true;
-    const keep = (await this.candidatesFor(task)).some((candidate) => sameModel(candidate, locked.candidate));
-    if (keep) locked.task = task;
-    return keep;
+    if (!locked) return { ordered: list, wasLocked: false };
+    if (locked.task !== task) {
+      if (!list.some((candidate) => sameModel(candidate, locked.candidate))) {
+        return { ordered: list, wasLocked: false };
+      }
+      locked.task = task;
+    }
+    return {
+      ordered: [locked.candidate, ...list.filter((candidate) => !sameModel(candidate, locked.candidate))],
+      wasLocked: true,
+    };
   }
 
-  async doGenerate(options: CallOptions): Promise<GenerateResult> {
+  private async runWithFailover<T>(
+    options: CallOptions,
+    execute: (resolved: ResolvedModel, callOptions: CallOptions, record: CallRecord) => Promise<() => T>,
+  ): Promise<T> {
     const task = this.taskFor(options.prompt);
     const record = this.begin(task, options);
-    if (await this.keepLocked(task)) {
-      const { candidate } = this.locked!;
-      const started = performance.now();
-      try {
-        const resolved = await this.resolve(candidate);
-        const result = await generateOnce(resolved.model, optionsFor(resolved, options, record.contextTokens));
-        record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        record.chosen = resolved.ref;
-        record.chosenIndex = 0;
-        this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) },
-          record.chosen?.price && result.usage.outputTokens.total === undefined ? estimateTokens(JSON.stringify(result.content)) : 0);
-        return result;
-      } catch (error) {
-        this.failed(record, candidate, error, started);
-        throw error;
-      } finally {
-        this.finish(record);
-      }
-    }
+    const { ordered, wasLocked } = await this.candidatesToTry(task);
+    const sleep = this.options.sleep ?? defaultSleep;
+    const callFailures: string[] = [];
     let lastError: unknown;
-    for (const [index, candidate] of (await this.candidatesFor(task)).entries()) {
+    let totalWaitMs = 0;
+
+    for (const [index, candidate] of ordered.entries()) {
       if (options.abortSignal?.aborted) {
         this.finish(record);
         throw abortError(options.abortSignal);
       }
-      const started = performance.now();
+      let resolved: ResolvedModel;
+      let callOptions: CallOptions;
+      const resolveStarted = performance.now();
       try {
-        const resolved = await this.resolve(candidate);
-        const result = await generateOnce(resolved.model, optionsFor(resolved, options, record.contextTokens));
-        record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        this.lock(resolved.ref, task, index, record);
-        this.observe(record, { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) },
-          record.chosen?.price && result.usage.outputTokens.total === undefined ? estimateTokens(JSON.stringify(result.content)) : 0);
-        this.finish(record);
-        return result;
+        resolved = await this.resolve(candidate);
+        callOptions = optionsFor(resolved, options, record.contextTokens);
       } catch (error) {
-        this.failed(record, candidate, error, started);
+        this.failed(record, candidate, error, resolveStarted, callFailures);
         if (options.abortSignal?.aborted) {
           this.finish(record);
           throw error;
         }
         lastError = error;
+        continue;
+      }
+      const canRetry = (wasLocked && index === 0) || index === ordered.length - 1;
+      for (let retries = 0; ; ) {
+        if (options.abortSignal?.aborted) {
+          this.finish(record);
+          throw abortError(options.abortSignal);
+        }
+        const started = performance.now();
+        try {
+          const finalize = await execute(resolved, callOptions, record);
+          record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
+          this.lock(resolved.ref, task, index, record, wasLocked);
+          return finalize();
+        } catch (error) {
+          this.failed(record, candidate, error, started, callFailures);
+          if (options.abortSignal?.aborted) {
+            this.finish(record);
+            throw error;
+          }
+          lastError = error;
+          if (!canRetry || retries >= MAX_RETRIES || !isTransientError(error)) break;
+          const waitMs = retryWaitMs(error, retries);
+          if (waitMs > MAX_RETRY_WAIT_MS || totalWaitMs + waitMs > MAX_RETRY_WAIT_MS) {
+            lastError = errorCategory(error) === "rate_limited"
+              ? error
+              : new ModelUnavailableError(describeModelError(error), { cause: error, category: "rate_limited" });
+            break;
+          }
+          totalWaitMs += waitMs;
+          retries++;
+          try {
+            await sleep(waitMs, options.abortSignal);
+          } catch (sleepError) {
+            this.finish(record);
+            throw sleepError;
+          }
+        }
       }
     }
-    this.allFailed(record, lastError);
+    this.allFailed(record, lastError, callFailures);
+  }
+
+  async doGenerate(options: CallOptions): Promise<GenerateResult> {
+    return this.runWithFailover(options, async (resolved, callOptions, record) => {
+      const result = await generateOnce(resolved.model, callOptions);
+      return () => {
+        this.observe(
+          record,
+          { type: "finish", usage: result.usage, ...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}) },
+          record.chosen?.price && result.usage.outputTokens.total === undefined ? estimateTokens(JSON.stringify(result.content)) : 0,
+        );
+        this.finish(record);
+        return result;
+      };
+    });
   }
 
   async doStream(options: CallOptions): Promise<StreamResult> {
-    const task = this.taskFor(options.prompt);
-    const record = this.begin(task, options);
-    if (await this.keepLocked(task)) {
-      const { candidate } = this.locked!;
-      const started = performance.now();
-      // Its own signal, so a stalled answer can be cut off without aborting the turn.
-      const attempt = new AbortController();
-      const onAbort = () => attempt.abort(options.abortSignal?.reason);
-      if (options.abortSignal?.aborted) onAbort();
-      else options.abortSignal?.addEventListener("abort", onAbort, { once: true });
-      const detach = () => options.abortSignal?.removeEventListener("abort", onAbort);
-      // The same deadline as the candidate loop for the response to start; after that passThrough's chunk timeout applies.
-      const { firstChunkTimeoutMs } = this.options;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timedOut = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          const error = new ModelUnavailableError(`It did not start answering within ${Math.round(firstChunkTimeoutMs / 1000)} seconds.`, { category: "timeout" });
-          attempt.abort(error);
-          reject(error);
-        }, firstChunkTimeoutMs);
-      });
-      timedOut.catch(() => {}); // it is only awaited inside the race below
-      try {
-        const resolved = await this.resolve(candidate);
-        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
-        clearTimeout(timer);
-        record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        record.chosen = resolved.ref;
-        record.chosenIndex = 0;
-        return this.passThrough(record, result, [], { cleanup: detach, abort: (reason) => attempt.abort(reason) });
-      } catch (error) {
-        clearTimeout(timer);
-        detach();
-        this.failed(record, candidate, error, started);
-        this.finish(record);
-        throw error;
-      }
-    }
-    let lastError: unknown;
     const { firstChunkTimeoutMs } = this.options;
-    for (const [index, candidate] of (await this.candidatesFor(task)).entries()) {
-      if (options.abortSignal?.aborted) {
-        this.finish(record);
-        throw abortError(options.abortSignal);
-      }
-      const started = performance.now();
+    return this.runWithFailover(options, async (resolved, callOptions, record) => {
+      // Its own signal, so a stalled answer can be cut off without aborting the turn.
       const attempt = new AbortController();
       const onAbort = () => attempt.abort(options.abortSignal?.reason);
       options.abortSignal?.addEventListener("abort", onAbort, { once: true });
@@ -818,8 +1008,7 @@ export class FailoverModel implements LanguageModelV4 {
       timedOut.catch(() => {}); // it is only awaited inside the races below
       let reader: ReadableStreamDefaultReader<StreamPart> | undefined;
       try {
-        const resolved = await this.resolve(candidate);
-        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
+        const result = await Promise.race([resolved.model.doStream({ ...callOptions, abortSignal: attempt.signal }), timedOut]);
         reader = result.stream.getReader();
         const buffered: StreamPart[] = [];
         for (;;) {
@@ -832,9 +1021,7 @@ export class FailoverModel implements LanguageModelV4 {
           if (!NOT_CONTENT.has(next.value.type)) break;
         }
         clearTimeout(timer);
-        record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
-        this.lock(resolved.ref, task, index, record);
-        return this.passThrough(record, { ...result, stream: undefined as never }, buffered, {
+        return () => this.passThrough(record, { ...result, stream: undefined as never }, buffered, {
           reader,
           cleanup: () => options.abortSignal?.removeEventListener("abort", onAbort),
           abort: (reason) => attempt.abort(reason),
@@ -843,15 +1030,9 @@ export class FailoverModel implements LanguageModelV4 {
         clearTimeout(timer);
         options.abortSignal?.removeEventListener("abort", onAbort);
         reader?.cancel().catch(() => {});
-        this.failed(record, candidate, error, started);
-        if (options.abortSignal?.aborted) {
-          this.finish(record);
-          throw error;
-        }
-        lastError = error;
+        throw error;
       }
-    }
-    this.allFailed(record, lastError);
+    });
   }
 
   private passThrough(

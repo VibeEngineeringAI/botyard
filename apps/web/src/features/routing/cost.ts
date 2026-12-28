@@ -111,3 +111,9 @@ export function botLabel(id: string, list: { data?: List<{ id: string; name: str
   if (book.complete) return goneLabel("Deleted bot", id);
   return book.loading ? "Loading bot…" : "Bot name unavailable";
 }
+
+/** Plain label for an attempt's failure category in the routing table and decision drawer. */
+export function attemptErrorLabel(error: string, style: "inline" | "pill" = "inline"): string {
+  if (error === "no_credit") return style === "pill" ? "Out of credit" : "out of credit";
+  return error.replace(/_/g, " ");
+}

@@ -256,7 +256,7 @@ describe("the first message", () => {
 
 describe("a first message that fails", () => {
   it("can be started again while the chat holds only the notice and failed replies, and never once anyone has written", async () => {
-    const model = botModel([{ fail: "provider down" }, { text: "Hi! What should I do for you?" }], () => "A title");
+    const model = botModel([{ fail: "provider down" }, { fail: "provider down" }, { fail: "provider down" }, { text: "Hi! What should I do for you?" }], () => "A title");
     h = await startHarness({ resolveModel: () => model as LanguageModelV4 });
     const ada = await h.addUser("ada");
     const { id } = await newBot(h, ada);
@@ -274,10 +274,10 @@ describe("a first message that fails", () => {
     stored = await h.messages(id, ada);
     expect(stored.map((m) => m.role)).toEqual(["system", "assistant", "assistant"]);
     expect(stored[2]!.parts.find((p) => p.type === "text")).toMatchObject({ text: "Hi! What should I do for you?" });
-    expect(JSON.stringify(model.doStreamCalls[1]!.prompt).match(/was just created/g)).toHaveLength(1);
+    expect(JSON.stringify(model.doStreamCalls[3]!.prompt).match(/was just created/g)).toHaveLength(1);
     // It answered: no third start.
     expect(await h.call("POST", `conversations/${id}/kickoff`, undefined, 200, ada)).toEqual({ started: false });
-    expect(model.doStreamCalls).toHaveLength(2);
+    expect(model.doStreamCalls).toHaveLength(4);
   });
 
   it("is not started again after the person wrote, even when every reply failed", async () => {

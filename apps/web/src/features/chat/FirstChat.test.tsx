@@ -177,7 +177,7 @@ describe("FirstChat", () => {
       },
     });
     renderWithProviders(<FirstChat onCreate={() => {}} />);
-    expect(await screen.findByText(/From Anthropic: Claude Haiku 5\.5 for quick work, Claude Sonnet 5\.5 for everyday chat, Claude Opus 5\.5 for hard problems\./)).toBeTruthy();
+    expect(await screen.findByText(/From Anthropic: Claude Haiku 5\.5 for quick work, Claude Sonnet 5\.6 for everyday chat, Claude Opus 5\.6 for hard problems\./)).toBeTruthy();
     expect(screen.getByRole("combobox", { name: "Chat model" })).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "Use recommended models" }));
     expect(await screen.findByText("Chat model chosen")).toBeTruthy();
@@ -190,6 +190,45 @@ describe("FirstChat", () => {
     renderWithProviders(<FirstChat onCreate={() => {}} />);
     expect(await screen.findByRole("combobox", { name: "Chat model" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Use recommended models" })).toBeNull();
+  });
+
+  it("passes workingTokens and supports, but not the full output limit, when creating a profile from a listed model", async () => {
+    const api = mockApi({
+      "GET /api/providers": () => ({ items: [openai] }),
+      "GET /api/models/profiles": () => ({ items: [] }),
+      "GET /api/models/policies": () => ({ items: [standard] }),
+      "GET /api/providers/prv_oai/models": () => ({
+        items: [
+          {
+            id: "big-model",
+            name: "Big Model",
+            contextLength: 1_000_000,
+            workingTokens: 200_000,
+            maxOutputTokens: 64_000,
+            supports: { tools: true, images: true, reasoning: true },
+          },
+        ],
+      }),
+      "POST /api/models/profiles": (body) => ({ ...profile("mpf_big", "x"), ...(body as object), id: "mpf_big" }),
+      "PATCH /api/models/policies/mpl_std": (body) => ({ ...standard, ...(body as object) }),
+    });
+    renderWithProviders(<FirstChat onCreate={() => {}} />);
+    const select = await screen.findByRole("combobox", { name: "Chat model" });
+    await within(select).findByRole("option", { name: "Big Model (My endpoint)" });
+    await userEvent.click(screen.getByRole("button", { name: "Use for chat" }));
+    await waitFor(() => expect(api.writes()[0]).toEqual({
+      method: "POST",
+      path: "/api/models/profiles",
+      body: {
+        label: "Big Model",
+        provider: "prv_oai",
+        model: "big-model",
+        tier: "medium",
+        contextTokens: 1_000_000,
+        workingTokens: 200_000,
+        supports: { tools: true, images: true, reasoning: true },
+      },
+    }));
   });
 
   it("asks a member for nothing admin-only", async () => {

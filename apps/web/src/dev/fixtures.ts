@@ -14,7 +14,7 @@
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
-import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type MemoryEntry, type Message, type PendingApprovalItem, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
+import { Bot, BotInput, ConversationInput, type Checkpoint, type Computer, type Conversation, type MemoryEntry, type Message, type ModelProfile, type PendingApprovalItem, type ProviderModel, type ProviderTestResult, type PublicProvider, type PublicUser, type PublicWebhookEndpoint, type Routine, type RoutineRun } from "@botyard/core";
 import { BOT_ARCHIVE_RETENTION_MS, forMemberBot, forMemberCheckpoint, forMemberComputer, forMemberMessage, forMemberStreamMetadata } from "@botyard/core/rules";
 import { setFetch } from "../lib/api.ts";
 import { setThemePreference } from "../lib/theme.ts";
@@ -572,6 +572,152 @@ const withArchive = (b: Bot): Bot => {
 const createdBots: Bot[] = [];
 const botOverrides = new Map<string, Partial<Bot>>();
 const createdChats: Conversation[] = [];
+const defaultFixtureProviders = (): PublicProvider[] => [
+  {
+    id: "p_or",
+    name: "OpenRouter",
+    kind: "openrouter",
+    baseUrl: "https://openrouter.ai/api/v1",
+    headers: {},
+    hasApiKey: true,
+    openrouter: { zdr: true, dataCollection: "deny" },
+    createdAt: at(-20_000),
+    updatedAt: at(-20_000),
+  },
+  { id: "p_ant", name: "Anthropic", kind: "anthropic", baseUrl: "https://api.anthropic.com/v1", headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) },
+  { id: "p_oai", name: "OpenAI", kind: "openai", baseUrl: "https://api.openai.com/v1", headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) },
+  { id: "p_local", name: "Workshop server", kind: "openai-compatible", baseUrl: "http://workshop.internal:11434/v1", headers: {}, hasApiKey: false, createdAt: at(-20_000), updatedAt: at(-20_000) },
+];
+let fixtureProviders: PublicProvider[] = defaultFixtureProviders();
+const pendingOpenRouterStates = new Map<string, { providerId?: string }>();
+const defaultFixtureProfiles = (): ModelProfile[] => [
+  {
+    id: "pf_or_sonnet",
+    label: "Claude Sonnet 4.6",
+    provider: "p_or",
+    model: "anthropic/claude-sonnet-4.6",
+    tier: "medium",
+    contextTokens: 200_000,
+    workingTokens: 150_000,
+    maxOutputTokens: 16_384,
+    supports: { tools: true, images: true, reasoning: true },
+    effort: "medium",
+    enabled: true,
+    notes: "",
+    createdAt: at(-20_000),
+    updatedAt: at(-20_000),
+  },
+  {
+    id: "pf_opus",
+    label: "Claude Opus 5.6",
+    provider: "p_ant",
+    model: "claude-opus-5-6",
+    tier: "large",
+    contextTokens: 1_000_000,
+    workingTokens: 200_000,
+    maxOutputTokens: 64_000,
+    supports: { tools: true, images: true, reasoning: true },
+    effort: "high",
+    enabled: true,
+    notes: "",
+    createdAt: at(-20_000),
+    updatedAt: at(-20_000),
+  },
+  {
+    id: "pf_mini",
+    label: "GPT-5.4 mini",
+    provider: "p_oai",
+    model: "gpt-5.4-mini",
+    tier: "small",
+    contextTokens: 1_000_000,
+    supports: { tools: true, images: true, reasoning: false },
+    enabled: true,
+    notes: "",
+    createdAt: at(-20_000),
+    updatedAt: at(-20_000),
+  },
+  {
+    id: "pf_astra",
+    label: "GPT-6.2 Astra",
+    provider: "p_oai",
+    model: "gpt-6.2-astra",
+    tier: "large",
+    contextTokens: 1_050_000,
+    workingTokens: 200_000,
+    supports: { tools: true, images: true, reasoning: true },
+    price: { inputPerMTok: 6, outputPerMTok: 30, cacheReadPerMTok: 0.3 },
+    enabled: true,
+    notes: "",
+    createdAt: at(-20_000),
+    updatedAt: at(-20_000),
+  },
+  {
+    id: "pf_local",
+    label: "Qwen (workshop)",
+    provider: "p_local",
+    model: "qwen3-coder:30b",
+    tier: "small",
+    contextTokens: 128_000,
+    supports: { tools: true, images: false, reasoning: false },
+    enabled: true,
+    notes: "",
+    createdAt: at(-20_000),
+    updatedAt: at(-20_000),
+  },
+];
+let fixtureProfiles: ModelProfile[] = defaultFixtureProfiles();
+const fixtureProviderModels: Record<string, ProviderModel[]> = {
+  p_or: [
+    {
+      id: "anthropic/claude-sonnet-5.6",
+      name: "Claude Sonnet 5.6",
+      contextLength: 1_000_000,
+      workingTokens: 200_000,
+      maxOutputTokens: 64_000,
+      supports: { tools: true, images: true, reasoning: true },
+      price: { inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.1 },
+    },
+    {
+      id: "anthropic/claude-opus-5.6",
+      name: "Claude Opus 5.6",
+      contextLength: 1_000_000,
+      workingTokens: 200_000,
+      maxOutputTokens: 64_000,
+      supports: { tools: true, images: true, reasoning: true },
+      price: { inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.2 },
+    },
+    {
+      id: "openai/gpt-6-luna",
+      name: "GPT-6 Luna",
+      contextLength: 1_050_000,
+      workingTokens: 200_000,
+      maxOutputTokens: 32_000,
+      supports: { tools: true, images: true, reasoning: false },
+      price: { inputPerMTok: 0.1, outputPerMTok: 0.5, cacheReadPerMTok: 0.01 },
+    },
+    {
+      id: "anthropic/claude-sonnet-4.6",
+      name: "Claude Sonnet 4.6",
+      contextLength: 200_000,
+      workingTokens: 200_000,
+      maxOutputTokens: 16_384,
+      supports: { tools: true, images: true, reasoning: true },
+      price: { inputPerMTok: 3, outputPerMTok: 15, cacheReadPerMTok: 0.3 },
+      retiresAt: Date.UTC(2027, 0, 28),
+    },
+  ],
+  p_ant: [
+    { id: "claude-opus-5-6", name: "Claude Opus 5.6", contextLength: 1_000_000, workingTokens: 200_000, maxOutputTokens: 64_000, supports: { tools: true, images: true, reasoning: true } },
+    { id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", contextLength: 1_000_000, workingTokens: 200_000, maxOutputTokens: 64_000, supports: { tools: true, images: true, reasoning: true } },
+  ],
+  p_oai: [
+    { id: "gpt-6.3-astra", name: "GPT-6.3 Astra", contextLength: 1_050_000, workingTokens: 200_000, maxOutputTokens: 32_000, supports: { tools: true, images: true, reasoning: true } },
+    { id: "gpt-6-luna", name: "GPT-6 Luna", contextLength: 1_050_000, workingTokens: 200_000, maxOutputTokens: 32_000, supports: { tools: true, images: true, reasoning: false } },
+  ],
+  p_local: [
+    { id: "qwen3-coder:30b", name: "Qwen 3 Coder 30B", contextLength: 128_000, workingTokens: 128_000, supports: { tools: true, images: false, reasoning: false } },
+  ],
+};
 const chatsFor = () => options().empty ? createdChats : [...fixtureConversations, ...createdChats];
 const botsFor = () => (options().empty ? createdBots : [...fixtureBots, ...archivedExtras(), ...createdBots])
   .map((b) => (b.id === "b_atlas" && options().computer === "none" ? { ...b, computer: { ...b.computer, enabled: false } } : b))
@@ -770,26 +916,162 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     return json(isMember() ? forMemberComputer(stopped) : stopped);
   }
   if (p === "/api/coordinator/policy") return json({ maxConcurrent: 4, idleTimeoutSeconds: 600, evictLruWhenFull: true, snapshotOnShutdown: true, maxLifetimeSeconds: 0, leaseTtlSeconds: 120, autoUpdateIdle: true, autoUpdateMaxDiskMiB: 2048 });
-  if (p === "/api/providers" || p.startsWith("/api/models/")) {
+  if (p === "/api/providers" || p.startsWith("/api/providers/") || p.startsWith("/api/models/")) {
     if (isMember()) return forbidden();
     if (opts.empty && ["/api/providers", "/api/models/profiles", "/api/models/policies"].includes(p)) return json({ items: [] });
-    if (p === "/api/providers") {
-      const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
-      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1"), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
+    if (p === "/api/providers" && method === "GET") return json({ items: fixtureProviders });
+    if (p === "/api/providers" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const stamp = Date.now();
+      const created: PublicProvider = {
+        id: `p_${stamp}`,
+        name: String(body.name ?? "Provider"),
+        kind: (body.kind as PublicProvider["kind"]) ?? "openrouter",
+        baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+        headers: (body.headers as Record<string, string>) ?? {},
+        hasApiKey: Boolean(body.apiKey),
+        ...(body.openrouter ? { openrouter: body.openrouter as PublicProvider["openrouter"] } : {}),
+        createdAt: stamp,
+        updatedAt: stamp,
+      };
+      fixtureProviders = [...fixtureProviders, created];
+      return json(created, 201);
+    }
+    if (p === "/api/providers/openrouter/connect" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { providerId?: string };
+      const state = `or_fixture_${Date.now()}`;
+      pendingOpenRouterStates.set(state, { providerId: body.providerId });
+      return json({
+        url: "https://openrouter.ai/auth?callback_url=https://openrouter.ai/auth/code&code_challenge=fixture",
+        state,
+        mode: "code",
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+    }
+    if (p === "/api/providers/openrouter/connect/finish" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { state?: string; code?: string };
+      if (!body.code || body.code.trim().toLowerCase() === "bad") {
+        return json({ error: { code: "invalid_code", message: "OpenRouter didn't accept that code. Check that you copied all of it." } }, 400);
+      }
+      const pending = body.state ? pendingOpenRouterStates.get(body.state) : undefined;
+      if (body.state) pendingOpenRouterStates.delete(body.state);
+      const stamp = Date.now();
+      if (pending?.providerId) {
+        fixtureProviders = fixtureProviders.map((prov) => (prov.id === pending.providerId ? { ...prov, hasApiKey: true, updatedAt: stamp } : prov));
+        const updated = fixtureProviders.find((prov) => prov.id === pending.providerId);
+        if (updated) return json(updated);
+      }
+      const created: PublicProvider = {
+        id: `p_or_${stamp}`,
+        name: "OpenRouter",
+        kind: "openrouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+        headers: {},
+        hasApiKey: true,
+        createdAt: stamp,
+        updatedAt: stamp,
+      };
+      fixtureProviders = [...fixtureProviders, created];
+      return json(created);
+    }
+    if ((m = p.match(/^\/api\/providers\/([^/]+)\/test$/)) && method === "POST") {
+      const id = m[1]!;
+      const results: Record<string, ProviderTestResult> = {
+        p_or: {
+          ok: true,
+          code: "ok",
+          message: "Connected. The key works and 4 models are available.",
+          latencyMs: 142,
+          key: { usedUsd: 25.5, limitUsd: 100, limitReset: "monthly", expiresAt: Date.UTC(2027, 11, 31) },
+        },
+        p_ant: { ok: true, code: "key_limited", message: "The key works, but it isn't allowed to list models.", latencyMs: 118 },
+        p_oai: { ok: false, code: "no_credit", message: "This OpenAI account has no credit left.", latencyMs: 96 },
+        p_local: { ok: true, code: "key_not_checked", message: "Connected, and 1 model is available. This server also answers without a key, so the saved key wasn't checked.", latencyMs: 18 },
+      };
+      return json(
+        results[id] ?? {
+          ok: true,
+          code: "ok",
+          message: "Connected. The key works and 4 models are available.",
+          latencyMs: 120,
+          key: { usedUsd: 25.5 },
+        },
+      );
+    }
+    if ((m = p.match(/^\/api\/providers\/([^/]+)\/models$/)) && method === "GET") {
+      const id = m[1]!;
+      const prov = fixtureProviders.find((x) => x.id === id);
+      return json({ items: fixtureProviderModels[id] ?? (prov?.kind === "openrouter" ? fixtureProviderModels.p_or : []) });
+    }
+    if ((m = p.match(/^\/api\/providers\/([^/]+)$/)) && method === "PATCH") {
+      const id = m[1]!;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      fixtureProviders = fixtureProviders.map((prov) => {
+        if (prov.id !== id) return prov;
+        const next: PublicProvider = {
+          ...prov,
+          ...(typeof body.name === "string" ? { name: body.name } : {}),
+          ...(typeof body.kind === "string" ? { kind: body.kind as PublicProvider["kind"] } : {}),
+          ...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
+          ...(body.headers ? { headers: body.headers as Record<string, string> } : {}),
+          ...(body.apiKey === null ? { hasApiKey: false } : typeof body.apiKey === "string" ? { hasApiKey: true } : {}),
+          updatedAt: Date.now(),
+        };
+        if (body.openrouter === null) delete next.openrouter;
+        else if (body.openrouter !== undefined) next.openrouter = body.openrouter as PublicProvider["openrouter"];
+        return next;
+      });
+      const updated = fixtureProviders.find((x) => x.id === id);
+      return updated ? json(updated) : json({ error: { code: "not_found", message: "Provider not found." } }, 404);
+    }
+    if ((m = p.match(/^\/api\/providers\/([^/]+)$/)) && method === "DELETE") {
+      fixtureProviders = fixtureProviders.filter((x) => x.id !== m![1]);
+      return json({ ok: true });
     }
     if (p === "/api/models/policies") return json({ items: [] });
-    if (p === "/api/models/profiles") {
-      // One priced by the admin, two at the provider's published price, one nobody publishes a price for.
-      const profile = (id: string, label: string, provider: string, model: string, tier: string, price?: object) => ({ id, label, provider, model, tier, contextTokens: 1_000_000, supports: { tools: true, images: true, reasoning: true }, ...(price ? { price } : {}), enabled: true, notes: "", createdAt: at(-20_000), updatedAt: at(-20_000) });
-      return json({ items: [
-        profile("pf_opus", "Claude Opus 5.5", "p_ant", "claude-opus-5-5", "large"),
-        profile("pf_mini", "GPT-5.4 mini", "p_oai", "gpt-5.4-mini", "small"),
-        profile("pf_astra", "GPT-6.2 Astra", "p_oai", "gpt-6.2-astra", "large", { inputPerMTok: 6, outputPerMTok: 30, cacheReadPerMTok: 0.3 }),
-        profile("pf_local", "Qwen (workshop)", "p_local", "qwen3-coder:30b", "small"),
-      ] });
+    if (p === "/api/models/quick-setup" && method === "POST") {
+      return json({ profiles: fixtureProfiles, policy: { id: "pol_std", name: "Standard", description: "", tasks: {}, isDefault: true } });
+    }
+    if (p === "/api/models/profiles" && method === "GET") return json({ items: fixtureProfiles });
+    if (p === "/api/models/profiles" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Partial<ModelProfile>;
+      const stamp = Date.now();
+      const created: ModelProfile = {
+        id: `pf_${stamp}`,
+        label: body.label ?? "Model",
+        provider: body.provider ?? "p_or",
+        model: body.model ?? "anthropic/claude-sonnet-5.6",
+        tier: body.tier ?? "medium",
+        contextTokens: body.contextTokens ?? 128_000,
+        ...(body.workingTokens !== undefined ? { workingTokens: body.workingTokens } : {}),
+        ...(body.maxOutputTokens !== undefined ? { maxOutputTokens: body.maxOutputTokens } : {}),
+        supports: body.supports ?? { tools: true, images: false, reasoning: false },
+        ...(body.effort !== undefined ? { effort: body.effort } : {}),
+        ...(body.price !== undefined ? { price: body.price } : {}),
+        enabled: body.enabled ?? true,
+        notes: body.notes ?? "",
+        createdAt: stamp,
+        updatedAt: stamp,
+      };
+      fixtureProfiles = [...fixtureProfiles, created];
+      return json(created, 201);
+    }
+    if ((m = p.match(/^\/api\/models\/profiles\/([^/]+)$/)) && method === "PATCH") {
+      const id = m[1]!;
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      fixtureProfiles = fixtureProfiles.map((prof) => {
+        if (prof.id !== id) return prof;
+        const next: ModelProfile = { ...prof, ...(body as Partial<ModelProfile>), updatedAt: Date.now() };
+        if (body.price === null) delete next.price;
+        if (body.workingTokens === null) delete next.workingTokens;
+        if (body.maxOutputTokens === null) delete next.maxOutputTokens;
+        if (body.effort === null) delete next.effort;
+        return next;
+      });
+      const updated = fixtureProfiles.find((x) => x.id === id);
+      return updated ? json(updated) : json({ error: { code: "not_found", message: "Profile not found." } }, 404);
     }
   }
-  if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   // Usage and the calls behind it: admins only, like on the server.
   if (p === "/api/usage" || p.startsWith("/api/usage/") || p.startsWith("/api/routing/")) {
     if (isMember()) return forbidden();
@@ -934,6 +1216,9 @@ export function maybeInstallFixtures(): void {
     routineOverrides.clear();
     createdChats.length = 0;
     readChats.clear();
+    fixtureProviders = defaultFixtureProviders();
+    fixtureProfiles = defaultFixtureProfiles();
+    pendingOpenRouterStates.clear();
     sessionStorage.setItem(FLAG, "1");
     const auth = params.get("auth");
     const compMode = params.get("computer");

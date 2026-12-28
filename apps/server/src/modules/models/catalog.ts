@@ -1,11 +1,12 @@
 import {
   buildTasksFromSimpleSlots, CompactionSettings, ComplexitySettings, ReviewSettings, COMPLEXITY_ORDER, keys, ModelPolicy, ModelProfile,
-  newId, providerPresetFor, TIERED_TASKS, TaskKind, uniquePresetSpecs, type Bot, type Doc, type ModelPolicyInput,
+  newId, OPENROUTER_AUTO, providerPresetFor, TIERED_TASKS, TaskKind, uniquePresetSpecs, type Bot, type Doc, type ModelPolicyInput,
   type ModelPolicyPatch, type ModelProfileInput, type ModelProfilePatch, type ModelTier, type PresetModelSpec, type Provider,
-  type QuickSetupInput, type QuickSetupResult, type TransactOp,
+  type ProviderModel, type QuickSetupInput, type QuickSetupResult, type TransactOp,
 } from "@botyard/core";
 import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { queryAll } from "../../lib/http.ts";
+import { listProviderModels, ProviderFailure } from "../bots/providers.ts";
 import { changeWorkspace } from "../bots/workspace.ts";
 
 type Pointer = { id?: string; seedAfter?: string };
@@ -46,9 +47,41 @@ function presetLabel(spec: PresetModelSpec, provider: Provider) {
 function presetProfile(spec: PresetModelSpec, provider: Provider, now: number) {
   return ModelProfile.parse({
     createdAt: now, updatedAt: now, id: newId("mpf", now), provider: provider.id, label: presetLabel(spec, provider),
-    model: spec.model, tier: spec.tier, contextTokens: spec.contextTokens, supports: spec.supports,
+    model: spec.model, tier: spec.tier, contextTokens: spec.contextTokens,
+    ...(spec.workingTokens !== undefined ? { workingTokens: spec.workingTokens } : {}),
+    supports: spec.supports,
   });
 }
+
+/**
+ * A model's spec from the provider's live list. A recommended model keeps its preset capabilities, because the preset
+ * leaves reasoning off on purpose for fast models. The listed output limit is not saved: a profile's `maxOutputTokens`
+ * is what every call asks for, and asking for a model's full limit can be refused on an account with little credit.
+ */
+function specFromListed(model: string, tier: ModelTier, listed: ProviderModel, fallback?: PresetModelSpec): PresetModelSpec {
+  const contextTokens = listed.contextLength !== undefined && listed.contextLength >= 1000
+    ? listed.contextLength
+    : (fallback?.contextTokens ?? 128_000);
+  const workingTokens = listed.workingTokens !== undefined
+    ? Math.min(listed.workingTokens, contextTokens)
+    : fallback?.workingTokens !== undefined
+      ? Math.min(fallback.workingTokens, contextTokens)
+      : undefined;
+  return {
+    model,
+    label: fallback?.label ?? listed.name ?? model,
+    tier: fallback?.tier ?? tier,
+    contextTokens,
+    ...(workingTokens !== undefined ? { workingTokens } : {}),
+    supports: {
+      tools: fallback?.supports.tools ?? listed.supports?.tools ?? true,
+      images: fallback?.supports.images ?? listed.supports?.images ?? false,
+      reasoning: fallback?.supports.reasoning ?? listed.supports?.reasoning ?? false,
+    },
+  };
+}
+
+const CLEARABLE_PROFILE_FIELDS = ["price", "maxOutputTokens", "workingTokens", "effort"] as const;
 
 export function catalog(ctx: AppContext) {
   const pointer = () => ctx.docs.get<Pointer>(ws, keys.defaultModelPolicy);
@@ -82,11 +115,15 @@ export function catalog(ctx: AppContext) {
     return mutate(async () => {
       const old = id ? await get<ModelProfile>(keys.modelProfile(id), "Model profile") : undefined;
       const now = ctx.now();
-      // A patch with `price: null` removes the profile's own price.
-      const { price, ...rest } = input;
-      const profile = ModelProfile.parse({
-        createdAt: now, id: id ?? newId("mpf", now), ...old?.data, ...rest, ...(price === null ? { price: undefined } : price !== undefined ? { price } : {}), updatedAt: now,
-      });
+      // A patch with null removes these optional settings.
+      const merged: Record<string, unknown> = { createdAt: now, id: id ?? newId("mpf", now), ...old?.data, ...input, updatedAt: now };
+      for (const field of CLEARABLE_PROFILE_FIELDS) {
+        if (merged[field] === null) delete merged[field];
+      }
+      const profile = ModelProfile.parse(merged);
+      if (profile.workingTokens !== undefined && profile.workingTokens > profile.contextTokens) {
+        invalid("Working tokens cannot be larger than the model's context window.");
+      }
       const provider = await ctx.docs.get(ws, keys.provider(profile.provider));
       if (!provider) invalid(`Provider ${profile.provider} does not exist.`);
       return {
@@ -235,6 +272,19 @@ export function catalog(ctx: AppContext) {
    * models (the provider kind's recommended preset unless named), and points the policy's simple slots at them.
    */
   async function quickSetup(input: QuickSetupInput): Promise<QuickSetupResult> {
+    // Read OpenRouter's allowed models before entering the retried transaction.
+    const initialProvider = await ctx.docs.get<Provider>(ws, keys.provider(input.providerId));
+    if (!initialProvider) invalid(`Provider ${input.providerId} does not exist.`);
+    let listedById: Map<string, ProviderModel> | undefined;
+    if (initialProvider.data.kind === "openrouter") {
+      try {
+        const listed = await listProviderModels(ctx, initialProvider);
+        listedById = new Map(listed.map(model => [model.id, model]));
+      } catch (error) {
+        if (!(error instanceof ProviderFailure)) throw error;
+      }
+    }
+
     return mutate(async defaultId => {
       const providerDoc = await ctx.docs.get<Provider>(ws, keys.provider(input.providerId));
       if (!providerDoc) invalid(`Provider ${input.providerId} does not exist.`);
@@ -249,9 +299,21 @@ export function catalog(ctx: AppContext) {
       const presetSpecs = preset ? uniquePresetSpecs(preset) : [];
       const specFor = (slot: Slot): PresetModelSpec | undefined => {
         const model = named[slot];
-        if (!model) return preset?.[slot];
+        if (!model) {
+          const recommended = preset?.[slot];
+          if (!recommended) return undefined;
+          if (provider.kind === "openrouter" && listedById) {
+            const found = listedById.get(recommended.model);
+            if (!found) return OPENROUTER_AUTO;
+            return specFromListed(recommended.model, recommended.tier, found, recommended);
+          }
+          return recommended;
+        }
+        const presetMatch = presetSpecs.find(spec => spec.model === model);
+        const listed = listedById?.get(model);
+        if (listed) return specFromListed(model, SLOT_TIER[slot], listed, presetMatch);
         // A named model the preset knows keeps its label and capabilities.
-        return presetSpecs.find(spec => spec.model === model) ?? {
+        return presetMatch ?? {
           model, label: model, tier: SLOT_TIER[slot], contextTokens: 128_000, supports: { tools: true, images: false, reasoning: false },
         };
       };

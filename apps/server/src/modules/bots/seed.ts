@@ -1,4 +1,4 @@
-import { Bot, BotGlyph, Conversation, INBOX_WORKSPACE, keys, type Provider, type TransactOp } from "@botyard/core";
+import { Bot, BotGlyph, Conversation, INBOX_WORKSPACE, keys, providerPresetFor, type Provider, type TransactOp } from "@botyard/core";
 import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { flushInbox, inboxWork, indexExisting, readers } from "../chat/inbox.ts";
@@ -8,8 +8,8 @@ import { changeWorkspace, palette } from "./workspace.ts";
 
 const envProviders = [
   { id: "prv_openrouter", name: "OpenRouter", kind: "openrouter", envKeys: ["OPENROUTER_API_KEY"], defaultModel: "openrouter/auto" },
-  { id: "prv_openai", name: "OpenAI", kind: "openai", envKeys: ["OPENAI_API_KEY"], defaultModel: "gpt-5.4-mini" },
-  { id: "prv_anthropic", name: "Anthropic", kind: "anthropic", envKeys: ["ANTHROPIC_API_KEY"], defaultModel: "claude-sonnet-5-5" },
+  { id: "prv_openai", name: "OpenAI", kind: "openai", envKeys: ["OPENAI_API_KEY"], defaultModel: providerPresetFor("openai")!.standard.model },
+  { id: "prv_anthropic", name: "Anthropic", kind: "anthropic", envKeys: ["ANTHROPIC_API_KEY"], defaultModel: providerPresetFor("anthropic")!.standard.model },
   { id: "prv_google", name: "Google Gemini", kind: "google", envKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], defaultModel: "gemini-3-pro" },
   { id: "prv_xai", name: "xAI Grok", kind: "xai", envKeys: ["XAI_API_KEY"], defaultModel: "grok-5" },
 ] as const;

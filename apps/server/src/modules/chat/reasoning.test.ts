@@ -34,13 +34,22 @@ function turns(replies: Response[], aside: () => Response) {
 }
 
 /** A bot whose policy sends every task to one profile of `provider`. */
-async function setUp(fetchFn: typeof fetch, provider: { id: string; kind: "openai" | "anthropic" }, model: string, reasoning: boolean) {
+async function setUp(
+  fetchFn: typeof fetch,
+  provider: { id: string; kind: "openai" | "anthropic" | "openrouter" },
+  model: string,
+  reasoning: boolean,
+  effort?: ModelProfile["effort"],
+) {
   h = await startHarness({ fetch: fetchFn });
   const computer = fakeCoordinator();
   computer.exec = async (command) => ({ stdout: "Linux\n", stderr: "", exitCode: 0, timedOut: false, command }) as never;
   h.ctx.services.coordinator = computer;
   await h.addProvider(provider, "sk-fixture");
-  const profile = ModelProfile.parse({ id: "mpf_test", label: "Test", provider: provider.id, model, tier: "small", supports: { tools: true, images: false, reasoning }, createdAt: 0, updatedAt: 0 });
+  const profile = ModelProfile.parse({
+    id: "mpf_test", label: "Test", provider: provider.id, model, tier: "small",
+    supports: { tools: true, images: false, reasoning }, ...(effort ? { effort } : {}), createdAt: 0, updatedAt: 0,
+  });
   await h.ctx.docs.put(keys.workspace, keys.modelProfile(profile.id), profile);
   const policy = ModelPolicy.parse({ id: "pol_test", name: "Test", tasks: { chat: { simple: [profile.id], standard: [profile.id], complex: [profile.id] } }, complexity: { judge: "off" }, compaction: {}, isDefault: true, createdAt: 0, updatedAt: 0 });
   const models: ModelDirectory = {
@@ -209,4 +218,92 @@ it("OpenAI: asks for no summary when the profile is not marked as reasoning", as
   const http = openaiTurns("");
   await ask((await setUp(http.fetch, { id: "prv_oai", kind: "openai" }, "gpt-6.2-astra", false)).id);
   for (const call of [...http.streamed, ...http.asides]) expect(call.reasoning).toBeUndefined();
+});
+
+// --- OpenRouter & reasoning effort ---------------------------------------------------
+
+const openrouterStream = (chunks: object[]) =>
+  new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } });
+
+function openrouterTurns(reasoningText: string) {
+  const base = { id: "or_1", object: "chat.completion.chunk", created: 1, model: "anthropic/claude-sonnet-5.6" };
+  const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15, cost: 0.001 };
+  const details = [{ type: "reasoning.text", text: reasoningText, signature: "sig-or-1", format: "anthropic-claude-v1" }];
+  return turns([
+    openrouterStream([
+      ...(reasoningText ? [{ ...base, choices: [{ index: 0, delta: { role: "assistant", reasoning_details: details }, finish_reason: null }] }] : []),
+      {
+        ...base,
+        choices: [{
+          index: 0,
+          delta: { tool_calls: [{ index: 0, id: "call_or_1", type: "function", function: { name: "computer_exec", arguments: JSON.stringify({ command: "uname -s" }) } }] },
+          finish_reason: "tool_calls",
+        }],
+        usage,
+      },
+    ]),
+    openrouterStream([
+      { ...base, id: "or_2", choices: [{ index: 0, delta: { role: "assistant", content: "It is Linux." }, finish_reason: null }] },
+      { ...base, id: "or_2", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
+    ]),
+  ], () => Response.json({
+    id: "or_t", object: "chat.completion", created: 1, model: "anthropic/claude-sonnet-5.6",
+    choices: [{ index: 0, message: { role: "assistant", content: "Kernel" }, finish_reason: "stop" }],
+    usage,
+  }));
+}
+
+it("OpenRouter: replays reasoning_details between tool calls and sends cache_control for anthropic/ slugs", async () => {
+  const http = openrouterTurns("Checking kernel via OpenRouter.");
+  const bot = await setUp(http.fetch, { id: "prv_or", kind: "openrouter" }, "anthropic/claude-sonnet-5.6", true);
+  const { reasoning } = await ask(bot.id);
+
+  expect(reasoning).toBe("Checking kernel via OpenRouter.");
+  const [first, second] = http.streamed;
+  expect(first.cache_control).toEqual({ type: "ephemeral" });
+  expect(second.cache_control).toEqual({ type: "ephemeral" });
+  // Absent effort: sends no reasoning field.
+  for (const call of [first, second, ...http.asides]) expect(call.reasoning).toBeUndefined();
+  const assistant = second.messages.find((m: { role: string }) => m.role === "assistant");
+  expect(assistant.reasoning_details).toEqual([
+    expect.objectContaining({ type: "reasoning.text", text: "Checking kernel via OpenRouter.", signature: "sig-or-1", format: "anthropic-claude-v1" }),
+  ]);
+});
+
+it("sends profile effort consistently on OpenAI, adaptive Anthropic, and OpenRouter only when supports.reasoning is on", async () => {
+  const oai = openaiTurns("High effort.");
+  await ask((await setUp(oai.fetch, { id: "prv_oai", kind: "openai" }, "gpt-6.2-astra", true, "high")).id);
+  for (const call of [...oai.streamed, ...oai.asides]) expect(call.reasoning).toEqual({ summary: "auto", effort: "high" });
+  await h!.close();
+
+  const oaiOff = openaiTurns("");
+  await ask((await setUp(oaiOff.fetch, { id: "prv_oai", kind: "openai" }, "gpt-6.2-astra", false, "high")).id);
+  for (const call of [...oaiOff.streamed, ...oaiOff.asides]) expect(call.reasoning).toBeUndefined();
+  await h!.close();
+
+  const ant = anthropicTurns("Low effort.");
+  await ask((await setUp(ant.fetch, { id: "prv_ant", kind: "anthropic" }, "claude-haiku-5-5", true, "low")).id);
+  for (const call of [...ant.streamed, ...ant.asides]) {
+    expect(call.thinking).toEqual({ type: "adaptive", display: "summarized" });
+    expect(call.output_config).toEqual({ effort: "low" });
+  }
+  await h!.close();
+
+  // Older Anthropic model without adaptive thinking sends neither thinking nor effort.
+  const antOld = anthropicTurns("");
+  await ask((await setUp(antOld.fetch, { id: "prv_ant", kind: "anthropic" }, "claude-haiku-4-5", true, "low")).id);
+  for (const call of [...antOld.streamed, ...antOld.asides]) {
+    expect(call.thinking).toBeUndefined();
+    expect(call.output_config).toBeUndefined();
+  }
+  await h!.close();
+
+  const or = openrouterTurns("Medium effort.");
+  await ask((await setUp(or.fetch, { id: "prv_or", kind: "openrouter" }, "anthropic/claude-sonnet-5.6", true, "medium")).id);
+  for (const call of [...or.streamed, ...or.asides]) expect(call.reasoning).toEqual({ effort: "medium" });
+  await h!.close();
+
+  const orOff = openrouterTurns("");
+  await ask((await setUp(orOff.fetch, { id: "prv_or", kind: "openrouter" }, "anthropic/claude-sonnet-5.6", false, "medium")).id);
+  for (const call of [...orOff.streamed, ...orOff.asides]) expect(call.reasoning).toBeUndefined();
 });

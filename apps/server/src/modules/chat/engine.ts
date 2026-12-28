@@ -119,7 +119,7 @@ import {
   type LanguageModelV4,
   type RouterOptions,
 } from "./router.ts";
-import { decisionFrom, planFor, policyFor, recordDecision, smallestWindow, type DecisionContext, type Plan } from "./routing.ts";
+import { decisionFrom, planFor, policyFor, recordDecision, smallestWindow, smallestWorkingWindow, type DecisionContext, type Plan } from "./routing.ts";
 import type { ModelRef, Provider } from "@botyard/core";
 import { providersFor } from "../bots/provider-store.ts";
 import {
@@ -166,6 +166,8 @@ export interface ChatOptions {
    * when nobody is there to stop it.
    */
   maxTurnMs?: number;
+  /** Test hook: wait before retrying a transient model failure. Defaults to a real abortable timer. */
+  sleep?: RouterOptions["sleep"];
   /** Test hook: use this model instead of the provider's. */
   resolveModel?: (provider: Provider, ref: ModelRef) => LanguageModelV4 | undefined;
   /** Test hook: a decision model for the periodic review, instead of the real provider's. */
@@ -426,7 +428,7 @@ export class NotDeliveredError extends ToolError {}
 
 export class ChatEngine {
   readonly ctx: AppContext;
-  readonly options: Required<Omit<ChatOptions, "fetch" | "resolveModel" | "resolveDecision" | "onUnattendedTakeover">> & Pick<ChatOptions, "fetch" | "resolveModel" | "resolveDecision" | "onUnattendedTakeover">;
+  readonly options: Required<Omit<ChatOptions, "fetch" | "sleep" | "resolveModel" | "resolveDecision" | "onUnattendedTakeover">> & Pick<ChatOptions, "fetch" | "sleep" | "resolveModel" | "resolveDecision" | "onUnattendedTakeover">;
   /** The `TextModel` service published at `ctx.services.text`. */
   readonly text: TextModel;
   private readonly inflight = new Set<Promise<unknown>>();
@@ -450,6 +452,7 @@ export class ChatEngine {
       busyWaitMs: options.busyWaitMs ?? 300_000,
       busyGraceMs: options.busyGraceMs ?? 150,
       ...(options.fetch ? { fetch: options.fetch } : {}),
+      ...(options.sleep ? { sleep: options.sleep } : {}),
       ...(options.resolveModel ? { resolveModel: options.resolveModel } : {}),
       ...(options.resolveDecision ? { resolveDecision: options.resolveDecision } : {}),
       ...(options.onUnattendedTakeover ? { onUnattendedTakeover: options.onUnattendedTakeover } : {}),
@@ -509,6 +512,7 @@ export class ChatEngine {
       demoDelayMs: this.options.demoDelayMs,
       firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
       ...(this.options.fetch ? { fetch: this.options.fetch } : {}),
+      ...(this.options.sleep ? { sleep: this.options.sleep } : {}),
       ...(this.options.resolveModel ? { resolveModel: this.options.resolveModel } : {}),
       ...(this.options.resolveDecision ? { resolveDecision: this.options.resolveDecision } : {}),
     };
@@ -1034,6 +1038,7 @@ export class ChatEngine {
       const [first, toolPlan] = await settleAll([planOf(firstTask), firstTask === "chat" && hasTools ? planOf("tool-use") : undefined] as const);
       const turnCandidates: Candidate[] = [...first.candidates, ...(toolPlan?.candidates ?? [])];
       const window = smallestWindow(turnCandidates);
+      const workingWindow = smallestWorkingWindow(turnCandidates);
 
       // Register browser tools stably whenever the bot's computer is enabled and the coordinator supports live screens
       // (never toggled by whether Chromium is currently running or a takeover is active).
@@ -1194,7 +1199,10 @@ export class ChatEngine {
       const inputLimit = Math.floor(window * 0.9) - outputReserve;
       const system = systemPrompt(promptInput);
       const fixedTokens = toolTokens + estimateTokens(system);
-      const budgetTokens = Math.max(0, Math.min(inputLimit, Math.floor(window * compaction.triggerRatio) - outputReserve) - fixedTokens);
+      const budgetTokens = Math.max(
+        0,
+        Math.min(inputLimit, Math.floor(workingWindow * compaction.triggerRatio) - defaultOutputBudget(workingWindow)) - fixedTokens,
+      );
       const compactOptions: CompactOptions = { botId: bot.id, budgetTokens, settings: compaction };
       const build = (from: HistorySource) => {
         const messages = continued ? from.messages.map((m) => (m.id === continued!.id ? continued! : m)) : from.messages;
@@ -1267,6 +1275,7 @@ export class ChatEngine {
         resolve: (candidate) => resolveModel(ctx, candidate, this.routerOptions(), { bot, demo }),
         firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
         chunkTimeoutMs: this.options.chunkTimeoutMs,
+        ...(this.options.sleep ? { sleep: this.options.sleep } : {}),
         newCallId: () => newId("dec", ctx.now()),
         onCall: (record) => {
           routingId = this.recordCall(record, decisionContext()) ?? routingId;
@@ -1812,6 +1821,7 @@ export class ChatEngine {
       resolve: (candidate) => resolveModel(ctx, candidate, this.routerOptions(), { bot, demo }),
       firstChunkTimeoutMs: this.options.firstChunkTimeoutMs,
       chunkTimeoutMs: this.options.chunkTimeoutMs,
+      ...(this.options.sleep ? { sleep: this.options.sleep } : {}),
       newCallId: () => newId("dec", ctx.now()),
       ...(record
         ? {

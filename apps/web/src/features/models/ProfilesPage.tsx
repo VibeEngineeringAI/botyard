@@ -1,14 +1,15 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useState } from "react";
 import type { ModelPolicy, ModelProfile, PublicProvider } from "@botyard/core";
 import { listPrice } from "@botyard/core/rules";
-import { api, errorMessage, type List } from "../../lib/api.ts";
+import { api, errorMessage, type List, type ProviderModel } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
 import { useTakeBack } from "../../lib/takeBack.ts";
 import { Button, Card, Dialog, EmptyState, Icon, IconButton, Menu, Mono, PageHeader, Pill, QueryState, Switch, Table, useToast } from "../../ui/index.ts";
 import { ActionHint } from "../settings/ActionHint.tsx";
+import { formatUtcDate } from "../settings/openrouterConnect.ts";
 import { ModelsIcon } from "../../ui/modelIcons.tsx";
 import { usePolicies, useProfiles } from "./hooks.ts";
 import { MODEL_TIER_LABEL, perMTok, policiesUsing, tokens } from "./logic.ts";
@@ -83,6 +84,21 @@ interface TableProps {
 
 function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: TableProps) {
   const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
+  // Read already-loaded provider model lists without fetching them, so retiring models are flagged only when cached.
+  const uniqueProviders = [...new Set(profiles.map((p) => p.provider))];
+  const cachedModelLists = useQueries({
+    queries: uniqueProviders.map((id) => ({
+      queryKey: qk.providers.models(id),
+      queryFn: () => api.providers.models(id),
+      enabled: false,
+    })),
+  });
+  const retiresAtOf = (p: ModelProfile): number | undefined => {
+    const idx = uniqueProviders.indexOf(p.provider);
+    if (idx < 0) return undefined;
+    const list = cachedModelLists[idx]?.data as List<ProviderModel> | undefined;
+    return list?.items.find((m) => m.id === p.model)?.retiresAt;
+  };
   /** The price calls are charged at: the profile's own, else the provider's published one, else none. */
   const priceOf = (p: ModelProfile) => {
     const published = p.price ? undefined : listPrice(providers.find((x) => x.id === p.provider)?.kind, p.model);
@@ -110,22 +126,38 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
             </tr>
           </thead>
           <tbody>
-            {sorted.map((p) => (
+            {sorted.map((p) => {
+              const retiresAt = retiresAtOf(p);
+              return (
               <tr key={p.id} className={p.enabled ? undefined : "text-subtle"}>
-                <td className="min-w-[180px]">
-                  <div className="flex flex-col">
-                    <span className="font-medium">{p.label}</span>
+                <td className="min-w-[150px]">
+                  <div className="flex flex-col gap-0.5">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium">{p.label}</span>
+                      {retiresAt !== undefined && (
+                        <Pill tone="danger" title={`The provider stops serving this model on ${formatUtcDate(retiresAt)}.`}>
+                          Retires {formatUtcDate(retiresAt)}
+                        </Pill>
+                      )}
+                    </span>
                     <span className="text-[12px] text-subtle">{providerName(p.provider)}</span>
                   </div>
                 </td>
-                <td className="max-w-[260px]">
+                <td className="max-w-[210px]">
                   <Mono className="block truncate text-[12.5px]" title={p.model}>
                     {p.model}
                   </Mono>
                 </td>
                 <td>{MODEL_TIER_LABEL[p.tier]}</td>
-                <td className="text-right font-mono">{tokens(p.contextTokens)}</td>
-                <td className="min-w-[200px]">
+                <td className="whitespace-nowrap text-right font-mono">
+                  <span>{tokens(p.contextTokens)}</span>
+                  {p.workingTokens !== undefined && (
+                    <span className="block text-[11.5px] text-subtle" title="Summarize above">
+                      {tokens(p.workingTokens)} working
+                    </span>
+                  )}
+                </td>
+                <td className="min-w-[140px]">
                   <Supports profile={p} />
                 </td>
                 <td className="whitespace-nowrap text-right">
@@ -150,18 +182,28 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
                   <RowMenu profile={p} onEdit={onEdit} onDelete={onDelete} />
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </Table>
         <p className="m-0 mt-2 text-[12px] text-subtle">Prices are US dollars per million tokens, used to estimate a cost when the provider reports none. "Published" is the provider's public API price; edit a profile to set your own.</p>
       </div>
       <ul aria-label="Model profiles" className="m-0 flex list-none flex-col gap-2 p-0 shell:hidden">
-        {sorted.map((p) => (
+        {sorted.map((p) => {
+          const retiresAt = retiresAtOf(p);
+          return (
           <li key={p.id}>
             <Card className="flex flex-col gap-2 p-3.5">
               <div className="flex items-start gap-2">
                 <div className="flex min-w-0 flex-1 flex-col">
-                  <span className="font-medium">{p.label}</span>
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">{p.label}</span>
+                    {retiresAt !== undefined && (
+                      <Pill tone="danger" title={`The provider stops serving this model on ${formatUtcDate(retiresAt)}.`}>
+                        Retires {formatUtcDate(retiresAt)}
+                      </Pill>
+                    )}
+                  </span>
                   <Mono className="truncate text-[12px] text-subtle">{p.model}</Mono>
                 </div>
                 <EnabledSwitch profile={p} />
@@ -170,7 +212,9 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
               <div className="flex flex-wrap gap-x-3 gap-y-1 text-[12px] text-subtle">
                 <span>{providerName(p.provider)}</span>
                 <span>{MODEL_TIER_LABEL[p.tier]}</span>
-                <span className="font-mono">{tokens(p.contextTokens)} ctx</span>
+                <span className="font-mono">
+                  {p.workingTokens !== undefined ? `${tokens(p.contextTokens)} · ${tokens(p.workingTokens)} working` : `${tokens(p.contextTokens)} ctx`}
+                </span>
                 {priceOf(p) ? <span className="font-mono">{`${priceOf(p)!.text} per M`}</span> : <span>No price</span>}
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -179,7 +223,8 @@ function ProfileTable({ profiles, policies, providers, onEdit, onDelete }: Table
               </div>
             </Card>
           </li>
-        ))}
+          );
+        })}
       </ul>
     </>
   );

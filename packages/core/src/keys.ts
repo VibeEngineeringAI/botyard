@@ -187,6 +187,8 @@ export const keys = {
   authSetup: "auth#setup",
   authThrottle: "auth-throttle",
   oidcState: (state: string) => `oidc-state#${state}`,
+  /** An OpenRouter sign-in in progress (partition, one expiring record). */
+  openRouterConnect: (state: string) => `openrouter-connect#${state}`,
   // Models and routing
   modelProfile: (id: string) => `mprofile#${id}`,
   modelPolicy: (id: string) => `mpolicy#${id}`,

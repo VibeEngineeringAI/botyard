@@ -222,7 +222,11 @@ it("switches off implicit demo when a provider appears and honors an explicit de
       await h.idle();
       const decisions = (await log.list({ conversationId: id, task: "chat" })).items;
       expect(decisions).toHaveLength(1);
-      expect(decisions[0]!.attempts).toMatchObject([{ model: "chat", ok: false, error: "unavailable" }]);
+      expect(decisions[0]!.attempts).toMatchObject([
+        { model: "chat", ok: false, error: "unavailable" },
+        { model: "chat", ok: false, error: "unavailable" },
+        { model: "chat", ok: false, error: "unavailable" },
+      ]);
       expect(h.events.filter(e => e.type === "routing.decision" && e.decisionId === decisions[0]!.id)).toHaveLength(1);
     }
 

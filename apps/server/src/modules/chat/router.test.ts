@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { keys, type ModelRef } from "@botyard/core";
+import { keys, ModelPolicy, ModelProfile, type ModelDirectory, type ModelRef } from "@botyard/core";
 import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
-import { estimateCharge, estimateTokens, FailoverModel, REASONING_OUTPUT_FLOOR, type CallRecord, type LanguageModelV4 } from "./router.ts";
+import { describeModelError, errorCategory, estimateCharge, estimateTokens, FailoverModel, memberErrorSentence, REASONING_OUTPUT_FLOOR, type CallOptions, type CallRecord, type Candidate, type LanguageModelV4 } from "./router.ts";
+import { smallestWindow, smallestWorkingWindow } from "./routing.ts";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -568,6 +569,549 @@ describe("FailoverModel within one turn", () => {
     broken = false;
     for (let step = 0; step < 3; step++) await drain((await failover.doStream(call as never)).stream);
     expect(resolved).toBe(2);
+  });
+
+  const apiErr = (statusCode: number, extra: { responseHeaders?: Record<string, string>; data?: unknown; responseBody?: string; message?: string } = {}) =>
+    Object.assign(new Error(extra.message ?? `HTTP ${statusCode}`), { name: "AI_APICallError", statusCode, ...extra });
+
+  const failingModel = (outcomes: Array<(() => never) | Part[]>) => {
+    let calls = 0;
+    const fake = {
+      specificationVersion: "v4" as const, provider: "fake", modelId: "m", supportedUrls: {},
+      doGenerate: async () => {
+        const next = outcomes[Math.min(calls++, outcomes.length - 1)]!;
+        if (typeof next === "function") next();
+        return { content: [{ type: "text", text: "ok" }], finishReason: { unified: "stop", raw: "stop" }, usage, warnings: [] };
+      },
+      doStream: async () => {
+        const next = outcomes[Math.min(calls++, outcomes.length - 1)]!;
+        if (typeof next === "function") return next();
+        return { stream: new ReadableStream({ start(c) { for (const p of next) c.enqueue(p); c.close(); } }) };
+      },
+    };
+    return { model: fake as unknown as LanguageModelV4, getCalls: () => calls };
+  };
+
+  it("retries transient failures up to twice on a single candidate with jittered ~0.5s/1s backoff and counts usage once", async () => {
+    const slept: number[] = [];
+    const calls: CallRecord[] = [];
+    const flaky = failingModel([
+      () => { throw apiErr(503); },
+      () => { throw apiErr(529); },
+      answer("recovered"),
+    ]);
+    const priced = { ...candidate, price: { inputPerMTok: 1000, outputPerMTok: 1000 } };
+    const failover = new FailoverModel({
+      task: "chat", initial: [priced], plan: async () => [priced], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { slept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: flaky.model }),
+      newCallId: () => "dec_retry", onCall: (record) => calls.push(record),
+    });
+    const parts = await drain((await failover.doStream(call as never)).stream);
+    expect(parts.find((p) => p.type === "text-delta")?.delta).toBe("recovered");
+    expect(flaky.getCalls()).toBe(3);
+    expect(slept).toHaveLength(2);
+    expect(slept[0]).toBeGreaterThanOrEqual(375);
+    expect(slept[0]).toBeLessThanOrEqual(625);
+    expect(slept[1]).toBeGreaterThanOrEqual(750);
+    expect(slept[1]).toBeLessThanOrEqual(1250);
+    expect(calls[0]!.attempts).toMatchObject([
+      { ok: false, error: "unavailable", ms: expect.any(Number) },
+      { ok: false, error: "unavailable", ms: expect.any(Number) },
+      { ok: true, ms: expect.any(Number) },
+    ]);
+    expect(calls[0]!.chosenIndex).toBe(0);
+    expect(failover.answered).toEqual({ provider: "prv", model: "m", fellBack: false });
+    // Cost and tokens counted once, not per try.
+    expect(failover.usage).toMatchObject({ inputTokens: 5, outputTokens: 2 });
+    expect(failover.costUsd).toBeCloseTo(0.007, 6);
+  });
+
+  it("retries 408, 409, 429 and network failures, moves immediately while candidates remain, and honours x-should-retry: false", async () => {
+    for (const err of [
+      apiErr(408),
+      apiErr(409),
+      apiErr(429),
+      Object.assign(new Error("connect ECONNREFUSED"), { name: "AI_APICallError" }),
+      new TypeError("fetch failed"),
+    ]) {
+      const slept: number[] = [];
+      const flaky = failingModel([() => { throw err; }, answer("ok")]);
+      const failover = new FailoverModel({
+        task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+        sleep: async (ms) => { slept.push(ms); },
+        resolve: async (ref) => ({ ref, kind: "openai-compatible", model: flaky.model }),
+        newCallId: () => "dec",
+      });
+      await drain((await failover.doStream(call as never)).stream);
+      expect(flaky.getCalls()).toBe(2);
+      expect(slept).toHaveLength(1);
+    }
+
+    // While another candidate is left, moves to it immediately without sleeping.
+    const sleptMove: number[] = [];
+    const first = failingModel([() => { throw apiErr(503); }]);
+    const second = failingModel([() => { throw apiErr(503); }, answer("from second")]);
+    const c1 = { provider: "prv", model: "m1" };
+    const c2 = { provider: "prv", model: "m2" };
+    const multi = new FailoverModel({
+      task: "chat", initial: [c1, c2], plan: async () => [c1, c2], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { sleptMove.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: ref.model === "m1" ? first.model : second.model }),
+      newCallId: () => "dec",
+    });
+    await drain((await multi.doStream(call as never)).stream);
+    expect(first.getCalls()).toBe(1);
+    expect(second.getCalls()).toBe(2);
+    expect(sleptMove).toHaveLength(1);
+
+    // x-should-retry: false skips retries even on 429 or 503.
+    const noRetry = failingModel([() => { throw apiErr(503, { responseHeaders: { "x-should-retry": "false" } }); }, answer("never")]);
+    const sleptNoRetry: number[] = [];
+    const blocked = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { sleptNoRetry.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: noRetry.model }),
+      newCallId: () => "dec",
+    });
+    await expect(blocked.doStream(call as never)).rejects.toMatchObject({ category: "unavailable" });
+    expect(noRetry.getCalls()).toBe(1);
+    expect(sleptNoRetry).toEqual([]);
+  });
+
+  it("honours retry-after-ms and retry-after (seconds and HTTP date) and enforces the 20 s cap as rate_limited", async () => {
+    const slept: number[] = [];
+    const futureDate = new Date(Date.now() + 3_000).toUTCString();
+    const flaky = failingModel([
+      () => { throw apiErr(429, { responseHeaders: { "retry-after-ms": "1250" } }); },
+      () => { throw apiErr(429, { responseHeaders: { "retry-after": "2" } }); },
+      answer("ok"),
+    ]);
+    const f1 = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { slept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: flaky.model }),
+      newCallId: () => "dec",
+    });
+    await drain((await f1.doStream(call as never)).stream);
+    expect(slept).toEqual([1250, 2000]);
+
+    // HTTP-date Retry-After.
+    const dateSlept: number[] = [];
+    const dated = failingModel([
+      () => { throw apiErr(429, { responseHeaders: { "retry-after": futureDate } }); },
+      answer("ok"),
+    ]);
+    const fDate = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { dateSlept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: dated.model }),
+      newCallId: () => "dec",
+    });
+    await drain((await fDate.doStream(call as never)).stream);
+    expect(dateSlept).toHaveLength(1);
+    expect(dateSlept[0]).toBeGreaterThan(1_000);
+    expect(dateSlept[0]).toBeLessThanOrEqual(4_000);
+
+    // Single wait > 20 s: do not wait, fail immediately as rate_limited (even on HTTP 503).
+    const capSlept: number[] = [];
+    const tooLong = failingModel([
+      () => { throw apiErr(503, { responseHeaders: { "retry-after": "25" } }); },
+      answer("never"),
+    ]);
+    const fCap = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { capSlept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: tooLong.model }),
+      newCallId: () => "dec",
+    });
+    await expect(fCap.doStream(call as never)).rejects.toMatchObject({ category: "rate_limited" });
+    expect(capSlept).toEqual([]);
+    expect(tooLong.getCalls()).toBe(1);
+
+    // Cumulative wait > 20 s: first wait (12 s) runs, second wait (10 s) exceeds 20 s total and fails as rate_limited.
+    const cumSlept: number[] = [];
+    const cum = failingModel([
+      () => { throw apiErr(429, { responseHeaders: { "retry-after": "12" } }); },
+      () => { throw apiErr(429, { responseHeaders: { "retry-after": "10" } }); },
+      answer("never"),
+    ]);
+    const fCum = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { cumSlept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: cum.model }),
+      newCallId: () => "dec",
+    });
+    await expect(fCum.doStream(call as never)).rejects.toMatchObject({ category: "rate_limited" });
+    expect(cumSlept).toEqual([12_000]);
+    expect(cum.getCalls()).toBe(2);
+  });
+
+  it("aborts during the retry wait immediately and leaves no timer or listener behind", async () => {
+    const controller = new AbortController();
+    const calls: CallRecord[] = [];
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    const addSpy = vi.spyOn(controller.signal, "addEventListener");
+    const flaky = failingModel([
+      () => { throw apiErr(429, { responseHeaders: { "retry-after": "15" } }); },
+      answer("never"),
+    ]);
+    // Uses the real defaultSleep (no sleep override) so timer and abort cleanup are actually exercised.
+    const failover = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: flaky.model }),
+      newCallId: () => "dec_abort", onCall: (record) => calls.push(record),
+    });
+    const started = performance.now();
+    const pending = failover.doStream({ ...call, abortSignal: controller.signal } as never);
+    setTimeout(() => controller.abort(new DOMException("stopped", "AbortError")), 15);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(flaky.getCalls()).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.attempts).toHaveLength(1);
+    expect(clearSpy).toHaveBeenCalled();
+    // Every abort listener added to the signal used `{ once: true }` so firing removed it.
+    expect(addSpy.mock.calls.every(([, , opts]) => typeof opts === "object" && opts?.once === true)).toBe(true);
+    clearSpy.mockRestore();
+    addSpy.mockRestore();
+  });
+
+  it("does not retry no_credit, auth or 400 errors", async () => {
+    const nonRetryable = [
+      { err: apiErr(402), category: "no_credit" },
+      { err: apiErr(429, { data: { error: { code: "insufficient_quota" } } }), category: "no_credit" },
+      { err: apiErr(429, { data: { error: { details: { error_code: "enforced_spend_limit_reached" } } } }), category: "no_credit" },
+      { err: apiErr(401), category: "auth" },
+      { err: apiErr(403), category: "auth" },
+      { err: apiErr(400), category: "bad_request" },
+    ];
+    for (const { err, category } of nonRetryable) {
+      const slept: number[] = [];
+      const m = failingModel([() => { throw err; }, answer("never")]);
+      const failover = new FailoverModel({
+        task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+        sleep: async (ms) => { slept.push(ms); },
+        resolve: async (ref) => ({ ref, kind: "openai-compatible", model: m.model }),
+        newCallId: () => "dec",
+      });
+      await expect(failover.doStream(call as never)).rejects.toMatchObject({ category });
+      expect(m.getCalls()).toBe(1);
+      expect(slept).toEqual([]);
+    }
+  });
+
+  it("waits and retries when OpenRouter holds back credit for calls still running", async () => {
+    const slept: number[] = [];
+    const m = failingModel([
+      () => { throw apiErr(402, { data: { error: { metadata: { limit_source: "openrouter_in_flight_budget" } } }, responseHeaders: { "retry-after": "3" } }); },
+      answer("done"),
+    ]);
+    const failover = new FailoverModel({
+      task: "chat", initial: [candidate], plan: async () => [candidate], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { slept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openrouter", model: m.model }),
+      newCallId: () => "dec",
+    });
+    await failover.doStream(call as never);
+    expect(m.getCalls()).toBe(2);
+    expect(slept).toEqual([3_000]);
+  });
+
+  it("gives a reasoning model more room for its answer, unless the profile sets a limit", async () => {
+    const limitFor = async (ref: Candidate, kind: "openrouter" | "openai-compatible") => {
+      let sent: number | undefined;
+      const m = failingModel([answer("ok")]);
+      const model = { ...m.model, doStream: async (options: CallOptions) => { sent = options.maxOutputTokens; return m.model.doStream(options); } } as LanguageModelV4;
+      await new FailoverModel({
+        task: "chat", initial: [ref], plan: async () => [ref], firstChunkTimeoutMs: 1_000,
+        resolve: async (r) => ({ ref: r, kind, model }), newCallId: () => "dec",
+      }).doStream(call as never);
+      return sent;
+    };
+    const base = { ...candidate, contextTokens: 1_000_000 };
+    const reasoning = { tools: true, images: true, reasoning: true };
+    expect(await limitFor(base, "openrouter")).toBe(4_096);
+    expect(await limitFor({ ...base, supports: reasoning }, "openrouter")).toBe(16_384);
+    expect(await limitFor({ ...base, supports: reasoning, contextTokens: 32_000 }, "openrouter")).toBe(4_000);
+    expect(await limitFor({ ...base, supports: reasoning, maxOutputTokens: 2_000 }, "openrouter")).toBe(2_000);
+    expect(await limitFor({ ...base, supports: reasoning }, "openai-compatible")).toBe(4_096);
+  });
+
+  it("recovers a locked model failing on a later step by retrying it first, and keeps usage exact", async () => {
+    const slept: number[] = [];
+    const calls: CallRecord[] = [];
+    const primary = failingModel([
+      answer("step one"),
+      () => { throw apiErr(503); },
+      answer("step two"),
+    ]);
+    const backup = failingModel([answer("backup unused")]);
+    const c1 = { provider: "prv", model: "m1", price: { inputPerMTok: 1000, outputPerMTok: 1000 } };
+    const c2 = { provider: "prv", model: "m2", price: { inputPerMTok: 1000, outputPerMTok: 1000 } };
+    const failover = new FailoverModel({
+      task: "chat", initial: [c1, c2], plan: async () => [c1, c2], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { slept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: ref.model === "m1" ? primary.model : backup.model }),
+      newCallId: () => `dec_${calls.length + 1}`, onCall: (record) => calls.push(record),
+    });
+    expect((await drain((await failover.doStream(call as never)).stream)).find((p) => p.type === "text-delta")?.delta).toBe("step one");
+    expect((await drain((await failover.doStream(call as never)).stream)).find((p) => p.type === "text-delta")?.delta).toBe("step two");
+    expect(primary.getCalls()).toBe(3);
+    expect(backup.getCalls()).toBe(0);
+    expect(slept).toHaveLength(1);
+    expect(failover.current?.model).toBe("m1");
+    expect(failover.answered).toEqual({ provider: "prv", model: "m1", fellBack: false });
+    expect(calls[1]).toMatchObject({
+      chosenIndex: 0,
+      attempts: [
+        { model: "m1", ok: false, error: "unavailable", ms: expect.any(Number) },
+        { model: "m1", ok: true, ms: expect.any(Number) },
+      ],
+    });
+    expect(failover.usage).toMatchObject({ inputTokens: 10, outputTokens: 4 });
+    expect(failover.costUsd).toBeCloseTo(0.014, 6);
+  });
+
+  it("switches a locked model to another candidate when retries fail on a later step, locking the new model", async () => {
+    const slept: number[] = [];
+    const calls: CallRecord[] = [];
+    const primary = failingModel([
+      answer("step one"),
+      () => { throw apiErr(503); },
+      () => { throw apiErr(503); },
+      () => { throw apiErr(503); },
+    ]);
+    const backup = failingModel([answer("step two from backup"), answer("step three from backup")]);
+    const c1 = { provider: "prv", model: "m1", price: { inputPerMTok: 1000, outputPerMTok: 1000 } };
+    const c2 = { provider: "prv", model: "m2", price: { inputPerMTok: 1000, outputPerMTok: 1000 } };
+    const failover = new FailoverModel({
+      task: "chat", initial: [c1, c2], plan: async () => [c1, c2], firstChunkTimeoutMs: 1_000,
+      sleep: async (ms) => { slept.push(ms); },
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: ref.model === "m1" ? primary.model : backup.model }),
+      newCallId: () => `dec_${calls.length + 1}`, onCall: (record) => calls.push(record),
+    });
+    await drain((await failover.doStream(call as never)).stream);
+    const step2 = await drain((await failover.doStream(call as never)).stream);
+    expect(step2.find((p) => p.type === "text-delta")?.delta).toBe("step two from backup");
+    expect(primary.getCalls()).toBe(4); // 1 ok + 1 initial + 2 retries
+    expect(backup.getCalls()).toBe(1);
+    expect(slept).toHaveLength(2);
+    expect(failover.current?.model).toBe("m2");
+    expect(failover.answered).toEqual({ provider: "prv", model: "m2", fellBack: true });
+    expect(calls[1]).toMatchObject({
+      chosenIndex: 1,
+      attempts: [
+        { model: "m1", ok: false, error: "unavailable" },
+        { model: "m1", ok: false, error: "unavailable" },
+        { model: "m1", ok: false, error: "unavailable" },
+        { model: "m2", ok: true },
+      ],
+    });
+    // Step 3 uses the newly locked m2 directly and keeps fellBack: true.
+    const step3 = await drain((await failover.doStream(call as never)).stream);
+    expect(step3.find((p) => p.type === "text-delta")?.delta).toBe("step three from backup");
+    expect(primary.getCalls()).toBe(4);
+    expect(backup.getCalls()).toBe(2);
+    expect(failover.answered).toEqual({ provider: "prv", model: "m2", fellBack: true });
+    expect(failover.usage).toMatchObject({ inputTokens: 15, outputTokens: 6 });
+    expect(failover.costUsd).toBeCloseTo(0.021, 6);
+  });
+
+  it("never restarts a locked step once content has started streaming", async () => {
+    const primary = failingModel([
+      answer("step one"),
+      [
+        { type: "stream-start", warnings: [] },
+        { type: "text-start", id: "1" },
+        { type: "text-delta", id: "1", delta: "halfway" },
+        { type: "error", error: apiErr(503) },
+      ],
+    ]);
+    const backup = failingModel([answer("must not run")]);
+    const c1 = { provider: "prv", model: "m1" };
+    const c2 = { provider: "prv", model: "m2" };
+    const failover = new FailoverModel({
+      task: "chat", initial: [c1, c2], plan: async () => [c1, c2], firstChunkTimeoutMs: 1_000,
+      sleep: async () => {},
+      resolve: async (ref) => ({ ref, kind: "openai-compatible", model: ref.model === "m1" ? primary.model : backup.model }),
+      newCallId: () => "dec",
+    });
+    await drain((await failover.doStream(call as never)).stream);
+    const parts = await drain((await failover.doStream(call as never)).stream);
+    expect(parts.map((p) => p.type)).toEqual(["stream-start", "text-start", "text-delta", "error"]);
+    expect(primary.getCalls()).toBe(2);
+    expect(backup.getCalls()).toBe(0);
+  });
+});
+
+describe("no_credit classification and messaging", () => {
+  it("classifies HTTP 402, OpenAI quota/spend-limit 429s and Anthropic spend-limit 429s as no_credit without prose matching", async () => {
+    const { APICallError } = await import("ai");
+    const err = (statusCode: number, data?: unknown, responseBody?: string) =>
+      new APICallError({ message: "SecretProvider: billing detail sk-secret", url: "https://x/v1", requestBodyValues: {}, statusCode, data, responseBody });
+
+    expect(errorCategory(err(402))).toBe("no_credit");
+    // OpenRouter's hold on credit for calls still running clears by itself, so it is a wait, not an empty account.
+    const inFlight = { error: { code: 402, metadata: { limit_source: "openrouter_in_flight_budget" } } };
+    expect(errorCategory(err(402, inFlight))).toBe("rate_limited");
+    expect(errorCategory(err(402, undefined, JSON.stringify(inFlight)))).toBe("rate_limited");
+    expect(errorCategory(err(402, { error: { code: 402, metadata: null } }))).toBe("no_credit");
+    for (const code of [
+      "insufficient_quota",
+      "credit_balance_exhausted",
+      "organization_spend_limit_exceeded",
+      "project_spend_limit_exceeded",
+      "api_key_spend_limit_exceeded",
+    ]) {
+      expect(errorCategory(err(429, { error: { code } }))).toBe("no_credit");
+      expect(errorCategory(err(429, undefined, JSON.stringify({ error: { code } })))).toBe("no_credit");
+    }
+    expect(errorCategory(err(429, { error: { type: "insufficient_quota" } }))).toBe("no_credit");
+    expect(errorCategory(err(429, { error: { type: "rate_limit_error", details: { error_code: "enforced_spend_limit_reached" } } }))).toBe("no_credit");
+    expect(errorCategory(err(429, undefined, JSON.stringify({ error: { details: { error_code: "enforced_spend_limit_reached" } } })))).toBe("no_credit");
+
+    // Plain 429, oversized responseBody, Anthropic 400 credit prose, and 401/403 do not map to no_credit.
+    expect(errorCategory(err(429, { error: { code: "rate_limit_exceeded" } }))).toBe("rate_limited");
+    expect(errorCategory(err(429, undefined, JSON.stringify({ error: { code: "insufficient_quota", pad: "x".repeat(20_000) } })))).toBe("rate_limited");
+    expect(errorCategory(err(400, { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API." } }))).toBe("bad_request");
+    expect(errorCategory(err(401))).toBe("auth");
+    expect(errorCategory(err(403))).toBe("auth");
+
+    // Member and admin sentences never leak raw provider text.
+    expect(memberErrorSentence("no_credit")).toBe("The bot's model is out of credit. Ask an admin to check it.");
+    const adminText = describeModelError(err(402));
+    expect(adminText).toMatch(/out of credit|spending limit/i);
+    expect(adminText).toMatch(/add credit|raise the limit/i);
+    expect(adminText).not.toContain("SecretProvider");
+    expect(adminText).not.toContain("sk-secret");
+  });
+
+  it("reports no_credit cleanly over mocked HTTP without retrying the provider", async () => {
+    const http = mockHttp(() => Response.json(
+      { type: "error", error: { type: "rate_limit_error", message: "Anthropic secret billing text", details: { error_code: "enforced_spend_limit_reached" } } },
+      { status: 429 },
+    ));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_ant", kind: "anthropic" }, "sk-ant-secret");
+    const bot = await h.addBot("Atlas", { routing: { primary: { provider: "prv_ant", model: "claude-sonnet-5-6" }, fallbacks: [] } });
+    const member = await h.addUser("alice");
+    const id = (await h.call("POST", "conversations", { kind: "direct", botIds: [bot.id] }, 201, member)).id as string;
+    const chunks = await readChunks(await h.send(id, "hi", {}, member));
+    expect(http.seen).toHaveLength(1); // never retried
+    expect(chunks.find((c) => c.type === "error").errorText).toBe("The bot's model is out of credit. Ask an admin to check it.");
+    expect(JSON.stringify(chunks)).not.toContain("Anthropic");
+  });
+});
+
+describe("OpenRouter parity", () => {
+  it("sends top-level cache_control only for anthropic/ slugs, applies REASONING_OUTPUT_FLOOR, and records cached tokens and BYOK cost", async () => {
+    const http = mockHttp((req) => {
+      if (!req.body.stream) {
+        return json({
+          id: "c_title", object: "chat.completion", created: 1, model: req.body.model,
+          choices: [{ index: 0, message: { role: "assistant", content: "Short title" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13, cost: 0.01, is_byok: false, cost_details: { upstream_inference_cost: 0.009 } },
+        });
+      }
+      const isByok = req.body.model === "openai/gpt-6-luna";
+      return sse("answer", isByok
+        ? {
+            prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050,
+            prompt_tokens_details: { cached_tokens: 800, cache_write_tokens: 100 },
+            cost: 0.02, is_byok: true, cost_details: { upstream_inference_cost: 0.40 },
+          }
+        : {
+            prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050,
+            prompt_tokens_details: { cached_tokens: 800, cache_write_tokens: 100 },
+            cost: 0.60, is_byok: false, cost_details: { upstream_inference_cost: 0.58 },
+          });
+    });
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider({ id: "prv_or", kind: "openrouter", baseUrl: "https://openrouter.test/api/v1" }, "sk-or-secret");
+
+    const claudeBot = await h.addBot("ClaudeBot", { routing: { primary: { provider: "prv_or", model: "anthropic/claude-sonnet-5.6" }, fallbacks: [] } });
+    const claudeChat = await direct(h, claudeBot.id);
+    const claudeChunks = await readChunks(await h.send(claudeChat, "hi"));
+    await h.idle();
+    expect(claudeChunks.find((c) => c.type === "finish").messageMetadata).toMatchObject({ inputTokens: 1000, cacheReadTokens: 800, outputTokens: 50 });
+    const claudeTurn = http.seen.find((s) => s.body.model === "anthropic/claude-sonnet-5.6" && s.body.stream)!;
+    const claudeTitle = http.seen.find((s) => s.body.model === "anthropic/claude-sonnet-5.6" && !s.body.stream)!;
+    expect(claudeTurn.body.cache_control).toEqual({ type: "ephemeral" });
+    expect(claudeTitle.body.max_tokens).toBe(REASONING_OUTPUT_FLOOR);
+    // Non-BYOK: cost is 0.60 (turn) + 0.01 (title) = 0.61; upstream_inference_cost is not double-counted.
+    const day = new Date(h.clock.time).toISOString().slice(0, 10);
+    expect((await h.ctx.docs.get<{ usd: number }>(keys.workspace, `spend#${claudeBot.id}#${day}`))?.data.usd).toBeCloseTo(0.61, 6);
+
+    const openaiBot = await h.addBot("GptBot", { routing: { primary: { provider: "prv_or", model: "openai/gpt-6-luna" }, fallbacks: [] } });
+    const decisions: any[] = [];
+    const prevModels = h.ctx.services.models;
+    const gptProfile = ModelProfile.parse({ id: "mpf_gpt", label: "GPT", provider: "prv_or", model: "openai/gpt-6-luna", tier: "small", createdAt: 0, updatedAt: 0 });
+    await h.ctx.docs.put(keys.workspace, keys.modelProfile(gptProfile.id), gptProfile);
+    const gptPolicy = ModelPolicy.parse({ id: "pol_gpt", name: "GPT", tasks: { chat: { simple: [gptProfile.id], standard: [gptProfile.id], complex: [gptProfile.id] } }, complexity: { judge: "off" }, compaction: {}, isDefault: true, createdAt: 0, updatedAt: 0 });
+    h.ctx.services.models = {
+      policyForBot: async () => gptPolicy,
+      resolve: async () => ({ policy: gptPolicy, candidates: [{ profileId: gptProfile.id, provider: "prv_or", model: "openai/gpt-6-luna", contextTokens: 128_000, supports: gptProfile.supports }] }),
+      record: async (d) => { decisions.push(d); },
+    } satisfies ModelDirectory;
+    try {
+      const gptChat = await direct(h, openaiBot.id);
+      await readChunks(await h.send(gptChat, "hi"));
+      await h.idle();
+    } finally {
+      h.ctx.services.models = prevModels;
+    }
+    const gptTurn = http.seen.find((s) => s.body.model === "openai/gpt-6-luna" && s.body.stream)!;
+    expect(gptTurn.body.cache_control).toBeUndefined();
+    const chatDecision = decisions.find((d) => d.task === "chat")!;
+    expect(chatDecision).toMatchObject({ inputTokens: 1000, cacheReadTokens: 800, cacheWriteTokens: 100, outputTokens: 50, costEstimated: false });
+    // BYOK: 0.02 OpenRouter fee + 0.40 upstream inference cost = 0.42.
+    expect(chatDecision.costUsd).toBeCloseTo(0.42, 6);
+  });
+
+  it("applies provider OpenRouter zdr to a policy bot without pinned routing and prevents loosening privacy", async () => {
+    const http = mockHttp(() => sse("private"));
+    h = await startHarness({ fetch: http.fetch });
+    await h.addProvider(
+      { id: "prv_or", kind: "openrouter", baseUrl: "https://openrouter.test/api/v1", openrouter: { zdr: true, dataCollection: "deny" } },
+      "sk-or-secret",
+    );
+    const profile = ModelProfile.parse({ id: "mpf_or", label: "OR", provider: "prv_or", model: "openai/gpt-6-luna", tier: "small", createdAt: 0, updatedAt: 0 });
+    await h.ctx.docs.put(keys.workspace, keys.modelProfile(profile.id), profile);
+    const policy = ModelPolicy.parse({ id: "pol_or", name: "OR", tasks: { chat: { simple: [profile.id], standard: [profile.id], complex: [profile.id] } }, complexity: { judge: "off" }, compaction: {}, isDefault: true, createdAt: 0, updatedAt: 0 });
+    h.ctx.services.models = {
+      policyForBot: async () => policy,
+      resolve: async () => ({ policy, candidates: [{ profileId: profile.id, provider: "prv_or", model: "openai/gpt-6-luna", contextTokens: 128_000, supports: profile.supports }] }),
+      record: async () => {},
+    };
+
+    // Bot without pinned routing at all still gets the provider's zdr and data_collection settings.
+    const unpinned = await h.addBot("PolicyBot", { routing: undefined });
+    expect(streamedText(await readChunks(await h.send(await direct(h, unpinned.id), "hi")))).toBe("private");
+    await h.idle();
+    expect(http.seen.find((s) => s.body.stream)!.body.provider).toEqual({ zdr: true, data_collection: "deny" });
+
+    // Bot attempting to loosen zdr/dataCollection keeps provider privacy while refining sort.
+    const refining = await h.addBot("RefiningBot", {
+      routing: { primary: { provider: "prv_or", model: "openai/gpt-6-luna" }, fallbacks: [], openrouter: { zdr: false, dataCollection: "allow", sort: "latency" } },
+    });
+    http.seen.length = 0;
+    expect(streamedText(await readChunks(await h.send(await direct(h, refining.id), "hi")))).toBe("private");
+    await h.idle();
+    expect(http.seen.find((s) => s.body.stream)!.body.provider).toEqual({ zdr: true, data_collection: "deny", sort: "latency" });
+  });
+});
+
+describe("workingTokens window helpers", () => {
+  it("computes smallestWorkingWindow as min(workingTokens ?? contextTokens, contextTokens) without changing smallestWindow", () => {
+    const candidates = [
+      { provider: "p", model: "a", contextTokens: 1_000_000, workingTokens: 200_000 },
+      { provider: "p", model: "b", contextTokens: 1_050_000, workingTokens: 100_000 },
+    ];
+    expect(smallestWindow(candidates)).toBe(1_000_000);
+    expect(smallestWorkingWindow(candidates)).toBe(100_000);
+    expect(smallestWorkingWindow([{ provider: "p", model: "c", contextTokens: 32_000, workingTokens: 200_000 }])).toBe(32_000);
+    expect(smallestWorkingWindow([{ provider: "p", model: "d", contextTokens: 128_000 }])).toBe(128_000);
   });
 });
 

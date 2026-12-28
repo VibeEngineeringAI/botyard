@@ -133,7 +133,7 @@ describe("a message sent again", () => {
   });
 
   it("is answered again, without a second copy, when its answer failed (the Retry button), keeping its choices", async () => {
-    const model = scripted([{ fail: "upstream broke" }, { text: "Here it is." }, { text: "Never." }]);
+    const model = scripted([{ fail: "upstream broke" }, { fail: "upstream broke" }, { fail: "upstream broke" }, { text: "Here it is." }, { text: "Never." }]);
     h = await start(model);
     h.ctx.services.coordinator = fakeCoordinator();
     const bot = await h.addBot("ResendRetry", { routing: ROUTING, ...COMPUTER });
@@ -149,13 +149,13 @@ describe("a message sent again", () => {
     expect(usersSent(stored, "rsnd-retry-1")).toHaveLength(1);
     expect(stored.at(-1)).toMatchObject({ role: "assistant" });
     expect(texts(stored.at(-1)!)).toBe("Here it is.");
-    expect(computerOffered(model, 1)).toBe(false);
+    expect(computerOffered(model, 3)).toBe(false);
 
     // Answered now: a further resend changes nothing.
     const third = await post(h, id, "do it", "rsnd-retry-1", { useComputer: false });
     expect(third.status).toBe(202);
     await h.idle();
-    expect(model.doStreamCalls).toHaveLength(2);
+    expect(model.doStreamCalls).toHaveLength(4);
   });
 
   it("is refused, not confirmed, when the same client id comes with other content or choices", async () => {
@@ -191,7 +191,7 @@ describe("a message sent again", () => {
   });
 
   it("refuses a Retry of a failed answer whose choices changed, and answers the unchanged one", async () => {
-    const model = scripted([{ fail: "upstream broke" }, { text: "Done." }]);
+    const model = scripted([{ fail: "upstream broke" }, { fail: "upstream broke" }, { fail: "upstream broke" }, { text: "Done." }]);
     h = await start(model);
     h.ctx.services.coordinator = fakeCoordinator();
     const bot = await h.addBot("ResendRetryEdited", { routing: ROUTING, ...COMPUTER });
@@ -200,7 +200,7 @@ describe("a message sent again", () => {
     await h.idle();
     const changed = await post(h, id, "do it", "rsnd-retry-edit");
     expect(changed.status).toBe(409);
-    expect(model.doStreamCalls).toHaveLength(1);
+    expect(model.doStreamCalls).toHaveLength(3);
     const retried = await readChunks(await post(h, id, "do it", "rsnd-retry-edit", { useComputer: false }));
     expect(retried.filter((c) => c.type === "text-delta").map((c) => c.delta).join("")).toBe("Done.");
     await h.idle();
@@ -349,7 +349,7 @@ describe("a message sent again while a tool call waits for approval", () => {
 
 describe("a Retry after a bot picked with @ replied", () => {
   it("answers again when the chat's bot failed after the pick was passed on, without asking the picked bot twice", async () => {
-    const atlasModel = scripted([{ fail: "upstream broke" }, { text: "Here it is." }]);
+    const atlasModel = scripted([{ fail: "upstream broke" }, { fail: "upstream broke" }, { fail: "upstream broke" }, { text: "Here it is." }]);
     const junoModel = scripted([{ text: "Staging is fine." }]);
     const models: Record<string, LanguageModelV4> = { "retry-atlas": atlasModel, "retry-juno": junoModel };
     h = await startHarness({ resolveModel: (_p: unknown, ref: ModelRef) => models[ref.model], busyGraceMs: 0 });
@@ -366,7 +366,7 @@ describe("a Retry after a bot picked with @ replied", () => {
     expect(retried.status).toBe(200);
     expect((await readChunks(retried)).filter((c) => c.type === "text-delta").map((c) => c.delta).join("")).toBe("Here it is.");
     await h.idle();
-    expect(atlasModel.doStreamCalls).toHaveLength(2);
+    expect(atlasModel.doStreamCalls).toHaveLength(4);
     expect(junoModel.doStreamCalls).toHaveLength(1);
     expect(usersSent(await h.messages(id), "rsnd-pick-1")).toHaveLength(1);
   });

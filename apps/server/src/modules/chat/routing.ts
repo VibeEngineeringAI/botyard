@@ -138,9 +138,22 @@ export async function policyFor(ctx: AppContext, botId: string): Promise<ModelPo
   }
 }
 
-/** The smallest context window among candidates, the size every turn is planned against. */
+/** The smallest context window among candidates, the hard limit a prompt must fit in. */
 export function smallestWindow(candidates: Candidate[]): number {
   return Math.min(...candidates.map((candidate) => candidate.contextTokens ?? DEFAULT_CONTEXT_TOKENS));
+}
+
+/**
+ * The smallest working window among candidates, the size compaction is planned against.
+ * Each candidate caps `workingTokens` at its own `contextTokens` and defaults to `contextTokens`.
+ */
+export function smallestWorkingWindow(candidates: Candidate[]): number {
+  return Math.min(
+    ...candidates.map((candidate) => {
+      const context = candidate.contextTokens ?? DEFAULT_CONTEXT_TOKENS;
+      return Math.min(candidate.workingTokens ?? context, context);
+    }),
+  );
 }
 
 export interface DecisionContext {

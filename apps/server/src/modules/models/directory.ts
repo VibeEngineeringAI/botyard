@@ -58,6 +58,7 @@ export function routeCandidates(profiles: ReadonlyMap<string, ModelProfile>, pol
       model: ref.model,
       ...(profile && { profileId: profile.id }),
       contextTokens: profile?.contextTokens ?? 128_000,
+      ...(profile?.workingTokens !== undefined ? { workingTokens: profile.workingTokens } : {}),
       supports: profile?.supports ?? supports,
       // The profile's own price, else the provider's published one, else none: the cost is then unknown.
       price: profile?.price ?? (isDemo ? { inputPerMTok: 0, outputPerMTok: 0 } : listPrice(availability.kindOf(ref.provider), ref.model)),

@@ -34,7 +34,7 @@ export interface ListPrice extends TokenPrice {
 }
 
 /** The day the tables below were last checked against the providers' pricing pages. */
-export const LIST_PRICES_AS_OF = "2026-11-26";
+export const LIST_PRICES_AS_OF = "2026-12-24";
 
 /**
  * Anthropic: input, output and cache read as listed. Writing to the 5-minute
@@ -49,12 +49,14 @@ const ANTHROPIC: Record<string, ListPrice> = {
   "claude-mythos-5-1": claude(10, 50, 0.25),
   "claude-fable-5": claude(10, 50, 1),
   "claude-mythos-5": claude(10, 50, 1),
+  "claude-opus-5-6": claude(4, 20, 0.2),
   "claude-opus-5-5": claude(4, 20, 0.2),
   "claude-opus-5": claude(5, 25, 0.5),
   "claude-opus-4-8": claude(5, 25, 0.5),
   "claude-opus-4-7": claude(5, 25, 0.5),
   "claude-opus-4-6": claude(5, 25, 0.5),
   "claude-opus-4-5": claude(5, 25, 0.5),
+  "claude-sonnet-5-6": claude(2, 10, 0.1),
   "claude-sonnet-5-5": claude(2, 10, 0.1),
   "claude-sonnet-5": claude(2, 10, 0.2),
   "claude-sonnet-4-6": claude(3, 15, 0.3),
@@ -90,6 +92,7 @@ const writes = (price: ListPrice): ListPrice => ({
 });
 
 const OPENAI: Record<string, ListPrice> = {
+  "gpt-6.3-astra": writes(gpt(8, 0.4, 40, [16, 0.8, 60])),
   "gpt-6.2-astra": writes(gpt(8, 0.4, 40, [16, 0.8, 60])),
   "gpt-6.2-sol": writes(gpt(2, 0.1, 10, [4, 0.2, 15])),
   "gpt-6.1-sol": writes(gpt(2, 0.1, 10, [4, 0.2, 15])),
@@ -97,7 +100,7 @@ const OPENAI: Record<string, ListPrice> = {
   "gpt-6-astra": writes(gpt(10, 1, 50, [20, 2, 75])),
   "gpt-6-sol": writes(gpt(2, 0.2, 10, [4, 0.4, 15])),
   "gpt-6-luna": writes(gpt(0.1, 0.01, 0.5, [0.2, 0.02, 0.75])),
-  "gpt-5.6-sol": writes(gpt(4, 0.4, 20, [8, 0.8, 30])),
+  "gpt-5.6-sol": writes(gpt(5, 0.5, 30, [10, 1, 45])),
   "gpt-5.6-terra": writes(gpt(2, 0.2, 12, [4, 0.4, 18])),
   "gpt-5.6-luna": writes(gpt(0.2, 0.02, 1.2, [0.4, 0.04, 1.8])),
   "gpt-5.5": gpt(5, 0.5, 30, [10, 1, 45]),

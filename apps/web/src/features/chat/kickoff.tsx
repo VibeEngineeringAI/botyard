@@ -60,6 +60,9 @@ export function lastFailedReply(messages: ChatMessage[]): FailedReply | undefine
 export function kickoffProblem(failure: KickoffFailure, isAdmin: boolean): KickoffProblem {
   if (failure.kind === "reply") {
     if (isAdmin) {
+      if (failure.category === "no_credit") {
+        return { help: "Check its model provider's credit and spending limit, then try again.", fix: "providers" };
+      }
       return failure.category === "auth" || failure.category === "not_configured"
         ? { help: "Check its model provider's address and API key, then try again.", fix: "providers" }
         : { help: "Check that its model provider is reachable, then try again.", fix: "providers" };

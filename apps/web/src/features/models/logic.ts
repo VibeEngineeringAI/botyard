@@ -3,7 +3,7 @@
  * management.ts (what a policy cell actually uses), the editor's warnings, and
  * the plain-language labels for tasks, tiers, reasons and signals.
  */
-import type { Bot, ComplexityReason, ComplexitySignals, ComplexityTier, ListPrice, ModelPolicy, ModelProfile, ModelTier, TaskKind, TaskRoute } from "@botyard/core";
+import type { Bot, ComplexityReason, ComplexitySignals, ComplexityTier, ListPrice, ModelPolicy, ModelProfile, ModelTier, TaskKind, TaskRoute, TokenPrice } from "@botyard/core";
 import { TIERED_TASKS } from "@botyard/core/rules";
 import { COMPLEXITY_ORDER } from "@botyard/core/rules";
 
@@ -251,7 +251,7 @@ export function perMTok(n: number): string {
 }
 
 /** A published price in words: "$8 in, $0.40 cached, $40 out (more for prompts over 272k tokens)". */
-export function priceText(price: ListPrice): string {
+export function priceText(price: TokenPrice & { long?: ListPrice["long"] }): string {
   const cached = price.cacheReadPerMTok !== undefined ? `, ${perMTok(price.cacheReadPerMTok)} cached` : "";
   const long = price.long ? ` (more for prompts over ${tokens(price.long.aboveInputTokens)} tokens)` : "";
   return `${perMTok(price.inputPerMTok)} in${cached}, ${perMTok(price.outputPerMTok)} out${long}`;

@@ -1,5 +1,5 @@
 /** Form model for adding and editing a model provider. */
-import type { ProviderInput, ProviderKind, ProviderPatch, PublicProvider } from "@botyard/core";
+import type { OpenRouterRouting, ProviderInput, ProviderKind, ProviderPatch, PublicProvider } from "@botyard/core";
 import { providerPresetFor } from "@botyard/core/rules";
 
 export const OPENROUTER_URL = "https://openrouter.ai/api/v1";
@@ -36,16 +36,23 @@ export interface ProviderDraft {
   /** What happens to the stored key on save. New providers, and saved ones with no key, use "replace". */
   keyAction: "keep" | "replace" | "remove";
   apiKey: string;
+  /** OpenRouter workspace-wide privacy checkboxes. */
+  zdr: boolean;
+  denyDataCollection: boolean;
+  /** Other OpenRouter routing fields not edited here, preserved on save. */
+  otherOpenRouter?: Omit<OpenRouterRouting, "zdr" | "dataCollection">;
 }
 
 let seq = 0;
 export const headerKey = () => `h${++seq}`;
 
 export function emptyProviderDraft(): ProviderDraft {
-  return { name: "", kind: "openrouter", baseUrl: "", headers: [], keyAction: "replace", apiKey: "" };
+  return { name: "", kind: "openrouter", baseUrl: "", headers: [], keyAction: "replace", apiKey: "", zdr: false, denyDataCollection: false };
 }
 
 export function providerToDraft(p: PublicProvider): ProviderDraft {
+  const { zdr, dataCollection, ...other } = p.openrouter ?? {};
+  const hasOther = Object.values(other).some((v) => v !== undefined);
   return {
     name: p.name,
     kind: p.kind,
@@ -55,6 +62,9 @@ export function providerToDraft(p: PublicProvider): ProviderDraft {
     // With no key saved the key field is shown straight away, and what is typed there must be sent.
     keyAction: p.hasApiKey ? "keep" : "replace",
     apiKey: "",
+    zdr: Boolean(zdr),
+    denyDataCollection: dataCollection === "deny",
+    ...(hasOther ? { otherOpenRouter: other } : {}),
   };
 }
 
@@ -70,15 +80,25 @@ function baseUrlFor(d: ProviderDraft): string | undefined {
   return DEFAULT_URL[d.kind];
 }
 
+function buildOpenRouter(d: ProviderDraft): OpenRouterRouting | undefined {
+  if (d.kind !== "openrouter") return undefined;
+  const out: OpenRouterRouting = { ...(d.otherOpenRouter ?? {}) };
+  if (d.zdr) out.zdr = true;
+  if (d.denyDataCollection) out.dataCollection = "deny";
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function toProviderInput(d: ProviderDraft): ProviderInput {
   const baseUrl = baseUrlFor(d);
   const apiKey = d.apiKey.trim();
+  const openrouter = buildOpenRouter(d);
   return {
     name: d.name.trim(),
     kind: d.kind,
     ...(baseUrl && { baseUrl }),
     headers: headersObject(d.headers),
     ...(apiKey && { apiKey }),
+    ...(openrouter && { openrouter }),
   };
 }
 
@@ -90,6 +110,9 @@ export function toProviderPatch(p: PublicProvider, d: ProviderDraft): ProviderPa
   if (baseUrl) patch.baseUrl = baseUrl;
   if (d.keyAction === "remove") patch.apiKey = null;
   else if (d.keyAction === "replace" && d.apiKey.trim()) patch.apiKey = d.apiKey.trim();
+  const openrouter = buildOpenRouter(d);
+  if (openrouter) patch.openrouter = openrouter;
+  else if (p.openrouter !== undefined) patch.openrouter = null;
   return patch;
 }
 

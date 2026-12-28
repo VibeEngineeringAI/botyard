@@ -199,7 +199,15 @@ const accountRoute = createRoute({ getParentRoute: () => rootRoute, path: "/acco
 const moreRoute = createRoute({ getParentRoute: () => rootRoute, path: "/more", component: MorePage });
 const modelsRoute = createRoute({ getParentRoute: () => rootRoute, path: "/models", component: ModelsRoute });
 const modelsIndexRoute = createRoute({ getParentRoute: () => modelsRoute, path: "/", component: ProfilesPage });
-const providersRoute = createRoute({ getParentRoute: () => modelsRoute, path: "providers", component: ProvidersPage });
+const providersRoute = createRoute({
+  getParentRoute: () => modelsRoute,
+  path: "providers",
+  component: ProvidersPage,
+  validateSearch: (search: Record<string, unknown>): { state?: string; code?: string } => ({
+    ...(search.state !== undefined && String(search.state) ? { state: String(search.state) } : {}),
+    ...(search.code !== undefined && String(search.code) ? { code: String(search.code) } : {}),
+  }),
+});
 const profilesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "profiles", component: ProfilesPage });
 const policiesRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies", component: PoliciesIndex });
 const policyRoute = createRoute({ getParentRoute: () => modelsRoute, path: "policies/$policyId", component: PolicyRoute });

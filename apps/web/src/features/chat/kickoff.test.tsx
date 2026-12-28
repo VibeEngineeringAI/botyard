@@ -175,4 +175,12 @@ describe("a new bot whose first message started and then failed", () => {
     renderThread(testMember);
     expect((await failure()).textContent).toContain("If it keeps failing, ask an admin to check the bot's model.");
   });
+
+  it("tells an admin to fix the provider when a reply fails with no_credit", async () => {
+    server(testAdmin, [], [notice, failedReply("msg_failed", "This provider is out of credit.", "no_credit")]);
+    renderThread(testAdmin);
+    const alert = await failure();
+    expect(alert.textContent).toContain("Check its model provider's credit and spending limit, then try again.");
+    expect(screen.getByRole("link", { name: "Open model providers" }).getAttribute("href")).toBe("/models/providers");
+  });
 });

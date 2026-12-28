@@ -190,6 +190,9 @@ export type AccountPatch = z.infer<typeof AccountPatch>;
 export const ModelTier = z.enum(["small", "medium", "large"]);
 export type ModelTier = z.infer<typeof ModelTier>;
 
+export const ReasoningEffort = z.enum(["low", "medium", "high"]);
+export type ReasoningEffort = z.infer<typeof ReasoningEffort>;
+
 export const ModelProfile = z.object({
   id: z.string(),
   /** Name admins see, e.g. "Sonnet (OpenRouter)". */
@@ -199,12 +202,20 @@ export const ModelProfile = z.object({
   /** Model slug as that provider names it. */
   model: z.string().min(1),
   tier: ModelTier,
-  /** Context window in tokens. Compaction is planned against it. */
+  /** The model's context window in tokens: a prompt larger than this cannot be sent. */
   contextTokens: z.number().int().min(1000).default(128_000),
+  /**
+   * How much of the window a conversation may fill before older messages are summarized. Compaction is
+   * planned against it. Absent: the whole window. Kept well below a very large window, because every
+   * call pays for the whole prompt and some models charge more per token for a long one.
+   */
+  workingTokens: z.number().int().min(1000).optional(),
   maxOutputTokens: z.number().int().min(1).optional(),
   supports: z
     .object({ tools: z.boolean().default(true), images: z.boolean().default(false), reasoning: z.boolean().default(false) })
     .default({ tools: true, images: false, reasoning: false }),
+  /** How hard a reasoning model thinks. Absent: the model's own default. Sent only when `supports.reasoning` is on. */
+  effort: ReasoningEffort.optional(),
   /**
    * USD per million tokens. Used for cost estimates when the provider reports no cost. Absent: the
    * provider's published price for the model is used where one is known (see pricing.ts).
@@ -333,7 +344,13 @@ export const ModelProfileInput = ModelProfile.omit({ id: true, createdAt: true, 
 });
 export type ModelProfileInput = z.input<typeof ModelProfileInput>;
 /** `price: null` removes the profile's own price, so the provider's published price applies again (see pricing.ts). */
-export const ModelProfilePatch = ModelProfileInput.partial().extend({ price: ModelProfileInput.shape.price.nullable() });
+export const ModelProfilePatch = ModelProfileInput.partial().extend({
+  price: ModelProfileInput.shape.price.nullable(),
+  /** `null` removes the setting. */
+  maxOutputTokens: ModelProfileInput.shape.maxOutputTokens.nullable(),
+  workingTokens: ModelProfileInput.shape.workingTokens.nullable(),
+  effort: ModelProfileInput.shape.effort.nullable(),
+});
 export type ModelProfilePatch = z.input<typeof ModelProfilePatch>;
 
 export const ModelPolicyInput = ModelPolicy.omit({ id: true, createdAt: true, updatedAt: true, isDefault: true }).partial({
@@ -558,7 +575,7 @@ export interface ResolvedModels {
   /** The policy in force, or undefined when the bot uses pinned routing. */
   policy?: ModelPolicy;
   /** Models to try, in order. Never empty: ends with the bot's pinned routing or the built-in demo model. */
-  candidates: (ModelChoice & { contextTokens: number; supports: ModelProfile["supports"]; price?: ModelProfile["price"] })[];
+  candidates: (ModelChoice & { contextTokens: number; workingTokens?: number; supports: ModelProfile["supports"]; price?: ModelProfile["price"] })[];
 }
 
 export interface ModelDirectory {

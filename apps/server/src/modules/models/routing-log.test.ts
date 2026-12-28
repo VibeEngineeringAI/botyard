@@ -152,6 +152,13 @@ it("normalizes unexpected short provider text before persisting an attempt", asy
   expect(await (await app.app.request("/api/routing/decisions/" + d.id)).json()).toMatchObject({ attempts: [{ error: "error" }] });
 });
 
+it("preserves the no_credit attempt error category", async () => {
+  const service = await setup();
+  const d = decision(now);
+  await service.record({ ...d, attempts: [{ ...d.chosen, ok: false, error: "no_credit" }] });
+  expect(await (await app.app.request("/api/routing/decisions/" + d.id)).json()).toMatchObject({ attempts: [{ error: "no_credit" }] });
+});
+
 it("counts one escalated turn when two model calls produced the same answer", async () => {
   const service = await setup();
   const first = { ...decision(now, 1), messageId: "answer" };

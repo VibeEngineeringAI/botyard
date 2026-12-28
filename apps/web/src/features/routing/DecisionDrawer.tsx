@@ -7,7 +7,7 @@ import { Button, DefinitionList, Drawer, Icon, Mono, Pill, SectionLabel, useToas
 import { usePolicies } from "../models/hooks.ts";
 import { COMPLEXITY_LABEL, METHOD_TEXT, TASK_INFO, reasonText, signalFacts, tokens } from "../models/logic.ts";
 import { nameLists } from "../usage/names.ts";
-import { botLabel, useCallCost } from "./cost.ts";
+import { attemptErrorLabel, botLabel, useCallCost } from "./cost.ts";
 import { choiceLabel } from "../models/PreviewPanel.tsx";
 import { ScoreTrack } from "../models/ScoreTrack.tsx";
 import { formatDateTime } from "../../lib/time.ts";
@@ -95,7 +95,7 @@ export function DecisionDrawer({ decision: d, bot, profiles, onClose }: { decisi
                     </Pill>
                   ) : (
                     <Pill tone="danger" dot>
-                      {t.error ? t.error.replace(/_/g, " ") : "Failed"}
+                      {t.error ? attemptErrorLabel(t.error, "pill") : "Failed"}
                     </Pill>
                   )}
                   {t.ms !== undefined && <span className="font-mono text-[11.5px] text-subtle">{(t.ms / 1000).toFixed(1)}s</span>}

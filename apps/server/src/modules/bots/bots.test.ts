@@ -92,10 +92,10 @@ describe("providers", () => {
     const p = await call("POST", "providers", { kind, name: "Gateway", baseUrl: "http://gateway.test/v1/", apiKey: secret, headers: { "X-App": "bots" } }, 201);
     const path = "providers/" + p.id;
     expect(await call("POST", path + "/test")).toMatchObject({ ok: true, latencyMs: expect.any(Number) });
-    expect(fetcher).toHaveBeenCalledWith(new URL("http://gateway.test/v1/models"), expect.objectContaining({
+    expect(fetcher).toHaveBeenCalledWith(new URL(kind === "openrouter" ? "http://gateway.test/v1/models/user" : "http://gateway.test/v1/models"), expect.objectContaining({
       method: "GET", headers: new Headers({ Authorization: "Bearer " + secret, "X-App": "bots" }), signal: expect.any(AbortSignal), redirect: "manual",
     }));
-    const expected = { items: [{ id: "one", name: "One", contextLength: 8192 }, { id: "two" }] };
+    const expected = { items: [{ id: "one", name: "One", contextLength: 8192, workingTokens: 8192 }, { id: "two" }] };
     expect(await call("GET", path + "/models")).toEqual(expected);
     time += 299_999;
     expect(await call("GET", path + "/models")).toEqual(expected);
@@ -384,8 +384,8 @@ describe("first run", () => {
   it("supports GOOGLE_API_KEY as an alias for Google Gemini and routes seeded bots by provider priority", async () => {
     const cases: [Record<string, string>, { provider: string; model: string }][] = [
       [{ BOTYARD_SEED: "on", OPENROUTER_API_KEY: "or-k", OPENAI_API_KEY: "oai-k" }, { provider: "prv_openrouter", model: "openrouter/auto" }],
-      [{ BOTYARD_SEED: "on", OPENAI_API_KEY: "oai-k", ANTHROPIC_API_KEY: "ant-k" }, { provider: "prv_openai", model: "gpt-5.4-mini" }],
-      [{ BOTYARD_SEED: "on", ANTHROPIC_API_KEY: "ant-k", GOOGLE_API_KEY: "g-k" }, { provider: "prv_anthropic", model: "claude-sonnet-5-5" }],
+      [{ BOTYARD_SEED: "on", OPENAI_API_KEY: "oai-k", ANTHROPIC_API_KEY: "ant-k" }, { provider: "prv_openai", model: "gpt-6.2-sol" }],
+      [{ BOTYARD_SEED: "on", ANTHROPIC_API_KEY: "ant-k", GOOGLE_API_KEY: "g-k" }, { provider: "prv_anthropic", model: "claude-sonnet-5-6" }],
       [{ BOTYARD_SEED: "on", GOOGLE_API_KEY: "g-k", XAI_API_KEY: "x-k" }, { provider: "prv_google", model: "gemini-3-pro" }],
       [{ BOTYARD_SEED: "on", XAI_API_KEY: "x-k" }, { provider: "prv_xai", model: "grok-5" }],
     ];
