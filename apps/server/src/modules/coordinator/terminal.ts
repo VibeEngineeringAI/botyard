@@ -1,7 +1,6 @@
-import { z } from "zod";
 import type { SpawnProcessOptions } from "@botyard/core";
 
-export const dimensions = z.object({ cols: z.int().min(2).max(500), rows: z.int().min(1).max(250) });
-export type TerminalOptions = SpawnProcessOptions & { terminal?: z.infer<typeof dimensions> };
+/** Loaded by every VM child process, so nothing here may import zod: the schema is in terminal-schema.ts. */
+export type TerminalOptions = SpawnProcessOptions & { terminal?: { cols: number; rows: number } };
 // Older runners ignore the optional dimensions. Use a distinct command so they fail closed.
 export const terminalCommand = "botyard-pty-v1";
