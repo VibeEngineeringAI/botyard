@@ -293,9 +293,16 @@ If a bot installed packages on an older Alpine image, its first Chromium boot re
 
 The read-only Chromium root has a logical size of 2 GiB and is packaged once per server image. Each bot writes to its own separate data disk.
 
-**Archived build inputs.** The pinned tar contains all 257 ARM64 APKs and both signed package indexes. Its SHA-256 is recorded in `alpine-build-inputs.ts`. CI looks for `alpine-chromium-apks.tar` in the repository release `alpine-chromium-inputs-2056be451850` and verifies its checksum. Building from the local archive works after Alpine's live mirror retires a pinned revision. Until the archive is provisioned, the builder can also fetch the locked packages from the live mirror.
+**Archived build inputs.** The pinned tar contains all 257 ARM64 APKs and both signed package indexes. Its SHA-256 is recorded in `alpine-build-inputs.ts`. Alpine's live mirror deletes a package once a newer revision replaces it, so the archive is kept in the repository release `alpine-chromium-inputs-2056be451850`. Docker builds download it (about 430 MB) and check the digest. They use the live mirror only when no release holds the current pins, as while the pins are being refreshed.
 
-Place the tar in a directory such as `.tmp/apk-context`. When the private release is available, a user with repository read access can download it with `gh release download alpine-chromium-inputs-2056be451850 --pattern alpine-chromium-apks.tar --dir .tmp/apk-context`. For native or Docker builds, use the corresponding command below.
+To build without that download, or natively, save the tar in a directory such as `.tmp/apk-context`:
+
+```sh
+mkdir -p .tmp/apk-context
+node apps/server/src/modules/coordinator/fetch-alpine-archive.ts .tmp/apk-context/alpine-chromium-apks.tar
+```
+
+For native or Docker builds, use the corresponding command below.
 
 ```sh
 BOTYARD_ALPINE_ARCHIVE="$PWD/.tmp/apk-context/alpine-chromium-apks.tar" \
