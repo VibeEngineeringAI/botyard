@@ -1,3 +1,8 @@
+import { WorkspacePanel } from "./WorkspacePanel.tsx";
+import { lazyPage } from "../../app/routeLoading.ts";
+import { LazyPart } from "./LazyPart.tsx";
+import { MobileWorkspaceTitle, type Activity } from "./ComputerWorkspace.tsx";
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useMutation, usePrefetchInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -6,12 +11,11 @@ import { mayMessage } from "@botyard/core/rules";
 import { api, errorMessage, ApiError } from "../../lib/api.ts";
 import { cn } from "../../lib/cn.ts";
 import { subscribeEvents } from "../../lib/events.ts";
-import { humanSpan, isRunning } from "../computers/model.ts";
+import { canOperate, humanSpan, isRunning } from "../computers/model.ts";
 import { BREAKPOINTS, useMediaQuery } from "../../lib/media.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useNow } from "../computers/time.ts";
 import {
-  BotAvatar,
   Button,
   Drawer,
   EmptyState,
@@ -56,6 +60,7 @@ import { useVoiceCall } from "../voice/useVoiceCall.ts";
 import { VoiceCallButton } from "../voice/VoiceCallButton.tsx";
 
 // The call panel (and what it pulls in) loads only when someone opens a call.
+const LivePreview = lazyPage(() => import("../browser/LivePreview.tsx"), "LivePreview");
 const VoiceCallPanel = lazy(() => import("../voice/VoiceCallPanel.tsx").then((m) => ({ default: m.VoiceCallPanel })));
 
 /** A function whose identity never changes but which always runs the latest `fn`, for props of memoized children. */
@@ -319,7 +324,7 @@ function Thread({
   });
   const screenSession = screenQuery.data ?? null;
   const isControllingScreen = Boolean(screenSession?.mode === "human-control" && screenSession.controller?.userId === me.id);
-  const screenViewMounted = Boolean(activeScreenBot && panelTab === "browser" && (wide || panelOpen));
+  const screenViewMounted = Boolean(activeScreenBot && (isGroup || (activeScreenComputer && canOperate(activeScreenComputer))) && panelTab === "browser" && (wide || panelOpen));
   // Subscribe to group screen.changed events to highlight whichever bot opened a browser,
   // but NEVER switch away while the viewer is controlling a browser or already viewing the Browser tab.
   useEffect(() => {
@@ -403,13 +408,20 @@ function Thread({
   // Built once per change of what it shows: the thread re-renders for every streamed chunk, and the panel
   // (with a live browser screen in it) has nothing to redraw then. The same element is a bail-out for React.
   const selectedScreenBotId = activeScreenBot?.id;
+  const activity: Activity | undefined = isControllingScreen ? "controlling"
+    : conversation.awaitingApproval ? "waiting"
+    : hasActiveScreen && screenSession?.mode === "bot-active" ? "browsing"
+    : chat.status === "streaming" && messages.at(-1)?.parts.at(-1)?.type === "text" ? "typing"
+    : answering ? "working" : undefined;
   const panel = useMemo(
     () =>
       directBot ? (
         <DirectPanel
           bot={directBot}
+          mobile={!shell}
           computer={directComputer}
           computerLoading={computersPending}
+          activity={activity}
           conversationId={conversation.id}
           activeTab={panelTab}
           onTabChange={setPanelTab}
@@ -438,7 +450,7 @@ function Thread({
           screenExpandRequestId={screenExpandRequestId}
         />
       ) : null,
-    [directBot, directComputer, computersPending, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId],
+    [directBot, directComputer, computersPending, activity, conversation, panelTab, canTakeControl, pendingConsent, clearConsent, autoExpandScreen, clearAutoExpand, screenExpandRequestId, isGroup, bots, botsLookup.known, computers.byBot, selectedScreenBotId, shell],
   );
 
   const lastLive = chat.messages[chat.messages.length - 1];
@@ -510,7 +522,7 @@ function Thread({
           title={voiceActive ? "End voice call" : voiceAvailable === false ? (voiceReason ?? "Voice calls aren't available") : "Talk by voice"}
           onClick={handleVoiceTrigger}
           className={cn(
-            "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target",
+            "hidden size-9 shrink-0 cursor-pointer items-center justify-center rounded-full border p-0 transition-colors touch-target shell:inline-flex",
             voiceActive
               ? "border-danger bg-danger text-white hover:opacity-90"
               : "border-transparent bg-transparent text-subtle hover:bg-sunken hover:text-ink",
@@ -603,6 +615,7 @@ function Thread({
     : kickoff.state === "failed" ? { kind: "request", error: kickoff.error }
     : failedReply ? { kind: "reply", ...failedReply }
     : undefined;
+  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0 && pending.length === 0;
 
   return (
     <>
@@ -613,6 +626,7 @@ function Thread({
           members={members}
           bot={directBot}
           computer={directComputer}
+          activity={activity}
           canOpenPanel={!!panel && !wide}
           onOpenPanel={openPanel}
           liveScreen={liveScreen}
@@ -648,19 +662,27 @@ function Thread({
               )
             }
           >
-            {!historyQuery.error && messages.length === 0 && (
+            {empty && directBot && !archivedBot ? (
+              <div className="flex flex-col items-center gap-2 px-6 py-8 text-center max-shell:py-[clamp(8px,calc(var(--app-height,100dvh)*0.32-8rem),11rem)]">
+                <BotBuddy name={directBot.name} color={directBot.color} glyph={directBot.glyph} size={96} mood="hello" className="max-shell:size-[clamp(56px,calc(var(--app-height,100dvh)*0.14),112px)]" />
+                <h2 className="m-0 max-w-full font-display text-xl font-semibold [overflow-wrap:anywhere]">
+                  Start a chat with {directBot.name}
+                </h2>
+                <p className="m-0 max-w-[44ch] text-sm text-subtle [overflow-wrap:anywhere]">
+                  {inSetup
+                    ? starting
+                      ? `${directBot.name} is getting ready. You can start typing now.`
+                      : `Tell ${directBot.name} what you’d like help with and how you want the answer to look.`
+                    : directBot.role || "Describe what you want to get done, or ask a question to get started."}
+                </p>
+              </div>
+            ) : empty && (
               <EmptyState
-                icon={directBot ? <BotAvatar color={directBot.color} glyph={directBot.glyph} size="lg" /> : <GroupAvatar size="lg" />}
-                title={archivedBot ? `${archivedBot.name} is archived` : directBot ? `Start a chat with ${directBot.name}` : closedGroup || groupArchived ? title : `Start ${title}`}
+                icon={archivedBot ? <BotBuddy name={archivedBot.name} color={archivedBot.color} glyph={archivedBot.glyph} size={40} /> : <GroupAvatar size="lg" />}
+                title={archivedBot ? `${archivedBot.name} is archived` : closedGroup || groupArchived ? title : `Start ${title}`}
               >
                 {archivedBot || closedGroup || groupArchived
                   ? "There are no messages in this chat."
-                  : directBot
-                  ? inSetup
-                    ? kickoffFailure
-                      ? `${directBot.name} is new. Tell it what you need below.`
-                      : `${directBot.name} is new. It will ask what you need in a moment; you can also just tell it.`
-                    : directBot.role || "Ask anything. It can use its computer, skills and other bots."
                   : isGroup
                   ? "Mention a bot with @ to have it answer first, or just write and the right bot picks it up."
                   : "There are no messages in this chat yet."}
@@ -702,6 +724,12 @@ function Thread({
                 {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
+            {/* Only the creation notice is here and the bot isn't about to speak: the person goes first. */}
+            {unstarted && directBot && !answering && !starting && !kickoffFailure && messages.length > 0 && (
+              <p className="m-0 text-center text-sm text-subtle [overflow-wrap:anywhere]">
+                Send a message to tell {directBot.name} what you need.
+              </p>
+            )}
             {archivedBot && messages.length > 0 && (
               <div role="separator" aria-label={archivedDivider(archivedBot, me.id, Date.now())} className="flex items-center gap-3 text-[12px] text-subtle">
                 <span className="h-px flex-1 bg-line" />
@@ -744,6 +772,16 @@ function Thread({
           </FocusHandoffContext.Provider>
         )}
         <div className="mx-auto w-full max-w-[840px] shell:px-6 shell:pb-6">
+          {hasActiveScreen && activeScreenBot && activeScreenComputer && canOperate(activeScreenComputer)
+            && canTakeControl && !isControllingScreen && !screenViewMounted && (
+              <LazyPart what="The live preview" fallback={null}>
+                <LivePreview
+                  conversationId={conversation.id}
+                  botId={activeScreenBot.id}
+                  onOpen={() => openBrowserScreen(activeScreenBot.id, true)}
+                />
+              </LazyPart>
+            )}
           {isControllingScreen && !screenViewMounted && (
             <div
               role="status"
@@ -799,6 +837,7 @@ function Thread({
                 </Suspense>
               )}
               <Composer
+                showStarters={empty && !!directBot && !starting && !inSetup && !voicePanelOpen && !voice.active}
                 conversationId={conversation.id}
                 targetName={title}
                 mentionable={mentionable}
@@ -820,9 +859,9 @@ function Thread({
         </div>
       </main>
       {panel && wide && (
-        <aside aria-label={isGroup ? "Members" : `${title} details`} className="w-80 shrink-0 overflow-y-auto border-l border-line bg-surface">
+        <WorkspacePanel label={isGroup ? "Members" : `${title} details`} tab={panelTab}>
           {panel}
-        </aside>
+        </WorkspacePanel>
       )}
       {panel && !wide && (
         <Drawer
@@ -831,8 +870,11 @@ function Thread({
             setPanelOpen(false);
             setAutoExpandScreen(false);
           }}
-          title={isGroup ? "Members" : `${title} details`}
-          wide={panelTab === "browser"}
+          title={isGroup ? "Members" : !directBot?.computer.enabled ? `${title} details` : shell ? `${title}’s workspace` : (
+            <MobileWorkspaceTitle bot={directBot} computer={directComputer} loading={computersPending} activity={activity} />
+          )}
+          className="max-shell:w-full max-shell:border-l-0 max-shell:pl-[env(safe-area-inset-left)]"
+          wide={panelTab !== "details"}
         >
           {panel}
         </Drawer>
@@ -992,7 +1034,7 @@ function PendingRow({
 function WorkingRow({ bot, label }: { bot?: Bot; label?: string }) {
   return (
     <div className="flex items-center gap-3">
-      {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <GroupAvatar />}
+      {bot ? <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={32} mood="working" /> : <GroupAvatar />}
       <Thinking label={label ?? `${bot?.name ?? "A bot"} is working`} />
     </div>
   );
@@ -1005,6 +1047,7 @@ const ThreadHeader = memo(function ThreadHeader({
   members,
   bot,
   computer,
+  activity,
   canOpenPanel,
   onOpenPanel,
   liveScreen,
@@ -1015,6 +1058,7 @@ const ThreadHeader = memo(function ThreadHeader({
   members: Bot[];
   bot?: Bot;
   computer?: Computer;
+  activity?: Activity;
   /** True when the details panel is not shown inline and opens as a drawer. */
   canOpenPanel: boolean;
   onOpenPanel: () => void;
@@ -1023,7 +1067,6 @@ const ThreadHeader = memo(function ThreadHeader({
   voiceControl?: ReactNode;
 }) {
   const isGroup = conversation.kind === "group";
-  const state = computer?.state ?? "stopped";
   const { user } = useViewer();
   const names = usePeopleNames(conversation);
   const directory = useDirectory(isGroup && namesMissing([conversation.ownerId, ...(conversation.memberIds ?? [])], user.id, names, true));
@@ -1034,16 +1077,16 @@ const ThreadHeader = memo(function ThreadHeader({
   const showMembers = Boolean(isGroup && canOpenPanel);
   const hasStatusStrip = Boolean(bot?.archived || liveScreen || showComputer || showMembers);
   return (
-    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-2 border-b border-line bg-surface pl-1 pr-1.5 shell:h-14 shell:flex-nowrap shell:gap-3 shell:px-6">
-      <div className="flex min-h-14 min-w-0 flex-1 items-center gap-2 py-1.5 shell:min-h-0 shell:gap-3 shell:py-0">
+    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-1 border-b border-line bg-surface pr-1 shell:h-14 shell:flex-nowrap shell:gap-3 shell:px-6">
+      <div className="flex min-h-14 min-w-0 flex-1 items-center gap-1.5 py-1.5 shell:min-h-0 shell:gap-3 shell:py-0">
         <BackLink />
         {bot ? (
           // A bot and this chat are one thing: its name opens its details.
           <Link to="/chats/bots/$botId" params={{ botId: bot.id }} tabIndex={-1} aria-hidden="true" className="shrink-0">
-            <BotAvatar color={bot.color} glyph={bot.glyph} />
+            <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={36} mood={activity === "controlling" ? "idle" : activity} />
           </Link>
         ) : isGroup ? (
-          <GroupAvatar />
+          <GroupAvatar className={showMembers ? "max-shell:hidden" : undefined} />
         ) : null}
         <div className="flex min-w-0 flex-1 flex-col">
           <h1 className="m-0 truncate font-display text-[17px] font-semibold leading-tight shell:text-[18px]">
@@ -1070,7 +1113,8 @@ const ThreadHeader = memo(function ThreadHeader({
         </div>
       </div>
       {hasStatusStrip && (
-        <div className="order-3 flex basis-full min-w-0 flex-wrap items-center gap-2 pb-2 pl-3 pr-2.5 shell:order-2 shell:basis-auto shell:flex-nowrap shell:p-0">
+        <div className={cn("flex min-w-0 items-center gap-2 shell:order-2 shell:basis-auto shell:flex-nowrap shell:p-0",
+          liveScreen ? "order-3 basis-full flex-wrap px-3 pb-1" : "order-2")}>
           {bot?.archived && (
             <Pill className="text-subtle max-shell:h-7 max-shell:px-2.5">
               <Icon.Archive size={13} strokeWidth={2} />
@@ -1081,7 +1125,7 @@ const ThreadHeader = memo(function ThreadHeader({
             <button
               type="button"
               onClick={liveScreen.onOpen}
-              className="inline-flex shrink-0 cursor-pointer rounded-full"
+              className="inline-flex shrink-0 cursor-pointer items-center rounded-full max-shell:min-h-11"
               aria-label={liveScreen.controlling ? "Open private browser control" : "Open live browser screen"}
             >
               <Pill tone={liveScreen.controlling ? "accent" : "ready"} dot className="max-shell:h-7 max-shell:px-2.5">
@@ -1094,21 +1138,27 @@ const ThreadHeader = memo(function ThreadHeader({
               <button
                 type="button"
                 onClick={onOpenPanel}
-                className="inline-flex min-w-0 max-w-full cursor-pointer rounded-full shell:max-w-[180px] wide:max-w-none"
-                aria-label={`Computer ${computer?.name ?? ""}: ${state}. Show details`}
+                className="inline-flex min-w-0 max-w-full cursor-pointer items-center rounded-full max-shell:min-h-11 shell:max-w-[180px] wide:max-w-none"
+                aria-haspopup="dialog"
+                aria-label={computer ? `Computer ${computer.name}: ${computer.state}. Show details` : "Show computer details"}
               >
-                <ComputerPill state={state} computer={computer} />
+                <ComputerPill computer={computer} compact={!liveScreen} />
               </button>
             ) : (
-              <ComputerPill state={state} computer={computer} className="shell:max-w-[180px] wide:max-w-none" />
+              <ComputerPill computer={computer} className="shell:max-w-[180px] wide:max-w-none" />
             ))}
-          {showMembers && <Button size="sm" onClick={onOpenPanel} className="shell:h-9 shell:px-3.5">Members</Button>}
+          {showMembers && (
+            <Button size="sm" aria-haspopup="dialog" onClick={onOpenPanel} className="max-shell:min-h-11 max-[380px]:size-11 max-[380px]:px-0 shell:h-9 shell:px-3.5">
+              <Icon.Group className="min-[380px]:hidden" />
+              <span className="max-[380px]:sr-only">Members</span>
+            </Button>
+          )}
         </div>
       )}
-      <div className="order-2 flex shrink-0 items-center gap-1 shell:order-3 shell:gap-3">
+      <div className="order-2 flex shrink-0 items-center shell:order-3 shell:gap-3">
         {voiceControl}
         {!isGroup && canOpenPanel && (
-          <IconButton label="Show details" className="max-shell:hidden" onClick={onOpenPanel}>
+          <IconButton label="Show details" className={showComputer ? "max-shell:hidden" : undefined} onClick={onOpenPanel}>
             <Icon.Panel size={18} />
           </IconButton>
         )}
@@ -1132,15 +1182,16 @@ const ThreadHeader = memo(function ThreadHeader({
   );
 });
 
-function ComputerPill({ state, computer, className }: { state: Computer["state"]; computer?: Computer; className?: string }) {
+function ComputerPill({ computer, compact, className }: { computer?: Computer; compact?: boolean; className?: string }) {
+  const style = cn("min-w-0 max-w-full max-shell:h-8 max-shell:px-2.5", compact && "max-[380px]:h-10 max-[380px]:min-w-11 max-[380px]:justify-center max-[380px]:px-1.5", className);
+  if (!computer) {
+    return <Pill className={style}><Icon.Computers size={16} /><span className={compact ? "max-[380px]:hidden" : undefined}>Computer</span></Pill>;
+  }
   return (
-    <StatusPill state={state} className={cn("min-w-0 max-w-full max-shell:h-7 max-shell:px-2.5", className)}>
-      {computer ? (
-        <>
-          <span className="min-w-0 truncate font-mono">{computer.name}</span>
-          <span className="shrink-0">· {statusWord(state)}</span>
-        </>
-      ) : undefined}
+    <StatusPill state={computer.state} className={style}>
+      {compact && <Icon.Computers size={15} className="shell:hidden" />}
+      <span className={cn("min-w-0 truncate font-mono", compact && "max-shell:hidden")}>{computer.name}</span>
+      <span className={cn("shrink-0", compact && "max-[380px]:hidden")}><span className={compact ? "max-shell:hidden" : undefined}>· </span>{statusWord(computer.state)}</span>
     </StatusPill>
   );
 }
@@ -1155,8 +1206,8 @@ function BotHeaderSubtitle({ bot }: { bot: Bot }) {
   if (!model) return <>{role}</>;
   return (
     <>
-      {role && <span className="max-shell:hidden">{role} · </span>}
-      <span className="font-mono">{model}</span>
+      {role}
+      <span className={cn("font-mono", role && "max-shell:hidden")}>{role && <span> · </span>}{model}</span>
     </>
   );
 }

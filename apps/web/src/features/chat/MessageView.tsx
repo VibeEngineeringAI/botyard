@@ -1,3 +1,4 @@
+import { BotBuddy } from "../../ui/BotBuddy.tsx";
 import { Link } from "@tanstack/react-router";
 import { Children, isValidElement, memo, useMemo, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { Streamdown, defaultComponents, type Components, type LinkSafetyConfig } from "streamdown";
@@ -310,7 +311,7 @@ function BotMessage({ message, bot, bots, conversationId, computerName, streamin
     const last = n === stretches.length - 1;
     return (
       <article key={n} aria-label={`${name} said`} className="group flex gap-3">
-        {bot ? <BotAvatar color={bot.color} glyph={bot.glyph} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
+        {bot ? <BotBuddy name={bot.name} color={bot.color} glyph={bot.glyph} size={32} mood={streaming && last ? "working" : "idle"} /> : <span className="size-8 shrink-0 rounded-control bg-sunken" aria-hidden="true" />}
         <div className="flex min-w-0 flex-1 flex-col gap-2.5">
           {n === 0 ? header : <strong className="font-semibold max-shell:truncate">{name}</strong>}
           {stretch.map((i) => {

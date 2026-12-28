@@ -91,3 +91,9 @@ export interface UsageSubjectMonth {
   /** Keyed by day of the month, `01` to `31`. Days with no calls are absent. */
   days: Record<string, UsageCounters>;
 }
+
+/** Published by the models module. */
+export interface UsageService {
+  /** What calls to this provider added up to so far in the current UTC month. */
+  providerThisMonth(providerId: string): Promise<UsageCounters>;
+}

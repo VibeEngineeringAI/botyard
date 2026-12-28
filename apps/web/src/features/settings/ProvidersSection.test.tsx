@@ -172,3 +172,99 @@ describe("testing a connection", () => {
     expect(screen.queryByRole("button", { name: /key/ })).toBeNull();
   });
 });
+
+describe("what is left to spend", () => {
+  const card = async (name: string) => within((await screen.findByText(name)).closest("li")!);
+
+  it("shows OpenRouter's limit and credit, and warns when they run low or out", async () => {
+    mockApi({
+      "GET /api/providers": () => ({ items: [provider("ok", "openrouter", "Plenty"), provider("low", "openrouter", "Nearly"), provider("out", "openrouter", "Spent"), provider("free", "openrouter", "Unlimited")] }),
+      "GET /api/providers/ok/balance": () => ({ limit: { limitUsd: 50, remainingUsd: 12.4, resets: "monthly" }, creditUsd: 31.2 }),
+      "GET /api/providers/low/balance": () => ({ limit: { limitUsd: 50, remainingUsd: 4.99, resets: null }, creditUsd: null }),
+      "GET /api/providers/out/balance": () => ({ limit: { limitUsd: 50, remainingUsd: -0.02, resets: "daily" }, creditUsd: 31.2 }),
+      "GET /api/providers/free/balance": () => ({ limit: null, creditUsd: 3 }),
+    });
+    renderWithProviders(<ProvidersSection />);
+    const ok = await card("Plenty");
+    expect(await ok.findByText("$12.40 left of $50.00, resets monthly")).toBeTruthy();
+    expect(ok.getByText("$31.20 left")).toBeTruthy();
+    expect(ok.queryByText(/Running low|Nothing left/)).toBeNull();
+    const low = await card("Nearly");
+    expect(await low.findByText("Running low")).toBeTruthy();
+    expect(low.getByText("$4.99 left of $50.00")).toBeTruthy();
+    expect(low.getByText("Not shown to this key")).toBeTruthy();
+    const out = await card("Spent");
+    expect(await out.findByText("Nothing left")).toBeTruthy();
+    expect(out.getByText("$0 left of $50.00, resets daily")).toBeTruthy();
+    const free = await card("Unlimited");
+    expect(await free.findByText("None on this key")).toBeTruthy();
+    expect(free.getByText("Running low")).toBeTruthy();
+  });
+
+  it("shows an estimate for a monthly budget, and asks nothing where there is no budget or key", async () => {
+    const budget = (id: string, name: string) => ({ ...provider(id, "openai", name), monthlyBudgetUsd: 40 });
+    const server = mockApi({
+      "GET /api/providers": () => ({ items: [budget("fine", "Fine"), budget("over", "Over"), provider("none", "anthropic", "No budget"), { ...provider("bare", "openrouter", "Bare"), hasApiKey: false }] }),
+      "GET /api/providers/fine/balance": () => ({ budget: { limitUsd: 40, spentUsd: 10, unpricedRequests: 0 } }),
+      "GET /api/providers/over/balance": () => ({ budget: { limitUsd: 40, spentUsd: 42.5, unpricedRequests: 1 } }),
+    });
+    renderWithProviders(<ProvidersSection />);
+    const fine = await card("Fine");
+    expect(await fine.findByText("≈ $30.00 left of $40.00")).toBeTruthy();
+    expect(fine.getByText("Counts only what Botyard's bots spent this month.")).toBeTruthy();
+    const over = await card("Over");
+    expect(await over.findByText("Over budget")).toBeTruthy();
+    expect(over.getByText("≈ $2.50 over $40.00")).toBeTruthy();
+    expect(over.getByText(/without 1 call that had no price/)).toBeTruthy();
+    expect(server.calls.map((c) => c.path).filter((path) => path.endsWith("/balance")).sort()).toEqual(["/api/providers/fine/balance", "/api/providers/over/balance"]);
+  });
+
+  it("says why a balance is missing", async () => {
+    mockApi({
+      "GET /api/providers": () => ({ items: [provider("bad", "openrouter", "Rejected"), provider("err", "openrouter", "Broken")] }),
+      "GET /api/providers/bad/balance": () => ({ problem: "OpenRouter rejected the API key." }),
+      "GET /api/providers/err/balance": () => apiError(404, "not_found", "Provider not found."),
+    });
+    renderWithProviders(<ProvidersSection />);
+    expect(await screen.findByText("OpenRouter rejected the API key.")).toBeTruthy();
+    expect(await screen.findByText(/Couldn't check it\. Provider not found\./)).toBeTruthy();
+  });
+
+  it("sets and clears a budget, refuses one that isn't an amount, and offers none for OpenRouter", async () => {
+    const claude = { ...provider("prv_claude", "anthropic", "Claude"), baseUrl: "https://api.anthropic.com/v1", monthlyBudgetUsd: 25 };
+    const server = mockApi({
+      "GET /api/providers": () => ({ items: [claude] }),
+      "GET /api/providers/prv_claude/balance": () => ({ budget: { limitUsd: 25, spentUsd: 1, unpricedRequests: 0 } }),
+      "PATCH /api/providers/prv_claude": () => claude,
+    });
+    renderWithProviders(<ProvidersSection />);
+    const open = async () => {
+      await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      return within(await screen.findByRole("dialog"));
+    };
+    const save = async (d: Awaited<ReturnType<typeof open>>) => {
+      await userEvent.click(d.getByRole("button", { name: "Save provider" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      return server.writes().at(-1)!.body as Record<string, unknown>;
+    };
+    const label = /Monthly budget/;
+
+    let d = await open();
+    expect((d.getByLabelText(label) as HTMLInputElement).value).toBe("25");
+    expect(await save(d)).not.toHaveProperty("monthlyBudgetUsd");
+
+    d = await open();
+    await userEvent.clear(d.getByLabelText(label));
+    await userEvent.type(d.getByLabelText(label), "lots");
+    await userEvent.click(d.getByRole("button", { name: "Save provider" }));
+    expect(d.getByText(/Enter an amount in US dollars/)).toBeTruthy();
+    await userEvent.clear(d.getByLabelText(label));
+    await userEvent.type(d.getByLabelText(label), "60.5");
+    expect((await save(d)).monthlyBudgetUsd).toBe(60.5);
+
+    d = await open();
+    await userEvent.click(d.getByRole("radio", { name: /OpenRouter/ }));
+    expect(d.queryByLabelText(label)).toBeNull();
+    expect((await save(d)).monthlyBudgetUsd).toBeNull();
+  });
+});

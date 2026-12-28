@@ -36,11 +36,33 @@ export const Provider = z.object({
   apiKeyEnc: z.string().optional(),
   /** Extra request headers (non-secret). */
   headers: z.record(z.string(), z.string()).default({}),
+  /**
+   * What the admin expects to spend here per UTC month, in US dollars, for vendors whose API does not tell a
+   * key's limit. Informational: `ProviderBalance.budget` compares it with recorded usage; it never stops a call.
+   */
+  monthlyBudgetUsd: z.number().positive().max(10_000_000).optional(),
   createdAt: z.number(),
   updatedAt: z.number(),
 });
 export type Provider = z.infer<typeof Provider>;
 export type PublicProvider = Omit<Provider, "apiKeyEnc"> & { hasApiKey: boolean };
+
+/** GET /api/providers/:id/balance: what is left to spend at a provider, in US dollars. Holds only what is known. */
+export interface ProviderBalance {
+  /** Reported by OpenRouter: the limit that would block this key first (its own, or a workspace or guardrail budget). Null: nothing limits it. */
+  limit?: { limitUsd: number; remainingUsd: number; resets: "daily" | "weekly" | "monthly" | null } | null;
+  /** Reported by OpenRouter: the account's unspent credit. Null when this key is not allowed to read it. */
+  creditUsd?: number | null;
+  /** The provider's `monthlyBudgetUsd` against the spend Botyard recorded this month. An estimate: other uses of the key are not in it. */
+  budget?: {
+    limitUsd: number;
+    spentUsd: number;
+    /** Calls on a model with no price: their cost is unknown and not in `spentUsd`. */
+    unpricedRequests: number;
+  };
+  /** Why something the provider should report is missing: a plain sentence. */
+  problem?: string;
+}
 
 export const ModelRef = z.object({
   /** Provider id. */
@@ -1173,4 +1195,6 @@ export type WorkspaceEvent =
   | { type: "checkpoint.created"; conversationId: string; checkpointId: string }
   /** Admin-only events: never delivered to members. */
   | { type: "routing.decision"; decisionId: string }
-  | { type: "models.changed" };
+  | { type: "models.changed" }
+  /** Which providers leave messages unanswered changed (see `ModelOutage`). */
+  | { type: "model-outage.changed" };

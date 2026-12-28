@@ -201,6 +201,7 @@ The small markers that record a disk's generation are written with fsync before 
 - **Webhooks from the internet** need the address reachable from the sender. Only `/hooks/` has to be public.
 - **Bot computers and the cluster network.** Computers can reach the public internet only. Private ranges, which include the pod and service networks, are refused. Allow specific hosts with `computers.netAllow`, for example a model server inside the cluster.
 - **Real client addresses.** `web.trustedProxies` lists the networks whose `X-Forwarded-For` nginx believes. The default covers the usual pod networks; narrow it to your ingress controller if other pods can reach the web Service.
+- **Computer file transfers.** The Docker and Helm web proxies stream requests and responses under `/api/computers/:id/workspace`. Keep request and response buffering disabled on any proxy in front of the web Service too. The API body limit applies to each upload chunk, so a 256 MiB file can use the default `web.maxBodySize.api`. If uploads stall, compare the same chunk through the web Service and through the public address to isolate delays at the ingress. Helm installs mount the chart's nginx ConfigMap over the image default. Upgrade the chart to apply proxy changes.
 
 ## What has been verified
 

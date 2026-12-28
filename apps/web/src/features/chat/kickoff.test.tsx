@@ -86,8 +86,8 @@ describe("a new bot whose first message can't start", () => {
     expect(alert.textContent).toContain("Hacker News Bot couldn't send its first message. It has no model it can use.");
     expect(alert.textContent).toContain("Add a model provider, or pick a model in its settings. You can also write to it below.");
     expect(screen.getByRole("link", { name: "Open model providers" }).getAttribute("href")).toBe("/models/providers");
-    expect(screen.queryByText(/It will ask what you need in a moment/)).toBeNull();
-    expect(screen.getByText("Hacker News Bot is new. Tell it what you need below.")).toBeTruthy();
+    expect(screen.queryByText(/is getting ready/)).toBeNull();
+    expect(screen.getByText(/^Tell Hacker News Bot what you’d like help with/)).toBeTruthy();
     expect(state.kickoffs).toBe(1);
   });
 
@@ -118,6 +118,14 @@ describe("a new bot whose first message can't start", () => {
     await refresh();
     expect(await screen.findByText("Hi! What should I keep an eye on?")).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("invites the person to write first when the server doesn't start the bot again", async () => {
+    const state = server(testAdmin, [() => ({ started: false })], [notice]);
+    renderThread(testAdmin);
+    expect(await screen.findByText("Send a message to tell Hacker News Bot what you need.", {}, { timeout: 3000 })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(state.kickoffs).toBe(1);
   });
 
   it("shows a spent budget as the server says it, with the bot's settings for an admin", async () => {

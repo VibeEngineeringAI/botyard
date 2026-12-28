@@ -2,6 +2,7 @@
 // Holds zero API store/database or OIDC/auth credentials — only the bearer token shared
 // with API servers and the local VM provider (per-turn guest stdio env vars are forwarded
 // transiently to the guest process in memory and never persisted or logged).
+import { dimensions } from "./terminal-schema.ts";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat, statfs } from "node:fs/promises";
@@ -188,6 +189,7 @@ const execBodySchema = z.object({
 });
 
 const stdioOpenBodySchema = z.object({
+  terminal: dimensions.optional(),
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
   cwd: z.string().min(1).optional(),
@@ -2005,6 +2007,7 @@ export function createRunnerApp(options: RunnerAppOptions): RunnerApp {
     let proc: GuestProcess;
     try {
       proc = await entry.guest.spawn(body.command, body.args, {
+        ...(body.terminal && { terminal: body.terminal }),
         ...(body.cwd !== undefined ? { cwd: body.cwd } : {}),
         ...(body.env !== undefined ? { env: body.env } : {}),
         signal: c.req.raw.signal,

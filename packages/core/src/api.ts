@@ -74,6 +74,7 @@
  *   DELETE /api/models/policies/:id                  -> { ok: true }                      (409 for the default, or while a bot uses it)
  *   POST   /api/models/policies/:id/default          -> ModelPolicy                       (makes it the workspace default)
  *   POST   /api/models/policies/:id/preview PolicyPreviewInput -> PolicyPreview
+ *   GET    /api/models/outage                        -> ModelOutage                       (providers whose failures are leaving messages unanswered; empty while bots can answer)
  *   POST   /api/models/quick-setup   QuickSetupInput -> QuickSetupResult                  (idempotent preset profiles + default policy setup)
  *   GET    /api/routing/decisions                    -> { items: RoutingDecision[], cursor? }   (newest first; ?botId, ?tier, ?profileId, ?task, ?conversationId,
  *                                                       ?userId (the person a call is counted for; `none` for nobody), ?provider, ?model, ?since and ?until in epoch ms)
@@ -94,6 +95,7 @@
  *                                                                                          (checks the address and the saved key without spending tokens. `code`: ok,
  *                                                                                          key_not_checked (an OpenAI-compatible server that answers without a key),
  *                                                                                          no_key, key_rejected, rate_limited, timeout, unreachable, bad_response, provider_error)
+ *   GET    /api/providers/:id/balance                -> ProviderBalance                   (reported by OpenRouter; for the others the monthly budget less recorded spend)
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
  *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
@@ -195,6 +197,12 @@
  *   GET    /api/computers/:id/backups                -> ComputerBackups   ({ configured, retentionDays?, items } newest first)
  *   POST   /api/computers/:id/backups/:backupId/restore -> Computer   (bot's creator or an admin; 409 `leased` unless stopped or failed)
  *   POST   /api/computers/:id/exec   { command: string, timeoutMs?: number } -> ExecResult   (takes a short lease)
+ *   POST   /api/computers/:id/workspace   { action, ... } -> JSON or binary download   [admin]
+ *          open(cols, rows) and upload(path, size) return { id }. Transfers are limited to 256 MiB per file.
+ *          status(id) returns { path, size, offset, state: "uploading" | "finishing" | "complete" } for resumable uploads.
+ *          read(id, cursor) returns { cursor, data (base64), truncated, ended }. download(path) returns file bytes.
+ *          input(id, data), resize(id, cols, rows), finish(id) and close(id) return { ok: true }.
+ *   POST   /api/computers/:id/workspace/:upload/:offset   binary chunk (1–524288 bytes) -> { offset: number } (next byte)   [admin]
  *   GET    /api/computers/events                     -> { items: ComputerEvent[] }   (newest first; ?limit, ?computerId)
  *   GET    /api/coordinator/policy                   -> CoordinatorPolicy
  *   PUT    /api/coordinator/policy   CoordinatorPolicy -> CoordinatorPolicy             [admin]
@@ -388,12 +396,15 @@ export interface StorageTestResult {
   objects: { ok: boolean; message: string; latencyMs: number };
 }
 
-export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true })
+export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true, monthlyBudgetUsd: true })
   .partial({ headers: true })
   .extend({ apiKey: z.string().min(1).optional() });
 export type ProviderInput = z.infer<typeof ProviderInput>;
-/** `apiKey: null` removes the stored key. */
-export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string().min(1).nullable().optional() });
+/** `apiKey: null` removes the stored key, `monthlyBudgetUsd: null` the budget. */
+export const ProviderPatch = ProviderInput.partial().extend({
+  apiKey: z.string().min(1).nullable().optional(),
+  monthlyBudgetUsd: Provider.shape.monthlyBudgetUsd.nullable(),
+});
 export type ProviderPatch = z.infer<typeof ProviderPatch>;
 
 /**

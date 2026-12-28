@@ -2,6 +2,7 @@
   "name": "@botyard/storage-local",
   "version": "0.0.1",
   "private": true,
+  "license": "Apache-2.0",
   "type": "module",
   "exports": { ".": "./src/index.ts", "./drivers": "./src/drivers.ts" },
   "scripts": { "test": "vitest run", "typecheck": "tsc --noEmit -p ." },

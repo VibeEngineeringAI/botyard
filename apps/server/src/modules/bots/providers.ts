@@ -6,6 +6,7 @@ import { HttpError, notFound, type AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
 import { readCapped, ResponseTooLarge } from "../../lib/fetch.ts";
 import { readJson, update } from "../../lib/http.ts";
+import { balanceReader } from "./provider-balance.ts";
 import { providersFor } from "./provider-store.ts";
 import { changeWorkspace, listBots, providerIds, readPatch } from "./workspace.ts";
 
@@ -28,8 +29,10 @@ function publicProvider({ apiKeyEnc, ...rest }: Provider): PublicProvider {
 }
 
 function configure(ctx: AppContext, current: Provider, patch: ProviderPatch) {
-  const { apiKey, ...fields } = patch;
-  const provider = { ...current, ...fields, updatedAt: ctx.now() };
+  const { apiKey, monthlyBudgetUsd, ...fields } = patch;
+  const provider: Provider = { ...current, ...fields, updatedAt: ctx.now() };
+  if (monthlyBudgetUsd === null) delete provider.monthlyBudgetUsd;
+  else if (monthlyBudgetUsd !== undefined) provider.monthlyBudgetUsd = monthlyBudgetUsd;
   // A base URL belongs to the kind it was entered for: changing the kind alone falls back to the new kind's own.
   if (fields.kind && fields.kind !== current.kind && fields.baseUrl === undefined) delete provider.baseUrl;
   const vendorUrl = defaultBaseUrl[provider.kind];
@@ -237,6 +240,7 @@ async function checkProvider(ctx: AppContext, provider: Provider): Promise<Provi
 
 export function registerProviders(app: Hono, ctx: AppContext) {
   const cache = new Map<string, { version: number; expires: number; items: Model[] }>();
+  const balances = balanceReader(ctx, openRouterUrl);
   async function get(id: string) {
     const doc = await ctx.docs.get<Provider>(keys.workspace, keys.provider(id));
     if (!doc) throw notFound("Provider");
@@ -277,9 +281,11 @@ export function registerProviders(app: Hono, ctx: AppContext) {
       return { ops: [{ type: "delete", sk: doc.sk, condition: { version: doc.version } }], result: true };
     });
     cache.delete(id);
+    balances.forget(id);
     ctx.events.publish({ type: "models.changed" });
     return c.json({ ok: true });
   });
+  app.get("/api/providers/:id/balance", async c => c.json(await balances.read(await get(c.req.param("id")))));
   app.post("/api/providers/:id/test", async c => {
     const doc = await get(c.req.param("id"));
     const start = performance.now();

@@ -46,6 +46,7 @@ import type {
   MarketplaceItemSummary,
   MarketplaceItemType,
   Message,
+  ProviderBalance,
   ProviderInput,
   ProviderPatch,
   PublicInstall,
@@ -69,6 +70,7 @@ import type {
 } from "@botyard/core";
 import type {
   ComplexityTier,
+  ModelOutage,
   ModelPolicy,
   ModelPolicyInput,
   ModelPolicyPatch,
@@ -349,6 +351,7 @@ export const api = {
     update: (id: string, input: ProviderPatch) => patch<PublicProvider>(`/api/providers/${enc(id)}`, input),
     remove: (id: string) => del(`/api/providers/${enc(id)}`),
     test: (id: string) => post<ProviderTestResult>(`/api/providers/${enc(id)}/test`),
+    balance: (id: string) => get<ProviderBalance>(`/api/providers/${enc(id)}/balance`),
     models: (id: string) => get<List<ProviderModel>>(`/api/providers/${enc(id)}/models`),
   },
 
@@ -490,6 +493,7 @@ export const api = {
 
   /** Admin only: the models the workspace may use and the policies that choose between them. */
   models: {
+    outage: () => get<ModelOutage>("/api/models/outage"),
     profiles: () => get<List<ModelProfile>>("/api/models/profiles"),
     createProfile: (input: ModelProfileInput) => post<ModelProfile>("/api/models/profiles", input),
     updateProfile: (id: string, input: ModelProfilePatch) => patch<ModelProfile>(`/api/models/profiles/${enc(id)}`, input),

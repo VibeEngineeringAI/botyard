@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bot, Computer, CoordinatorPolicy } from "@botyard/core";
 import { applyEventToCache } from "../../lib/events.ts";
 import { setFetch } from "../../lib/api.ts";
+import { qk } from "../../lib/queryKeys.ts";
 import { renderWithProviders, testMember } from "../../test/render.tsx";
 import { ComputersPage } from "./ComputersPage.tsx";
 import { apiError, fakeApi } from "./testApi.ts";
@@ -312,6 +313,8 @@ describe("ComputersPage", () => {
           expect(await screen.findByRole("region", { name: "Coordinator policy" })).toBeTruthy();
         } else {
           await vi.waitFor(() => expect(screen.getAllByText("Activity").length).toBeGreaterThan(0));
+          expect(screen.queryByRole("button", { name: "Terminal" })).toBeNull();
+          expect(screen.queryByRole("button", { name: "Files" })).toBeNull();
           expect(screen.queryByRole("region", { name: "Coordinator policy" })).toBeNull();
           expect(document.body.textContent).not.toMatch(/policy|lease|evict|coordinator|maxConcurrent/i);
         }
@@ -437,6 +440,46 @@ describe("ComputersPage", () => {
       await user.click(within(table).getByRole("button", { name: "View events" }));
       expect((screen.getByLabelText("Show events for") as HTMLSelectElement).value).toBe("cmp_wren");
       await vi.waitFor(() => expect(api.calls.some((c) => c.path === "/api/computers/events" && c.query.get("computerId") === "cmp_wren")).toBe(true));
+    });
+
+    it("opens mobile tools on demand and keeps the right computer when file access changes the idle filter", async () => {
+      const match = window.matchMedia.bind(window);
+      const media = vi.spyOn(window, "matchMedia").mockImplementation((q) => Object.defineProperty(match(q), "matches", { value: false }));
+      try {
+        const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+        const pike = { ...computers[0]!, provider: "unkernel" as const };
+        const api = serve({
+          "GET /api/computers": { items: [pike, computers[2]] },
+          "POST /api/computers/cmp_pike/exec": {
+            stdout: "botyard-files:/home/user\0" + "0\0" + "0\0\0\0",
+            stderr: "", exitCode: 0, timedOut: false,
+          },
+        });
+        const { client } = renderWithProviders(<ComputersPage />);
+        const list = within(await screen.findByRole("list", { name: "Computers" }));
+        const terminal = await list.findByRole("button", { name: "Terminal" });
+        expect(list.getAllByRole("button", { name: "Files" })).toHaveLength(1);
+        await user.click(terminal);
+        const panel = await screen.findByRole("dialog", { name: "Terminal on pike-01" });
+        expect(await within(panel).findByRole("button", { name: "Start shell" })).toBeTruthy();
+        expect(api.calls.filter((call) => call.method === "POST")).toEqual([]);
+        await user.click(within(panel).getByRole("button", { name: "Close" }));
+        await user.selectOptions(screen.getByLabelText("Show computers that are"), "idle");
+        await user.click(list.getByRole("button", { name: "Files" }));
+        const files = await screen.findByRole("dialog", { name: "Files on pike-01" });
+        await within(files).findByRole("button", { name: "Find in folder" });
+        const update = async (state: Computer["state"]) => {
+          await act(async () => { client.setQueryData(qk.computers.list, { items: [{ ...pike, state }] }); });
+        };
+        await update("busy");
+        await screen.findByText("Nothing matches this filter");
+        expect(within(files).getByRole("button", { name: "Find in folder" })).toBeTruthy();
+        await update("stopped");
+        expect(await within(files).findByText("This computer is no longer available.")).toBeTruthy();
+        expect(api.calls.filter((call) => call.method === "POST").map((call) => call.path)).toEqual(["/api/computers/cmp_pike/exec"]);
+      } finally {
+        media.mockRestore();
+      }
     });
 
     it("mounts only the card list on a phone, with Stop all idle still offered", async () => {

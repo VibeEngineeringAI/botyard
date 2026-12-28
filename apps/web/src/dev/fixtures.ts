@@ -11,6 +11,7 @@
  *   auth=signed-out  no session: the app shows sign-in
  *   auth=setup       a server with no users yet: the app shows first-run setup
  *   sso=1            the server also offers single sign-on ("Pocket ID")
+ *   outage=1         two model providers fail, so admins see the outage banner
  *   waiting=1        every chat has a message that was sent while a bot was answering and is not read yet
  *                    (add working=<botId> so a bot is answering)
  */
@@ -28,6 +29,8 @@ interface FixtureOptions {
   auth: "signed-in" | "signed-out" | "setup";
   sso: boolean;
   waiting?: boolean;
+  /** `outage=1`: two providers fail and messages go unanswered. */
+  outage?: boolean;
   empty?: boolean;
   /** `archive=b_atlas,b_wren`: those bots are archived, and two more archived bots (Quill, Moss) exist. */
   archive?: string[];
@@ -774,9 +777,10 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
     if (isMember()) return forbidden();
     if (opts.empty && ["/api/providers", "/api/models/profiles", "/api/models/policies"].includes(p)) return json({ items: [] });
     if (p === "/api/providers") {
-      const provider = (id: string, name: string, kind: string, baseUrl: string) => ({ id, name, kind, baseUrl, headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
-      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1"), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1"), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
+      const provider = (id: string, name: string, kind: string, baseUrl: string, monthlyBudgetUsd?: number) => ({ id, name, kind, baseUrl, ...(monthlyBudgetUsd ? { monthlyBudgetUsd } : {}), headers: {}, hasApiKey: true, createdAt: at(-20_000), updatedAt: at(-20_000) });
+      return json({ items: [provider("p_or", "OpenRouter", "openrouter", "https://openrouter.ai/api/v1"), provider("p_ant", "Anthropic", "anthropic", "https://api.anthropic.com/v1", 100), provider("p_oai", "OpenAI", "openai", "https://api.openai.com/v1", 40), provider("p_local", "Workshop server", "openai-compatible", "http://workshop.internal:11434/v1")] });
     }
+    if (p === "/api/models/outage") return json({ providers: opts.outage ? [{ providerId: "p_ant", name: "Anthropic", reason: "auth", since: at(-3 * 24 * 60) }, { providerId: "p_oai", name: "OpenAI", reason: "no_credit", since: at(-60) }] : [] });
     if (p === "/api/models/policies") return json({ items: [] });
     if (p === "/api/models/profiles") {
       // One priced by the admin, two at the provider's published price, one nobody publishes a price for.
@@ -788,6 +792,13 @@ export async function fixtureFetch(input: RequestInfo | URL, init?: RequestInit)
         profile("pf_local", "Qwen (workshop)", "p_local", "qwen3-coder:30b", "small"),
       ] });
     }
+  }
+  if ((m = p.match(/^\/api\/providers\/([^/]+)\/balance$/))) {
+    if (isMember()) return forbidden();
+    if (m[1] === "p_or") return json({ limit: { limitUsd: 50, remainingUsd: 12.4, resets: "monthly" }, creditUsd: 31.2 });
+    if (m[1] === "p_ant") return json({ budget: { limitUsd: 100, spentUsd: 38.15, unpricedRequests: 0 } });
+    if (m[1] === "p_oai") return json({ budget: { limitUsd: 40, spentUsd: 37.62, unpricedRequests: 3 } });
+    return json({});
   }
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ items: [] });
   // Usage and the calls behind it: admins only, like on the server.
@@ -945,6 +956,7 @@ export function maybeInstallFixtures(): void {
         sso: params.get("sso") === "1",
         empty: params.get("empty") === "1",
         waiting: params.get("waiting") === "1",
+        outage: params.get("outage") === "1",
         ...(params.get("archive") !== null ? { archive: params.get("archive")!.split(",").filter(Boolean) } : {}),
         ...(compMode === "booting" || compMode === "stopped" || compMode === "failed" || compMode === "none" ? { computer: compMode } : {}),
         ...(params.get("fail") !== null ? { fail: params.get("fail")!.split(",").filter(Boolean) } : {}),

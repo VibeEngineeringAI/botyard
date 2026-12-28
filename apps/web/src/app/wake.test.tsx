@@ -33,6 +33,7 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
   setFetch(async (input, init) => {
     const url = new URL(String(input), location.href);
     requests.push(url);
+    if (url.pathname.endsWith("/browser/stream")) return new Response(new ReadableStream());
     if (url.pathname !== "/api/events") return fixtureFetch(input, init);
     await handshake;
     return new Response(new ReadableStream({
@@ -59,11 +60,16 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
   try {
     await screen.findAllByRole("article", { name: "Atlas said" }, ROUTE_READY);
     await waitFor(() => expect(client.isFetching()).toBe(0));
+    // The preview closes its stream in the background and opens one on every wake,
+    // even when the event connection is healthy. Wait for the lazy preview first.
+    await waitFor(() => expect(requests.some((url) => url.pathname.endsWith("/browser/stream"))).toBe(true), ROUTE_READY);
     const listed = () => requests.filter((url) => url.pathname === "/api/conversations").length;
     const paths = (start: number) => requests.slice(start).map((url) => url.pathname + url.search).sort();
     // A reconnect refreshes what the first load asked for, except the newest checkpoint: the
-    // conversation is known by then and names none, so it isn't asked for again.
-    const refresh = paths(0).filter((path) => !path.includes("/checkpoints"));
+    // conversation names none. The one-time read receipt is also not a refresh.
+    const refresh = paths(0).filter((path) => !path.includes("/checkpoints") && !path.endsWith("/read"));
+    const preview = refresh.filter((path) => path.includes("/browser/stream"));
+    expect(preview).toHaveLength(1);
     const before = listed();
     act(() => {
       dispatchWorkspaceEvent({ type: "message.created", conversationId: "c_atlas", messageId: "m1" });
@@ -74,7 +80,7 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
     const baseline = requests.length;
     const now = Date.now();
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
-    visibility("hidden");
+    await act(async () => visibility("hidden"));
     clock.mockReturnValue(now + 40_000);
     await act(async () => stream.enqueue(new TextEncoder().encode("event: ping\ndata: {}\n\n")));
     clock.mockReturnValue(now + 60_000);
@@ -84,11 +90,11 @@ it.each([false, true])("counts chat thread requests on paired focus and wake sig
     // Visibility can arrive while the native reconnect is still waiting on headers.
     await act(async () => visibility("visible"));
     await act(async () => finishHandshake());
-    expect(paths(baseline)).toEqual(native ? refresh : []);
+    expect(paths(baseline)).toEqual(native ? refresh : preview);
 
     // Past the heartbeat deadline the web also reconnects and refreshes exactly once.
     const next = requests.length;
-    visibility("hidden");
+    await act(async () => visibility("hidden"));
     clock.mockReturnValue(now + 110_000);
     await act(async () => visibility("visible"));
     await act(async () => resume?.());

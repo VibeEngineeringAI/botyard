@@ -36,7 +36,7 @@ export interface RouterOptions {
 }
 
 /** Short, fixed error categories. They go into routing decisions; provider text never does. */
-export type ErrorCategory = "rate_limited" | "auth" | "timeout" | "unavailable" | "bad_request" | "empty" | "not_configured" | "aborted" | "error";
+export type ErrorCategory = "rate_limited" | "no_credit" | "auth" | "timeout" | "unavailable" | "bad_request" | "empty" | "not_configured" | "aborted" | "error";
 
 /** A user-facing failure to resolve or call a model. The message is a plain sentence (for admins: it may name the provider). */
 export class ModelUnavailableError extends Error {
@@ -48,15 +48,26 @@ export class ModelUnavailableError extends Error {
   }
 }
 
+/**
+ * An account without credit. The status alone does not tell on every provider: OpenAI answers 429, as for a
+ * short burst, and Anthropic 400, as for a malformed request. The body is only searched, never kept.
+ */
+function outOfCredit(status: number | undefined, body: unknown): boolean {
+  if (status === 402) return true;
+  if (typeof body !== "string") return false;
+  return (status === 429 && body.includes('"insufficient_quota"')) || (status === 400 && body.includes("credit balance is too low"));
+}
+
 export function errorCategory(error: unknown): ErrorCategory {
   const inner = (error as { lastError?: unknown })?.lastError ?? error;
   if (inner instanceof ModelUnavailableError) return inner.category;
-  const e = inner as { name?: string; statusCode?: unknown; cause?: unknown };
+  const e = inner as { name?: string; statusCode?: unknown; responseBody?: unknown; cause?: unknown };
   if (e?.name === "TimeoutError") return "timeout";
   if (e?.name === "AbortError") return (e.cause as { name?: string } | undefined)?.name === "TimeoutError" ? "timeout" : "aborted";
   const status = typeof e?.statusCode === "number" ? e.statusCode : undefined;
+  if (outOfCredit(status, e.responseBody)) return "no_credit";
   if (status === 429) return "rate_limited";
-  if (status === 401 || status === 402 || status === 403) return "auth";
+  if (status === 401 || status === 403) return "auth";
   if (status === 408 || status === 504) return "timeout";
   if (status !== undefined && status >= 400 && status < 500) return "bad_request";
   if (status !== undefined && status >= 500) return "unavailable";
@@ -70,6 +81,8 @@ export function memberErrorSentence(category: ErrorCategory | string | undefined
   switch (category) {
     case "rate_limited":
       return "The bot is busy right now. Try again in a moment.";
+    case "no_credit":
+      return "The bot's model is out of credit. Ask an admin to check it.";
     case "auth":
     case "not_configured":
       return "The bot's model is not set up correctly. Ask an admin to check it.";

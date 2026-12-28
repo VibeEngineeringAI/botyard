@@ -333,6 +333,19 @@ describe("titles", () => {
 });
 
 describe("model errors", () => {
+  it("tells an account without credit from a burst of calls and from a malformed request", async () => {
+    const { APICallError } = await import("ai");
+    const { errorCategory } = await import("./router.ts");
+    const answer = (statusCode: number, error: object) =>
+      errorCategory(new APICallError({ message: "x", url: "http://x/v1", requestBodyValues: {}, statusCode, responseBody: JSON.stringify({ error }) }));
+    expect(answer(429, { code: "insufficient_quota" })).toBe("no_credit");
+    expect(answer(429, { code: "rate_limit_exceeded" })).toBe("rate_limited");
+    expect(answer(400, { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API." })).toBe("no_credit");
+    expect(answer(400, { type: "invalid_request_error", message: "max_tokens is too large" })).toBe("bad_request");
+    expect(answer(402, {})).toBe("no_credit");
+    expect(answer(401, {})).toBe("auth");
+  });
+
   it("tells an unreachable provider apart from one that rejected the request", async () => {
     const { APICallError } = await import("ai");
     const { describeModelError } = await import("./router.ts");

@@ -332,6 +332,21 @@ describe("claimAutomaticReload", () => {
 });
 
 describe("lazyPage", () => {
+  it("resumes a suspended workspace tool without dropping its promise", async () => {
+    const log = vi.spyOn(console, "error");
+    const importer = vi.fn(async () => ({ Tool: () => <p>Workspace ready</p> }));
+    const Tool = lazyPage(importer, "Tool");
+    try {
+      const view = await act(async () => render(<Suspense fallback="Loading"><Tool /></Suspense>));
+      expect(screen.getByText("Workspace ready")).toBeTruthy();
+      view.rerender(<Suspense fallback="Loading"><Tool /></Suspense>);
+      expect(importer).toHaveBeenCalledTimes(1);
+      expect(log.mock.calls.flat().some((value) => String(value).includes("called use() to suspend"))).toBe(false);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("wraps only fetch failures and keeps preload retrying", async () => {
     let fail = true;
     const Page = lazyPage(async () => {

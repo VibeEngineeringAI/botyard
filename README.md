@@ -84,3 +84,7 @@ Set `BOTYARD_SEED=on` before first start to create four sample bots (Atlas, Juno
 - [Running Botyard (`docs/RUNNING.md`)](docs/RUNNING.md) — configuration, accounts & OIDC SSO, computers, cloud storage, backups, and testing.
 - [Kubernetes & Production Deploy (`deploy/README.md`)](deploy/README.md) — Helm chart, separate API/web/runner deployments, Landlock/Shirudo worker isolation, and S3 migration.
 - [Web Client (`apps/web/README.md`)](apps/web/README.md) — frontend architecture and development notes.
+
+## License
+
+Botyard is licensed under the [Apache License 2.0](LICENSE). Files that carry their own license header, such as the worker sandbox sources in [`deploy/shirudo`](deploy/shirudo), are under the license named there.

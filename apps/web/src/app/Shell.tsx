@@ -8,6 +8,7 @@ import { topModal } from "../lib/modals.ts";
 import { capacitorApp, onAppWake, trackVisualViewport, useHardwareBack } from "../lib/native.ts";
 import { Icon, SkipLink, StatusDot, useToast } from "../ui/index.ts";
 import { useViewer } from "../lib/viewer.tsx";
+import { OutageBanner } from "../features/models/OutageBanner.tsx";
 import { PersonAvatar } from "../features/account/PersonAvatar.tsx";
 import type { CommandPalette as CommandPaletteComponent } from "./CommandPalette.tsx";
 import { accountSection, adminSection, railSectionFor, sections, tabSectionFor, visibleNav } from "./nav.ts";
@@ -70,6 +71,7 @@ export function Shell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [paletteOpen]);
 
+  const { isAdmin } = useViewer();
   const inbox = useConversations();
   const approvals = usePendingApprovals();
   const inboxRows = inbox.data?.firstPage.filter((row) => row.unread > 0 || row.awaitingApproval) ?? [];
@@ -100,6 +102,7 @@ export function Shell() {
       />
       <div className="flex min-w-0 flex-1 flex-col">
         <ConnectionBanner />
+        {isAdmin && <OutageBanner />}
         <div id="main" tabIndex={-1} className="flex min-h-0 flex-1">
           <Outlet />
         </div>

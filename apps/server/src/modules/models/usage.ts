@@ -645,5 +645,12 @@ export function usageStore(ctx: AppContext, retentionDays: number, options: { fl
     };
   }
 
-  return { attributed, priced, marked, booked, count, check, checkRecent, start, report, subject, flushAll };
+  async function providerThisMonth(providerId: string): Promise<UsageCounters> {
+    const month = new Date(ctx.now()).toISOString().slice(0, 7);
+    // Ungrouped and not split by time, so there is one row, or none before the first call.
+    const { rows } = await report({ from: `${month}-01`, bucket: "all", provider: providerId });
+    return rows[0] ?? counters({});
+  }
+
+  return { attributed, priced, marked, booked, count, check, checkRecent, start, report, subject, providerThisMonth, flushAll };
 }

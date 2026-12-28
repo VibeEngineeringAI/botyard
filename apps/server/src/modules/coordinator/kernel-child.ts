@@ -1,6 +1,7 @@
 // One inline kernel per child. Its main thread services host block I/O for every guest CPU.
-import { createKernel, fetchDistro, PtyError, type KernelHandle, type Subprocess } from "unkernel/node";
-import type { ComputerSpec, ExecOptions, ExecResult, SpawnProcessOptions } from "@botyard/core";
+import { terminalCommand, type TerminalOptions } from "./terminal.ts";
+import { createKernel, fetchDistro, PtyError, type KernelHandle, type Subprocess, type Pty } from "unkernel/node";
+import type { ComputerSpec, ExecOptions, ExecResult } from "@botyard/core";
 import { upgradeAlpineDisk } from "./chromium-upgrade.ts";
 import { copyImageSync, DiskError, killTools, prepareDisk } from "./disk.ts";
 import { createNetPolicy, filteredBackend, type NetPolicySpec } from "./netfilter.ts";
@@ -21,7 +22,7 @@ import {
 import { trackerHostResolverRules } from "./tracker-hosts.ts";
 
 export type ExecWireOptions = Omit<ExecOptions, "signal">;
-export type SpawnWireOptions = Omit<SpawnProcessOptions, "signal">;
+export type SpawnWireOptions = Omit<TerminalOptions, "signal">;
 
 export interface RestoreWireOptions {
   path?: string;
@@ -60,6 +61,8 @@ export interface Reply {
   value?: unknown;
   error?: string;
   spawnReason?: SpawnError["reason"];
+  importReason?: ImportError["reason"];
+  exportReason?: ExportError["reason"];
   debugError?: string;
   phase?: "upgrading";
 }
@@ -702,7 +705,7 @@ async function writeCdp(data: Uint8Array): Promise<void> {
 
 interface StdioSessionState {
   streamId: number;
-  child: Subprocess;
+  child: Subprocess | Pty;
   writer: WritableStreamDefaultWriter<Uint8Array | string>;
   writeChain: Promise<void>;
   queuedWriteBytes: number;
@@ -770,15 +773,17 @@ async function openStdio(
   pendingStdioOpens++;
   openingStdioIds.add(streamId);
   cancelledStdioIds.delete(streamId);
-  let child: Subprocess;
+  let child: Subprocess | Pty;
   try {
     try {
-      child = await vm.spawn(command, args, {
-        pty: false,
-        cwd: options?.cwd,
-        env: options?.env,
-        signal: cancelSignal,
-      });
+      child = options?.terminal && command === terminalCommand
+        ? await vm.spawn("sh", ["-il"], { ...options.terminal, pty: true, env: { TERM: "xterm-256color" }, signal: cancelSignal })
+        : await vm.spawn(command, args, {
+            pty: false,
+            cwd: options?.cwd,
+            env: options?.env,
+            signal: cancelSignal,
+          });
     } catch (error) {
       if (cancelSignal?.aborted) throw abortError(cancelSignal);
       const guestCode = error instanceof PtyError ? error.guestCode : undefined;
@@ -800,7 +805,7 @@ async function openStdio(
       throw cancelSignal?.aborted ? abortError(cancelSignal) : new Error("The operation was aborted.");
     }
 
-    const writer = child.stdin.getWriter();
+    const writer = "output" in child ? terminalWriter(child) : child.stdin.getWriter();
     const state: StdioSessionState = {
       streamId,
       child,
@@ -877,8 +882,8 @@ async function openStdio(
       }
     };
 
-    const stdoutDone = pumpStream(child.stdout, "stdio.data");
-    const stderrDone = pumpStream(child.stderr, "stdio.stderr", STDIO_MAX_STDERR_BYTES);
+    const stdoutDone = pumpStream("output" in child ? child.output : child.stdout, "stdio.data");
+    const stderrDone = "output" in child ? Promise.resolve() : pumpStream(child.stderr, "stdio.stderr", STDIO_MAX_STDERR_BYTES);
 
     void child.ended.then(async (end) => {
       // Wait for stdout/stderr pumps to drain final bytes before marking closed & emitting stdio.closed.
@@ -906,6 +911,22 @@ async function openStdio(
     openingStdioIds.delete(streamId);
     cancelledStdioIds.delete(streamId);
   }
+}
+
+// A single guest-process write is one message across both local IPC and runner HTTP.
+function terminalWriter(pty: Pty) {
+  return new WritableStream<Uint8Array | string>({
+    write(frame) {
+      if (typeof frame !== "string") {
+        if (frame[0] === 0) return pty.write(frame.subarray(1));
+        if (frame[0] === 1 && frame.length === 5) {
+          const view = new DataView(frame.buffer, frame.byteOffset);
+          return pty.resize(view.getUint16(1), view.getUint16(3));
+        }
+      }
+      throw new Error("Invalid terminal input.");
+    },
+  }).getWriter();
 }
 
 async function writeStdio(streamId: number, data: Uint8Array): Promise<void> {
@@ -1505,6 +1526,8 @@ process.on("message", async (message: (Request & { id: number }) | ControlMessag
     const errorReply: Reply = {
       id: message.id,
       error: safe,
+      ...(error instanceof ImportError ? { importReason: error.reason } : {}),
+      ...(error instanceof ExportError ? { exportReason: error.reason } : {}),
       ...(error instanceof SpawnError ? { spawnReason: error.reason } : {}),
       debugError,
     };
