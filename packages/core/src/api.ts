@@ -90,6 +90,7 @@
  *   PATCH  /api/providers/:id        ProviderPatch   -> PublicProvider
  *   DELETE /api/providers/:id                        -> { ok: true }
  *   POST   /api/providers/:id/test                   -> { ok: boolean, message: string, latencyMs?: number }
+ *   GET    /api/providers/:id/balance                -> ProviderBalance                   (reported by OpenRouter; for the others the monthly budget less recorded spend)
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
  *    `modelPolicyId` or `pinnedTier` answers 403 `forbidden_field`; a bot they create uses the default policy.)
@@ -359,12 +360,15 @@ export interface StorageTestResult {
   objects: { ok: boolean; message: string; latencyMs: number };
 }
 
-export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true })
+export const ProviderInput = Provider.pick({ name: true, kind: true, baseUrl: true, headers: true, monthlyBudgetUsd: true })
   .partial({ headers: true })
   .extend({ apiKey: z.string().min(1).optional() });
 export type ProviderInput = z.infer<typeof ProviderInput>;
-/** `apiKey: null` removes the stored key. */
-export const ProviderPatch = ProviderInput.partial().extend({ apiKey: z.string().min(1).nullable().optional() });
+/** `apiKey: null` removes the stored key, `monthlyBudgetUsd: null` the budget. */
+export const ProviderPatch = ProviderInput.partial().extend({
+  apiKey: z.string().min(1).nullable().optional(),
+  monthlyBudgetUsd: Provider.shape.monthlyBudgetUsd.nullable(),
+});
 export type ProviderPatch = z.infer<typeof ProviderPatch>;
 
 /**

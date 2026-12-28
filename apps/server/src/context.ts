@@ -19,6 +19,7 @@ import type {
   StoragePlugin,
   TextModel,
   TextTurns,
+  UsageService,
   Viewer,
   WebhookApprovals,
 } from "@botyard/core";
@@ -63,6 +64,7 @@ export interface Services {
   notifications?: NotificationService;
   models?: ModelDirectory;
   modelOutage?: ModelOutageService;
+  usage?: UsageService;
   text?: TextModel;
   compactor?: Compactor;
   /** Who may see a conversation (published by the chat module; used to filter live events). */

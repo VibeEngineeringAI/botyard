@@ -36,13 +36,20 @@ export interface ProviderDraft {
   /** What happens to the stored key on save. New providers use "replace" with an optional key. */
   keyAction: "keep" | "replace" | "remove";
   apiKey: string;
+  /** US dollars as typed; empty for none. */
+  monthlyBudget: string;
 }
+
+/** OpenRouter reports what is left itself, and the demo costs nothing. */
+export const takesBudget = (kind: ProviderKind) => kind !== "openrouter" && kind !== "mock";
+
+const budgetOf = (d: ProviderDraft) => (takesBudget(d.kind) && d.monthlyBudget.trim() ? Number(d.monthlyBudget) : undefined);
 
 let seq = 0;
 export const headerKey = () => `h${++seq}`;
 
 export function emptyProviderDraft(): ProviderDraft {
-  return { name: "", kind: "openrouter", baseUrl: "", headers: [], keyAction: "replace", apiKey: "" };
+  return { name: "", kind: "openrouter", baseUrl: "", headers: [], keyAction: "replace", apiKey: "", monthlyBudget: "" };
 }
 
 export function providerToDraft(p: PublicProvider): ProviderDraft {
@@ -54,6 +61,7 @@ export function providerToDraft(p: PublicProvider): ProviderDraft {
     headers: Object.entries(p.headers).map(([name, value]) => ({ key: headerKey(), name, value })),
     keyAction: "keep",
     apiKey: "",
+    monthlyBudget: p.monthlyBudgetUsd === undefined ? "" : String(p.monthlyBudgetUsd),
   };
 }
 
@@ -72,12 +80,14 @@ function baseUrlFor(d: ProviderDraft): string | undefined {
 export function toProviderInput(d: ProviderDraft): ProviderInput {
   const baseUrl = baseUrlFor(d);
   const apiKey = d.apiKey.trim();
+  const monthlyBudgetUsd = budgetOf(d);
   return {
     name: d.name.trim(),
     kind: d.kind,
     ...(baseUrl && { baseUrl }),
     headers: headersObject(d.headers),
     ...(apiKey && { apiKey }),
+    ...(monthlyBudgetUsd !== undefined && { monthlyBudgetUsd }),
   };
 }
 
@@ -89,10 +99,12 @@ export function toProviderPatch(p: PublicProvider, d: ProviderDraft): ProviderPa
   if (baseUrl) patch.baseUrl = baseUrl;
   if (d.keyAction === "remove") patch.apiKey = null;
   else if (d.keyAction === "replace" && d.apiKey.trim()) patch.apiKey = d.apiKey.trim();
+  const budget = budgetOf(d);
+  if (budget !== p.monthlyBudgetUsd) patch.monthlyBudgetUsd = budget ?? null;
   return patch;
 }
 
-export type ProviderErrors = Partial<Record<"name" | "baseUrl" | "headers", string>>;
+export type ProviderErrors = Partial<Record<"name" | "baseUrl" | "headers" | "monthlyBudget", string>>;
 
 const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
@@ -109,6 +121,8 @@ export function validateProvider(d: ProviderDraft): ProviderErrors {
     if (!parsed || !["http:", "https:"].includes(parsed.protocol)) errors.baseUrl = "Use an http:// or https:// address.";
     else if (parsed.username || parsed.password) errors.baseUrl = "Don't put credentials in the URL; use the API key field.";
   }
+  const budget = budgetOf(d);
+  if (budget !== undefined && !(budget > 0 && budget <= 10_000_000)) errors.monthlyBudget = "Enter an amount in US dollars, like 50 or 12.50, or leave it empty.";
   const seen = new Set<string>();
   for (const h of d.headers) {
     const n = h.name.trim();

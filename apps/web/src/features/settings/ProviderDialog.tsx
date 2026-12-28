@@ -15,6 +15,7 @@ import {
   DEFAULT_URL,
   presetSummary,
   providerToDraft,
+  takesBudget,
   toProviderInput,
   toProviderPatch,
   validateProvider,
@@ -209,6 +210,28 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
                   label="Set up recommended models automatically"
                   description={`${recommended}. The default policy's Fast, Everyday and Heavy tiers switch to them.`}
                 />
+              )}
+              {takesBudget(draft.kind) && (
+                <Field
+                  label="Monthly budget in US dollars (optional)"
+                  hint="Shows how much is left on the Providers page, counting only what Botyard's bots spent. It doesn't stop them."
+                  error={shown.monthlyBudget}
+                  className="max-w-[320px]"
+                >
+                  {({ id, describedBy, invalid }) => (
+                    <Input
+                      id={id}
+                      aria-describedby={describedBy}
+                      aria-invalid={invalid || undefined}
+                      inputMode="decimal"
+                      autoComplete="off"
+                      className="font-mono text-[13px]"
+                      placeholder="No budget"
+                      value={draft.monthlyBudget}
+                      onChange={(e) => set({ monthlyBudget: e.target.value })}
+                    />
+                  )}
+                </Field>
               )}
               <HeadersEditor draft={draft} setDraft={setDraft} error={shown.headers} />
             </>
