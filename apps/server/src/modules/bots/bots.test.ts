@@ -115,9 +115,9 @@ describe("providers", () => {
     const path = "providers/" + p.id;
     const fetcher = vi.fn();
     vi.stubGlobal("fetch", fetcher);
-    for (const status of [401, 302]) {
+    for (const [status, code] of [[401, "key_rejected"], [302, "provider_error"]] as const) {
       fetcher.mockResolvedValueOnce(new Response(secret, { status, statusText: secret, headers: { location: "https://another.test" } }));
-      expect(await call("POST", path + "/test")).toMatchObject({ ok: false, message: expect.stringContaining(String(status)), latencyMs: expect.any(Number) });
+      expect(await call("POST", path + "/test")).toMatchObject({ ok: false, code, latencyMs: expect.any(Number) });
     }
     fetcher.mockRejectedValueOnce(new Error(secret));
     await call("GET", path + "/models", undefined, 502);
@@ -139,7 +139,9 @@ describe("providers", () => {
       throw new Error(secret);
     }));
     const provider = await call("POST", "providers", { kind: "openrouter", name: "Router", apiKey: secret }, 201);
-    expect(await call("POST", "providers/" + provider.id + "/test")).toMatchObject({ ok: false, message: "The provider timed out." });
+    expect(await call("POST", "providers/" + provider.id + "/test")).toMatchObject({
+      ok: false, code: "timeout", message: "The provider didn't answer within 10 seconds. Check the base URL, or try again.",
+    });
     expect(timeout).toHaveBeenCalledWith(10_000);
   });
 

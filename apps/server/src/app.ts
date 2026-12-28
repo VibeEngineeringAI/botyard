@@ -20,11 +20,13 @@ import { SERVICE_VIEWER, setSessionId, setViewer, TEST_VIEWER_HEADER } from "./l
 import { clearCookie, cookieValue, sessionCookie } from "./lib/cookies.ts";
 import { errorResponse } from "./lib/http.ts";
 import { createLogger, updateLogContext } from "./lib/logger.ts";
-import { corsMiddleware, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
+import { corsMiddleware, forbiddenOrigin, isUnsafeMethod, knownOriginOrNone, loadAuthSettings, sameOriginRequest, secretEquals, securityHeaders } from "./lib/security.ts";
 import { loadOrCreateSecretKey } from "./lib/secret-file.ts";
 import { createSecretsFromEnv, parseSecretKeyring, type SecretKeyring } from "./lib/secrets.ts";
-import { compressJsonResponses, createStaticWebMiddleware, resolveStaticWebDir } from "./lib/static-web.ts";
+import { checkStaticWebDir, compressJsonResponses, createStaticWebMiddleware, describeStaticWebDirProblem } from "./lib/static-web.ts";
+import { createWebHelpMiddleware, webHelpLogLine } from "./lib/web-help.ts";
 import { createTelemetry, instrumentDocumentStore, instrumentObjectStore, observabilityMiddleware } from "./lib/telemetry.ts";
+import { checkEnv } from "./setup/check-env.ts";
 import { openStorage } from "./storage.ts";
 
 import settings from "./modules/settings/index.ts";
@@ -233,6 +235,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     ],
   });
 
+  // Said, not enforced: an upgrade must not stop a server over a setting that was already being ignored.
+  for (const problem of checkEnv(config.env)) log.warn("settings", problem.message, { setting: problem.name });
   checkSecretKey(config, log);
   const telemetry = createTelemetry({ env: config.env, log });
   const secretEnv = { ...config.env, ...(config.secretKey ? { BOTYARD_SECRET_KEY: config.secretKey } : {}) };
@@ -323,10 +327,15 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
     },
   });
   app.use("/api/*", (c, next) => (c.req.method === "POST" && c.req.path === LIBRARY_UPLOAD_PATH ? next() : apiBodyLimit(c, next)));
-  const staticWebDir = resolveStaticWebDir(config.env.BOTYARD_WEB_DIR, log);
-  if (staticWebDir) {
-    app.use("*", createStaticWebMiddleware(staticWebDir));
-    log("server", `Serving web client from ${staticWebDir}`);
+  const staticWeb = checkStaticWebDir(config.env.BOTYARD_WEB_DIR);
+  if (staticWeb.dir) {
+    app.use("*", createStaticWebMiddleware(staticWeb.dir));
+    log("server", `Serving web client from ${staticWeb.dir}`);
+  } else {
+    // Without this, a browser opening the server sees only the auth guard's 401.
+    app.use("*", createWebHelpMiddleware(staticWeb.problem));
+    if (staticWeb.problem) log("server", `${describeStaticWebDirProblem(staticWeb.problem)} Static web serving is disabled.`);
+    log("server", webHelpLogLine(config.publicUrl));
   }
   app.use("*", async (c, next) => {
     if (c.req.method === "OPTIONS") return next();
@@ -342,7 +351,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<Botyard
 
     if (isPublicRoute(path)) {
       if (path.startsWith("/api/") && unsafe && !knownOriginOrNone(c, auth)) {
-        throw new HttpError(403, "forbidden_origin", "Requests from this website are not accepted.");
+        const refused = forbiddenOrigin(c, config.publicUrl);
+        throw new HttpError(403, "forbidden_origin", refused.message, refused.details);
       }
       return next();
     }

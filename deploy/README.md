@@ -82,6 +82,10 @@ What the single-pod design costs:
 
 ## Install
 
+`pnpm botyard setup --target kubernetes` asks a few questions and writes `botyard-values.yaml` (no secrets, safe to commit) and `botyard-secret.yaml` (the encryption key, sign-in secret and model key), then prints the commands below filled in. It uses `auth.existingSecret`, so the result also works with Argo CD and Flux. You still build the images first (step 1). After installing, check it from inside the pod with `kubectl -n botyard exec deploy/botyard-server -- node src/cli.ts doctor`.
+
+By hand:
+
 1. **Build and push the images** to a registry your cluster can pull from:
 
    ```sh

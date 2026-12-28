@@ -4,7 +4,7 @@
  * Conventions
  * - JSON in, JSON out. Timestamps are epoch milliseconds.
  * - Lists return `{ items: T[], cursor?: string }`; pass `?cursor=` for the next page.
- * - Errors return a non-2xx status and `{ error: { code: string, message: string } }`.
+ * - Errors return a non-2xx status and `{ error: { code: string, message: string, details?: object } }`.
  * - Every /api route needs a signed-in user: a session cookie (browsers) or `Authorization: Bearer <session token>`
  *   (desktop and mobile apps). The server's BOTYARD_API_TOKEN, when set, is also accepted as a bearer and acts as an admin
  *   (for scripts). Public exceptions: /api/health, /api/auth/config, /api/auth/login, /api/auth/setup,
@@ -23,6 +23,8 @@
  *   GET    /api/health/ready                         -> Health
  *   GET    /api/features                             -> WorkspaceFeatures
  *   GET    /api/settings                             -> SettingsView                      [admin]
+ *   GET    /api/settings/setup                       -> SetupReport                       [admin] (runs the checks of `botyard doctor`: it reaches
+ *                                                       the stores, the public address and the identity provider)
  *   POST   /api/settings/storage/test                -> StorageTestResult                 [admin]
  *   GET    /api/settings/secrets/status              -> SecretInventory                   [admin]
  *   POST   /api/settings/secrets/rotate              -> SecretRotationReport              [admin]
@@ -32,7 +34,7 @@
  *                                                       and `signed-out` (the session ended: sign in again, do not reconnect)
  *
  * [auth]  (types in management.ts)
- *   GET    /api/auth/config                          -> AuthConfig                        (public)
+ *   GET    /api/auth/config                          -> AuthConfig                        (public; ?origin=<the page's origin> fills in origins.pageAccepted)
  *   POST   /api/auth/setup           SetupInput      -> LoginResult                       (public; only while no user exists)
  *   POST   /api/auth/login           LoginInput      -> LoginResult                       (public; throttled)
  *   POST   /api/auth/logout                          -> { ok: true }
@@ -89,7 +91,10 @@
  *   POST   /api/providers            ProviderInput   -> PublicProvider
  *   PATCH  /api/providers/:id        ProviderPatch   -> PublicProvider
  *   DELETE /api/providers/:id                        -> { ok: true }
- *   POST   /api/providers/:id/test                   -> { ok: boolean, message: string, latencyMs?: number }
+ *   POST   /api/providers/:id/test                   -> { ok: boolean, code: string, message: string, latencyMs?: number }
+ *                                                                                          (checks the address and the saved key without spending tokens. `code`: ok,
+ *                                                                                          key_not_checked (an OpenAI-compatible server that answers without a key),
+ *                                                                                          no_key, key_rejected, rate_limited, timeout, unreachable, bad_response, provider_error)
  *   GET    /api/providers/:id/balance                -> ProviderBalance                   (reported by OpenRouter; for the others the monthly budget less recorded spend)
  *   GET    /api/providers/:id/models                 -> { items: { id: string, name?: string, contextLength?: number }[] }
  *   (Bots: admins get `Bot`; members get `MemberBot`. A member's POST or PATCH that carries `routing`,
@@ -150,7 +155,9 @@
  *                                                                                          Closing the chat stream's connection does not stop a turn.)
  *   GET    /api/conversations/:id/turn               -> { active: boolean, botId?: string } (participants; whether a turn is running, and the bot answering now)
  *   POST   /api/conversations/:id/kickoff            -> { started: boolean }              (an empty direct chat with a bot in setup, opened by
- *                                                                                          someone who may manage it: the bot speaks first)
+ *                                                                                          someone who may manage it: the bot speaks first. Also starts it again
+ *                                                                                          while the chat holds only the setup notice and replies that failed, so a
+ *                                                                                          client can retry; fails with not_configured, budget_exceeded or bot_archived)
  *   GET    /api/conversations/:id/people             -> { items: PersonSummary[] }        (participants; the owner and members, by name)
  *   GET    /api/conversations/:id/checkpoints        -> { items: Checkpoint[] }           (participants; newest first; members get `MemberCheckpoint`, here and below.
  *                                                                                          ?limit=n: only the newest n, a whole number of at least 1 with no upper bound; without it,
@@ -317,7 +324,19 @@ import type { ModelPolicy, ModelProfile } from "./management.ts";
 import type { MemoryUsage } from "./services.ts";
 
 export interface ApiError {
-  error: { code: string; message: string };
+  /** `details` carries facts a client can act on, for some codes (see `ForbiddenOriginDetails`). */
+  error: { code: string; message: string; details?: Record<string, unknown> };
+}
+
+/**
+ * `error.details` of a 403 `forbidden_origin`: a browser page on an address the
+ * server does not accept sent a sign-in, setup or code exchange request.
+ */
+export interface ForbiddenOriginDetails {
+  /** The page's address as the browser sent it, or null when it sent none (or not a usable one). */
+  origin: string | null;
+  /** BOTYARD_PUBLIC_URL, the address the server expects to be opened at. */
+  publicUrl: string;
 }
 
 export interface Health {
@@ -345,6 +364,23 @@ export interface SettingsView {
   publicUrl: string;
   auth: { tokenRequired: boolean };
   storage: { documents: string; objects: string; drivers: StorageDriverView[] };
+}
+
+/** `todo`: nothing is broken, but a team would want it done. */
+export type SetupCheckStatus = "ok" | "todo" | "warning" | "error";
+
+/** One thing a workspace needs to be ready for a team. Never contains a secret value. */
+export interface SetupCheck {
+  id: "settings" | "address" | "encryption" | "documents" | "objects" | "disk" | "computers" | "sso" | "models" | "people";
+  title: string;
+  status: SetupCheckStatus;
+  message: string;
+  /** What to do about it, as plain sentences. */
+  fix?: string;
+}
+
+export interface SetupReport {
+  checks: SetupCheck[];
 }
 
 /** Non-secret server feature flags readable by any signed-in user. */

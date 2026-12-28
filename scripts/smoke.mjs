@@ -92,6 +92,8 @@ const api = {
 };
 
 /** The key-less demo model every workspace gets on first start (unless BOTYARD_SEED=off). */
+/** A bot made without instructions would answer by setting itself up (`setup.state: "pending"`). */
+const INSTRUCTIONS = "Answer the smoke test.";
 const DEMO_MODEL = { provider: "prv_demo", model: "demo" };
 
 /** Keys a member must never see anywhere in a bot, message or stream chunk. */
@@ -366,7 +368,7 @@ async function authSmoke() {
     const { items } = await api.get("/api/bots");
     let bot = items.find((b) => !b.archived);
     // A fresh workspace has no bots unless it was seeded; make one so the member checks have something to use.
-    bot ??= await api.post("/api/bots", { name: `Smoke${run}`.slice(0, 40), role: "Smoke test", routing: { primary: DEMO_MODEL, fallbacks: [] } });
+    bot ??= await api.post("/api/bots", { name: `Smoke${run}`.slice(0, 40), role: "Smoke test", instructions: INSTRUCTIONS, routing: { primary: DEMO_MODEL, fallbacks: [] } });
     botId = bot.id;
     conversationId = (await api.post("/api/conversations", { kind: "direct", botIds: [botId] })).id;
     const { reply } = await chat(conversationId, "Hello from the admin.");
@@ -406,7 +408,7 @@ async function smoke() {
     const provider = await api.post("/api/providers", { name: `Smoke ${run}`, kind: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1", apiKey: "smoke-not-a-real-key" });
     check(provider.id && provider.hasApiKey === true && !("apiKey" in provider) && !("apiKeyEnc" in provider), `Provider view is wrong: ${brief(provider)}`);
     const routing = { primary: { provider: provider.id, model: "smoke-model" }, fallbacks: [DEMO_MODEL] };
-    bot = await api.post("/api/bots", { name: `Smoke${run}`.slice(0, 40), role: "Smoke test", routing, computer: { enabled: true, memoryMiB: 256 } });
+    bot = await api.post("/api/bots", { name: `Smoke${run}`.slice(0, 40), role: "Smoke test", instructions: INSTRUCTIONS, routing, computer: { enabled: true, memoryMiB: 256 } });
     const read = await api.get(`/api/bots/${bot.id}`);
     check(read.routing.primary.provider === provider.id && read.routing.fallbacks[0]?.provider === DEMO_MODEL.provider, `Routing did not round-trip: ${brief(read.routing)}`);
     state.providerId = provider.id;

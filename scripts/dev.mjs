@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 mkdirSync(join(rootDir, ".tmp"), { recursive: true });
+// What is already in the environment wins over the file.
+const envFile = join(rootDir, ".env");
+if (existsSync(envFile)) process.loadEnvFile(envFile);
 
 const webPort = process.env.PORT?.trim() || "5181";
 const webOrigin = `http://localhost:${webPort}`;

@@ -13,6 +13,7 @@ import {
   headerKey,
   kindLabel,
   DEFAULT_URL,
+  needsApiKey,
   presetSummary,
   providerToDraft,
   takesBudget,
@@ -35,16 +36,25 @@ const kinds: { value: ProviderKind; label: string; hint: string }[] = [
  * Add a provider (`provider` undefined) or edit one. Render it only while open so each opening starts fresh, and a
  * save already sent from an earlier opening never closes a later one. A save made offline is taken back by Cancel,
  * closing or leaving (see lib/takeBack.ts), after the unsaved-changes question. What is sent is the draft as
- * confirmed; the fields are disabled until it answers.
+ * confirmed; the fields are disabled until it answers. `onSaved` hears of each save that added a provider or sent a
+ * new key, so the connection can be tested.
  */
-export function ProviderDialog({ provider, onClose }: { provider?: PublicProvider; onClose: () => void }) {
+export function ProviderDialog({
+  provider,
+  onClose,
+  onSaved,
+}: {
+  provider?: PublicProvider;
+  onClose: () => void;
+  onSaved?: (saved: PublicProvider) => void;
+}) {
   const client = useQueryClient();
   const toast = useToast();
   const formId = useId();
   const [base] = useState<ProviderDraft>(() => (provider ? providerToDraft(provider) : emptyProviderDraft()));
   const [draft, setDraft] = useState(base);
   const [submitted, setSubmitted] = useState(false);
-  const errors = validateProvider(draft);
+  const errors = validateProvider(draft, provider);
   const shown = submitted ? errors : {};
   const set = (patch: Partial<ProviderDraft>) => setDraft((d) => ({ ...d, ...patch }));
   const readOnly = provider?.kind === "mock";
@@ -72,6 +82,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
       void client.invalidateQueries({ queryKey: qk.providers.all });
       toast.success(provider ? `${saved.name} saved.` : `${saved.name} added.`);
       if (sent.setUpModels) void quickSetup(saved);
+      if (!provider || (sent.draft.keyAction === "replace" && sent.draft.apiKey.trim())) onSaved?.(saved);
       if (guard.shown.current) onClose();
     },
     onError: (err) => {
@@ -202,7 +213,7 @@ export function ProviderDialog({ provider, onClose }: { provider?: PublicProvide
                 )}
               </Field>
 
-              <ApiKeyField provider={provider} draft={draft} set={set} />
+              <ApiKeyField provider={provider} draft={draft} set={set} error={shown.apiKey} />
               {recommended && (
                 <Checkbox
                   checked={setUpModels}
@@ -258,9 +269,20 @@ const keyPlaceholder: Partial<Record<ProviderKind, string>> = {
   xai: "xai-…",
 };
 
-function ApiKeyField({ provider, draft, set }: { provider?: PublicProvider; draft: ProviderDraft; set: (p: Partial<ProviderDraft>) => void }) {
+function ApiKeyField({
+  provider,
+  draft,
+  set,
+  error,
+}: {
+  provider?: PublicProvider;
+  draft: ProviderDraft;
+  set: (p: Partial<ProviderDraft>) => void;
+  error?: string;
+}) {
   const id = useId();
   const hint = `${keySource[draft.kind] ?? "Leave empty if the server needs no key."} Stored encrypted; it is never shown again.`;
+  const required = needsApiKey(draft.kind) && !provider?.hasApiKey;
   if (provider?.hasApiKey && draft.keyAction !== "replace") {
     return (
       <div className="flex flex-col gap-1.5">
@@ -299,7 +321,9 @@ function ApiKeyField({ provider, draft, set }: { provider?: PublicProvider; draf
       <div className="flex gap-2">
         <Input
           id={id}
-          aria-describedby={`${id}-hint`}
+          aria-describedby={error ? `${id}-error ${id}-hint` : `${id}-hint`}
+          aria-invalid={error ? true : undefined}
+          aria-required={required || undefined}
           type="password"
           autoComplete="off"
           spellCheck={false}
@@ -312,6 +336,11 @@ function ApiKeyField({ provider, draft, set }: { provider?: PublicProvider; draf
           <Button onClick={() => set({ keyAction: "keep", apiKey: "" })}>Keep current</Button>
         )}
       </div>
+      {error && (
+        <span id={`${id}-error`} className="text-[12px] text-danger">
+          {error}
+        </span>
+      )}
       <span id={`${id}-hint`} className="text-[12px] text-subtle">
         {hint}
       </span>

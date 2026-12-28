@@ -7,7 +7,8 @@
 #   --target test                     Build an image with devDependencies + vitest for CI VM tests.
 #   --target all-in-one               Build a single container that also serves the built web client.
 #   --build-arg GUEST_IMAGE=<ref>     Reuse a prebuilt guest image instead of rebuilding Alpine+Chromium.
-#   --build-context alpine-apks=<dir> Supply a pre-fetched alpine-chromium-apks.tar archive.
+#   --build-context alpine-apks=<dir> Use an alpine-chromium-apks.tar you already have instead of
+#                                     downloading it (about 430 MB) from the GitHub release.
 #   --build-arg INCLUDE_STORAGE_AWS=1|0   (default: 1; covers AWS S3/DynamoDB and SeaweedFS/MinIO S3)
 #   --build-arg INCLUDE_STORAGE_GCP=1|0   (default: 0)
 #   --build-arg INCLUDE_STORAGE_AZURE=1|0 (default: 0)
@@ -69,6 +70,7 @@ COPY apps/server/src/modules/coordinator/alpine-build-inputs.ts \
      apps/server/src/modules/coordinator/alpine-repository-archive.ts \
      apps/server/src/modules/coordinator/alpine-image.ts \
      apps/server/src/modules/coordinator/build-alpine-chromium.ts \
+     apps/server/src/modules/coordinator/fetch-alpine-archive.ts \
      apps/server/src/modules/coordinator/install-alpine-chromium.ts \
      apps/server/src/modules/coordinator/
 RUN apt-get update \
@@ -78,10 +80,15 @@ ENV UNKERNEL_CACHE_DIR=/opt/unkernel
 RUN install -d -o node -g node /opt/unkernel
 USER node
 RUN --mount=from=alpine-apks,target=/apk-inputs \
-    if [ -f /apk-inputs/alpine-chromium-apks.tar ]; then \
-      export BOTYARD_ALPINE_ARCHIVE=/apk-inputs/alpine-chromium-apks.tar; \
-    else echo "Building from the pinned packages on the Alpine mirror."; fi \
-    && timeout --kill-after=15s 15m node apps/server/src/modules/coordinator/build-alpine-chromium.ts
+    set -eu; \
+    archive=/apk-inputs/alpine-chromium-apks.tar; \
+    if [ ! -f "$archive" ]; then \
+      archive=/tmp/alpine-chromium-apks.tar; \
+      node apps/server/src/modules/coordinator/fetch-alpine-archive.ts "$archive"; \
+    fi; \
+    if [ -f "$archive" ]; then export BOTYARD_ALPINE_ARCHIVE="$archive"; fi; \
+    timeout --kill-after=15s 15m node apps/server/src/modules/coordinator/build-alpine-chromium.ts; \
+    rm -f /tmp/alpine-chromium-apks.tar
 
 # Publishable standalone guest data image (`docker build --target guest ...`).
 FROM scratch AS guest

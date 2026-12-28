@@ -101,7 +101,27 @@ export interface AuthConfig {
   /** True when no user exists yet and the first admin must be created (see POST /api/auth/setup). */
   setupRequired: boolean;
   local: { enabled: boolean };
-  oidc: { enabled: boolean; /** Button label, e.g. "Pocket ID". */ name: string };
+  oidc: {
+    enabled: boolean;
+    /** Button label, e.g. "Pocket ID". */
+    name: string;
+    /** Only while `setupRequired`: the provider names the admins, so the first one can sign in with it and needs no setup code. */
+    namesAdmins?: boolean;
+  };
+  /**
+   * So a client can tell before submitting that its own address would get 403
+   * `forbidden_origin`. Missing from servers older than this field.
+   */
+  origins?: {
+    /** BOTYARD_PUBLIC_URL. */
+    publicUrl: string;
+    /**
+     * Whether a page on the origin given as `?origin=` may sign in and set up: it is the public URL's origin, in
+     * BOTYARD_TRUSTED_ORIGINS or an app origin. Absent without a plain http(s) `?origin=`. The trusted origins
+     * themselves are not listed on this public route.
+     */
+    pageAccepted?: boolean;
+  };
 }
 
 export const LoginInput = z.object({ email: z.string().email(), password: z.string().min(1).max(1024) });

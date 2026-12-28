@@ -6,6 +6,7 @@
 export const qk = {
   health: ["health"] as const,
   settings: ["settings"] as const,
+  setupReport: ["settings", "setup"] as const,
 
   auth: {
     config: ["auth", "config"] as const,

@@ -262,6 +262,51 @@ describe("CSRF and CORS", () => {
     expect((await h.client({ origin: "capacitor://localhost" }).request("POST", "/api/auth/login", ADMIN)).status).toBe(200);
   });
 
+  it("says which address was refused and how to accept it", async () => {
+    const h = await start();
+    const res = await h.client({ origin: "http://192.168.1.20:8787" }).request("POST", "/api/auth/login", ADMIN);
+    expect(res.status).toBe(403);
+    expect(res.json.error.code).toBe("forbidden_origin");
+    expect(res.json.error.details).toEqual({ origin: "http://192.168.1.20:8787", publicUrl: PUBLIC_URL });
+    expect(res.json.error.message).toContain("BOTYARD_PUBLIC_URL=http://192.168.1.20:8787");
+    expect(res.json.error.message).toContain("BOTYARD_TRUSTED_ORIGINS");
+    expect(res.json.error.message).toContain(PUBLIC_URL);
+    // Setup is refused the same way.
+    const setup = await h.client({ origin: "http://192.168.1.20:8787" }).request("POST", "/api/auth/setup", { code: "x", email: "a@example.org", name: "A", password: "long enough pw" });
+    expect(setup.status).toBe(403);
+    expect(setup.json.error.details.origin).toBe("http://192.168.1.20:8787");
+  });
+
+  it("does not echo an odd Origin header", async () => {
+    const h = await start();
+    for (const origin of ["null", "file://", "http://a.example/path", `https://${"a".repeat(400)}.example`]) {
+      const res = await h.client({ origin }).request("POST", "/api/auth/login", ADMIN);
+      expect(res.status).toBe(403);
+      expect(res.json.error.details).toEqual({ origin: null, publicUrl: PUBLIC_URL });
+      expect(res.json.error.message).not.toContain(origin);
+    }
+    const crossSite = await h.client({ origin: null }).request("POST", "/api/auth/login", ADMIN, { "sec-fetch-site": "cross-site" });
+    expect(crossSite.status).toBe(403);
+    expect(crossSite.json.error.details.origin).toBeNull();
+  });
+
+  it("tells a page whether its own address may sign in, without listing the trusted origins", async () => {
+    const h = await start({ env: { BOTYARD_TRUSTED_ORIGINS: "http://localhost:5181" } });
+    const configFor = async (origin?: string) =>
+      (await h.client().request("GET", origin === undefined ? "/api/auth/config" : `/api/auth/config?origin=${encodeURIComponent(origin)}`)).json;
+    const bare = await configFor();
+    expect(bare.origins).toEqual({ publicUrl: PUBLIC_URL });
+    expect(JSON.stringify(bare)).not.toContain("5181");
+    expect((await configFor("http://localhost:5181")).origins).toEqual({ publicUrl: PUBLIC_URL, pageAccepted: true });
+    expect((await configFor(PUBLIC_URL)).origins.pageAccepted).toBe(true);
+    expect((await configFor("http://192.168.1.20:8787")).origins.pageAccepted).toBe(false);
+    // Not a plain web origin: no answer rather than a guess.
+    for (const odd of ["null", "http://a.example/path", "capacitor://localhost", ""]) expect((await configFor(odd)).origins.pageAccepted).toBeUndefined();
+    // The answer matches the check itself.
+    expect((await h.client({ origin: "http://localhost:5181" }).request("POST", "/api/auth/login", ADMIN)).status).toBe(200);
+    expect((await h.client({ origin: "http://192.168.1.20:8787" }).request("POST", "/api/auth/login", ADMIN)).status).toBe(403);
+  });
+
   it("allows credentials only for trusted origins and bearer CORS for app origins", async () => {
     const h = await start();
     const preflight = (origin: string) =>

@@ -33,7 +33,7 @@ describe("Settings by role", () => {
     mockApi({ "GET /api/providers": () => ({ items: [] }), "GET /api/users": () => ({ items: [testAdmin] }) });
     renderWithProviders(<SettingsPage />);
     const nav = await screen.findByRole("complementary", { name: "Settings sections" });
-    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Storage", "Server", "Users"]);
+    expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Setup", "Storage", "Server", "Users"]);
     expect(await screen.findByRole("list", { name: "People" })).toBeTruthy();
   });
 

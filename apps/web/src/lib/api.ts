@@ -61,6 +61,7 @@ import type {
   RoutineRun,
   RoutineWithWebhook,
   SettingsView,
+  SetupReport,
   StorageTestResult,
   WebhookAck,
   WebhookDelivery,
@@ -293,11 +294,20 @@ const put = <T>(path: string, body: unknown) => request<T>("PUT", path, { body }
 const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, { body });
 const del = (path: string) => request<Ok>("DELETE", path);
 
+/** What POST /api/providers/:id/test answers. `code` says which outcome it was. */
+export interface ProviderTestResult {
+  ok: boolean;
+  code?: "ok" | "key_not_checked" | "no_key" | "key_rejected" | "rate_limited" | "timeout" | "unreachable" | "bad_response" | "provider_error";
+  message: string;
+  latencyMs?: number;
+}
+
 export const api = {
   health: () => get<Health>("/api/health"),
 
   auth: {
-    config: () => request<AuthConfig>("GET", "/api/auth/config", { signIn: true }),
+    // The page's origin lets the server say whether sign-in from here would be refused (origins.pageAccepted).
+    config: () => request<AuthConfig>("GET", `/api/auth/config?origin=${enc(window.location.origin)}`, { signIn: true }),
     setup: (input: SetupInput) => publicPost<LoginResult>("/api/auth/setup", input),
     login: (input: LoginInput) => publicPost<LoginResult>("/api/auth/login", input),
     /** Trades the one-time code from a single sign-on deep link, with the verifier of the flow this device started. */
@@ -331,6 +341,7 @@ export const api = {
 
   settings: {
     get: () => get<SettingsView>("/api/settings"),
+    setup: () => get<SetupReport>("/api/settings/setup"),
     testStorage: () => post<StorageTestResult>("/api/settings/storage/test"),
   },
 
@@ -339,7 +350,7 @@ export const api = {
     create: (input: ProviderInput) => post<PublicProvider>("/api/providers", input),
     update: (id: string, input: ProviderPatch) => patch<PublicProvider>(`/api/providers/${enc(id)}`, input),
     remove: (id: string) => del(`/api/providers/${enc(id)}`),
-    test: (id: string) => post<{ ok: boolean; message: string; latencyMs?: number }>(`/api/providers/${enc(id)}/test`),
+    test: (id: string) => post<ProviderTestResult>(`/api/providers/${enc(id)}/test`),
     balance: (id: string) => get<ProviderBalance>(`/api/providers/${enc(id)}/balance`),
     models: (id: string) => get<List<ProviderModel>>(`/api/providers/${enc(id)}/models`),
   },

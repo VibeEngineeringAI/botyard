@@ -6,6 +6,7 @@
   "packageManager": "pnpm@12.18.0",
   "engines": { "node": ">=24.20" },
   "scripts": {
+    "botyard": "node apps/server/src/cli.ts",
     "dev": "node scripts/dev.mjs",
     "dev:server": "pnpm --filter @botyard/server dev",
     "dev:web": "pnpm --filter @botyard/web dev",

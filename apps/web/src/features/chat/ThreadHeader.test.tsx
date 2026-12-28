@@ -190,8 +190,8 @@ it.each([false, true])("keeps a draft after a failed greeting (creation notice s
       ? apiError(503, "unavailable", "Please try again.") : { started: false },
   });
   const client = renderThread("c_intro");
-  const retry = await screen.findByRole("button", { name: "Retry greeting" });
-  expect(screen.getByText(/Couldn’t start the greeting/)).toBeTruthy();
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("Atlas couldn't send its first message. Please try again.");
   const header = within(screen.getByRole("banner"));
   expect(header.getByText("Computer")).toBeTruthy();
   expect(header.queryByText("Stopped")).toBeNull();
@@ -199,16 +199,14 @@ it.each([false, true])("keeps a draft after a failed greeting (creation notice s
   await userEvent.type(input, "Compare these ideas");
   if (noticeSaved) {
     await act(async () => { await client.invalidateQueries({ queryKey: qk.conversations.messages("c_intro") }); });
-    expect(await screen.findByText(/Send a message to tell Atlas/)).toBeTruthy();
-    expect(screen.getByText(/Couldn’t start the greeting/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Retry greeting" })).toBeNull();
-    expect(input.value).toBe("Compare these ideas");
-    expect(attempts).toBe(1);
-    return;
+    expect(await screen.findByText("Atlas was just created.")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Atlas couldn't send its first message.");
   }
-  await userEvent.click(retry);
-  expect(await screen.findByText(/Tell Atlas what you’d like help with/)).toBeTruthy();
-  expect(screen.queryByRole("button", { name: "Retry greeting" })).toBeNull();
+  expect(attempts).toBe(1);
+  // The server starts a bot again whether or not its creation notice was saved.
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText(noticeSaved ? /Send a message to tell Atlas/ : /Tell Atlas what you’d like help with/)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(input.value).toBe("Compare these ideas");
   expect(attempts).toBe(2);
 });

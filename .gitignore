@@ -6,6 +6,7 @@ design/
 *.log
 .env
 .env.*
+botyard-secret.yaml
 !.env.example
 docs/screenshots/tmp/
 .tmp/

@@ -53,6 +53,7 @@ import { ThreadScroller } from "./Thread.tsx";
 import { resolveAuthor, type ChatMessage } from "./types.ts";
 import { useMarkRead } from "./useMarkRead.ts";
 import { useConversationChat } from "./useConversationChat.ts";
+import { KickoffFailed, lastFailedReply, notStartedYet, type KickoffFailure } from "./kickoff.tsx";
 import { RetryMessageContext } from "./unavailable.tsx";
 import { FocusHandoffContext, useFocusHandoff } from "./focusHandoff.ts";
 import { useVoiceCall } from "../voice/useVoiceCall.ts";
@@ -106,6 +107,9 @@ export function ThreadPage() {
   const botsLookup: BotsLookup = { known: bots.data !== undefined, failed: bots.isError, retry: () => void bots.refetch() };
   return <Thread key={conversationId} conversation={conversation.data} confirmed={!conversation.isPlaceholderData} bots={bots.byId} botsLookup={botsLookup} />;
 }
+
+/** The new bot's first message: `replies` counts the bot's replies when it was asked, so a new one ends `starting`. */
+type KickoffState = { state: "idle" } | { state: "starting"; replies: number } | { state: "failed"; error: unknown };
 
 /** Whether the bot list ever answered; only then is a bot missing from it deleted. */
 export interface BotsLookup {
@@ -578,24 +582,40 @@ function Thread({
   );
 
   // A bot that was just created speaks first: opening its empty chat starts it asking what it is for.
+  // If that fails, the chat says why and offers to try again (kickoff.tsx).
   const inSetup = directBot?.setup?.state === "pending" && !archivedBot && mayManage(directBot.createdBy);
   const kickedOff = useRef(false);
-  const [greeting, setGreeting] = useState<"idle" | "starting" | "skipped" | { error: string }>("idle");
-  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0 && pending.length === 0;
-  // A successful kickoff stores a system notice before the bot's first reply.
-  const starting = greeting === "starting" && messages.length < 2;
-  const startGreeting = useCallback(() => {
-    setGreeting("starting");
-    api.conversations.kickoff(conversation.id).then(
-      ({ started }) => { if (!started) setGreeting("skipped"); },
-      (err) => setGreeting({ error: errorMessage(err) }),
-    );
-  }, [conversation.id]);
-  useEffect(() => {
-    if (!inSetup || !empty || kickedOff.current) return;
+  const [kickoff, setKickoff] = useState<KickoffState>({ state: "idle" });
+  const starting = kickoff.state === "starting";
+  const unstarted = inSetup && !historyQuery.isPending && !historyQuery.error && pending.length === 0 && notStartedYet(messages);
+  const failedReply = unstarted ? lastFailedReply(messages) : undefined;
+  const replies = messages.filter((m) => m.role === "assistant").length;
+  const repliesRef = useRef(replies);
+  repliesRef.current = replies;
+  const startKickoff = useCallback(() => {
     kickedOff.current = true;
-    startGreeting();
-  }, [inSetup, empty, startGreeting]);
+    setKickoff({ state: "starting", replies: repliesRef.current });
+    api.conversations
+      .kickoff(conversation.id)
+      .then(({ started }) => {
+        if (!started) setKickoff({ state: "idle" });
+      })
+      .catch((error: unknown) => setKickoff({ state: "failed", error }));
+  }, [conversation.id]);
+  // Once per visit, and not over a failed reply: that waits for the person to try again.
+  useEffect(() => {
+    if (!unstarted || failedReply || answering || kickedOff.current) return;
+    startKickoff();
+  }, [unstarted, failedReply, answering, startKickoff]);
+  // Starting ends with the bot's reply, finished or failed, or with the person writing first.
+  useEffect(() => {
+    if (kickoff.state === "starting" && (replies > kickoff.replies || !unstarted)) setKickoff({ state: "idle" });
+  }, [kickoff, replies, unstarted]);
+  const kickoffFailure: KickoffFailure | undefined = !unstarted || answering || starting ? undefined
+    : kickoff.state === "failed" ? { kind: "request", error: kickoff.error }
+    : failedReply ? { kind: "reply", ...failedReply }
+    : undefined;
+  const empty = !historyQuery.isPending && !historyQuery.error && messages.length === 0 && pending.length === 0;
 
   return (
     <>
@@ -655,14 +675,6 @@ function Thread({
                       : `Tell ${directBot.name} what you’d like help with and how you want the answer to look.`
                     : directBot.role || "Describe what you want to get done, or ask a question to get started."}
                 </p>
-                {inSetup && typeof greeting === "object" && !answering && (
-                  <>
-                    <p role="alert" className="m-0 max-w-[44ch] text-sm text-danger [overflow-wrap:anywhere]">
-                      Couldn’t start the greeting. {greeting.error}
-                    </p>
-                    <Button size="sm" onClick={startGreeting}>Retry greeting</Button>
-                  </>
-                )}
               </div>
             ) : empty && (
               <EmptyState
@@ -712,10 +724,9 @@ function Thread({
                 {marker?.afterId === message.id && markerView}
               </Fragment>
             ))}
-            {/* The creation notice can be saved before kickoff fails. A nonempty chat cannot retry kickoff. */}
-            {inSetup && directBot && !answering && !starting && !pending.length && messages.length === 1 && messages[0]?.role === "system" && (
-              <p role={typeof greeting === "object" ? "alert" : undefined} className="m-0 text-center text-sm text-subtle [overflow-wrap:anywhere]">
-                {typeof greeting === "object" && <span className="text-danger">Couldn’t start the greeting. {greeting.error} </span>}
+            {/* Only the creation notice is here and the bot isn't about to speak: the person goes first. */}
+            {unstarted && directBot && !answering && !starting && !kickoffFailure && messages.length > 0 && (
+              <p className="m-0 text-center text-sm text-subtle [overflow-wrap:anywhere]">
                 Send a message to tell {directBot.name} what you need.
               </p>
             )}
@@ -741,6 +752,7 @@ function Thread({
             {(answering || starting) && (!streamingId || handoffs.size > 0) && (
               <WorkingRow bot={directBot ?? answeringBots[0]} label={workingLabel} />
             )}
+            {kickoffFailure && directBot && <KickoffFailed bot={directBot} failure={kickoffFailure} isAdmin={isAdmin} onRetry={startKickoff} />}
             {error && (
               <div role="alert" className="flex flex-wrap items-center gap-2.5 rounded-panel border border-line bg-surface px-3.5 py-2.5 text-[13px]">
                 <Icon.Alert size={16} className="text-danger" />

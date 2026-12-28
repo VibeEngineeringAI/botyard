@@ -81,47 +81,160 @@ function parseModels(kind: Provider["kind"], raw: unknown): { id: string; name?:
   }));
 }
 
-async function fetchModels(ctx: AppContext, provider: Provider): Promise<Model[]> {
-  if (provider.kind === "mock") return [{ id: "demo" }];
-  const signal = AbortSignal.timeout(10_000);
+/** Why a provider check failed or how it passed, stable for the client to branch on. */
+type ProviderCheckCode =
+  | "ok" | "key_not_checked" | "no_key" | "key_rejected" | "rate_limited" | "timeout" | "unreachable" | "bad_response" | "provider_error";
+
+/** A failed call to a provider, with a message that is safe to show: it never carries remote text. */
+class ProviderFailure extends HttpError {
+  readonly reason: ProviderCheckCode;
+  constructor(reason: ProviderCheckCode, message: string) {
+    super(502, "provider_error", message);
+    this.reason = reason;
+  }
+}
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const KEY_REJECTED = "The API key was rejected. Check that it's correct and active.";
+
+function savedKey(ctx: AppContext, provider: Provider): string | undefined {
+  if (!provider.apiKeyEnc) return undefined;
   try {
-    const url = new URL(provider.baseUrl ?? defaultBaseUrl[provider.kind] ?? openRouterUrl);
-    url.pathname = url.pathname.replace(/\/+$/, "") + (provider.kind === "google" ? "/v1beta/models" : "/models");
-    const headers = new Headers(provider.headers);
-    const key = provider.apiKeyEnc && ctx.secrets.decrypt(provider.apiKeyEnc, { aad: secretAad.provider(provider.id), allowUnbound: true });
-    if (provider.kind === "anthropic") {
-      // One page holds every model Anthropic lists today; the default page size does not.
-      url.searchParams.set("limit", "1000");
-      headers.set("anthropic-version", ANTHROPIC_VERSION);
-      if (key) headers.set("x-api-key", key);
-    } else if (provider.kind === "google") {
-      url.searchParams.set("pageSize", "1000");
-      if (key) headers.set("x-goog-api-key", key);
-    } else if (key) headers.set("Authorization", `Bearer ${key}`);
-    const response = await fetch(url, { method: "GET", headers, signal, redirect: "manual" });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new HttpError(502, "provider_error", `Provider returned HTTP ${response.status} (${STATUS_CODES[response.status] ?? "request failed"}).`);
-    }
-    let raw: unknown;
-    try {
-      raw = JSON.parse(await readCapped(response, MODEL_LIST_MAX_BYTES, signal));
-    } catch (error) {
-      if (error instanceof ResponseTooLarge) throw new HttpError(502, "provider_error", "The provider's model list is too large.");
-      throw error;
-    }
-    const parsed = parseModels(provider.kind, raw);
-    if (!parsed) throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
-    return parsed.map(({ id, name, contextLength }) => {
-      if (key && (id.includes(key) || name?.includes(key))) {
-        throw new HttpError(502, "provider_error", "The provider returned an invalid model list.");
-      }
-      return { id, ...(name != null && { name }), ...(contextLength != null && { contextLength }) };
-    });
+    return ctx.secrets.decrypt(provider.apiKeyEnc, { aad: secretAad.provider(provider.id), allowUnbound: true });
+  } catch {
+    // The decryption error names key ids, not the key, but it means nothing to the person testing.
+    throw new ProviderFailure("provider_error", "The saved API key couldn't be decrypted. Enter it again.");
+  }
+}
+
+function statusFailure(kind: Provider["kind"], status: number): ProviderFailure {
+  const label = `HTTP ${status} (${STATUS_CODES[status] ?? "request failed"})`;
+  // Google answers a bad key with 400 API_KEY_INVALID; the model list sends nothing else that could be invalid.
+  if (status === 401 || status === 403 || (kind === "google" && status === 400)) return new ProviderFailure("key_rejected", KEY_REJECTED);
+  if (status === 429) return new ProviderFailure("rate_limited", "The provider is limiting requests right now (HTTP 429). Wait a minute and test again.");
+  if (status >= 300 && status < 400) return new ProviderFailure("provider_error", `The provider answered with a redirect, ${label}. Check the base URL.`);
+  if (status === 404) return new ProviderFailure("provider_error", `The provider returned ${label}. Check the base URL.`);
+  if (status >= 500) return new ProviderFailure("provider_error", `The provider returned ${label}. It may be down; try again shortly.`);
+  return new ProviderFailure("provider_error", `The provider returned ${label}.`);
+}
+
+/** Fetch exceptions, remote status text and response bodies may echo credentials: only the error's kind is reported. */
+function networkFailure(error: unknown, signal: AbortSignal): ProviderFailure {
+  if (signal.aborted) {
+    return new ProviderFailure("timeout", `The provider didn't answer within ${REQUEST_TIMEOUT_MS / 1000} seconds. Check the base URL, or try again.`);
+  }
+  const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+    return new ProviderFailure("unreachable", "Couldn't find the provider's address. Check the base URL and your DNS.");
+  }
+  if (code === "ECONNREFUSED") {
+    return new ProviderFailure("unreachable", "The provider refused the connection. Check the base URL and that the server is running.");
+  }
+  return new ProviderFailure("unreachable", "Couldn't reach the provider. Check the base URL and your network connection.");
+}
+
+/** A GET to the provider's API under `path`, authenticated the way its kind expects. Returns only a 2xx response. */
+async function providerGet(provider: Provider, path: string, key: string | undefined, signal: AbortSignal): Promise<Response> {
+  const url = new URL(provider.baseUrl ?? defaultBaseUrl[provider.kind] ?? openRouterUrl);
+  url.pathname = url.pathname.replace(/\/+$/, "") + path;
+  const headers = new Headers(provider.headers);
+  if (provider.kind === "anthropic") {
+    // One page holds every model Anthropic lists today; the default page size does not.
+    url.searchParams.set("limit", "1000");
+    headers.set("anthropic-version", ANTHROPIC_VERSION);
+    if (key) headers.set("x-api-key", key);
+  } else if (provider.kind === "google") {
+    url.searchParams.set("pageSize", "1000");
+    if (key) headers.set("x-goog-api-key", key);
+  } else if (key) headers.set("Authorization", `Bearer ${key}`);
+  let response: Response;
+  try {
+    response = await fetch(url, { method: "GET", headers, signal, redirect: "manual" });
   } catch (error) {
-    if (error instanceof HttpError) throw error;
-    // Fetch exceptions, remote status text and response bodies may echo credentials.
-    throw new HttpError(502, "provider_error", signal.aborted ? "The provider timed out." : "Could not read the provider's model list.");
+    throw networkFailure(error, signal);
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw statusFailure(provider.kind, response.status);
+  }
+  return response;
+}
+
+/** Reads the model list. `key` defaults to the saved key; pass null to ask without one. */
+async function fetchModels(ctx: AppContext, provider: Provider, key: string | null | undefined = savedKey(ctx, provider)): Promise<Model[]> {
+  if (provider.kind === "mock") return [{ id: "demo" }];
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const response = await providerGet(provider, provider.kind === "google" ? "/v1beta/models" : "/models", key ?? undefined, signal);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readCapped(response, MODEL_LIST_MAX_BYTES, signal));
+  } catch (error) {
+    if (error instanceof ResponseTooLarge) throw new ProviderFailure("bad_response", "The provider's model list is too large.");
+    if (error instanceof SyntaxError) throw new ProviderFailure("bad_response", "The provider returned an invalid model list.");
+    throw networkFailure(error, signal);
+  }
+  const parsed = parseModels(provider.kind, raw);
+  if (!parsed) throw new ProviderFailure("bad_response", "The provider returned an invalid model list.");
+  return parsed.map(({ id, name, contextLength }) => {
+    if (key && (id.includes(key) || name?.includes(key))) {
+      throw new ProviderFailure("bad_response", "The provider returned an invalid model list.");
+    }
+    return { id, ...(name != null && { name }), ...(contextLength != null && { contextLength }) };
+  });
+}
+
+interface ProviderCheck {
+  ok: boolean;
+  code: ProviderCheckCode;
+  message: string;
+  /** The model list read along the way, when it was. */
+  models?: Model[];
+}
+
+/**
+ * Tests that the provider answers and that its saved key is accepted, with calls that need the key and spend no tokens:
+ * OpenRouter's key endpoint (its model list is public), every other vendor's model list. An OpenAI-compatible server
+ * may need no key at all, so its list is asked for again without the key to tell whether the key was checked.
+ */
+async function checkProvider(ctx: AppContext, provider: Provider): Promise<ProviderCheck> {
+  if (provider.kind === "mock") {
+    return { ok: true, code: "ok", message: "The built-in demo model is ready. It needs no API key.", models: [{ id: "demo" }] };
+  }
+  let key: string | undefined;
+  try {
+    key = savedKey(ctx, provider);
+    if (!key && provider.kind !== "openai-compatible") return { ok: false, code: "no_key", message: "No API key is saved for this provider." };
+    if (provider.kind === "openrouter") {
+      const response = await providerGet(provider, "/key", key, AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+      await response.body?.cancel();
+    }
+    const models = await fetchModels(ctx, provider, key);
+    const available = `${models.length} ${models.length === 1 ? "model is" : "models are"} available`;
+    if (provider.kind !== "openai-compatible") return { ok: true, code: "ok", message: `Connected. The key works and ${available}.`, models };
+    if (!key) {
+      return { ok: true, code: "key_not_checked", message: `Connected, and ${available}. This server doesn't require an API key.`, models };
+    }
+    const keyless = await fetchModels(ctx, provider, null).then(
+      () => true,
+      // Any refusal or failure without the key leaves the keyed answer standing.
+      (error: unknown) => {
+        if (error instanceof ProviderFailure) return false;
+        throw error;
+      },
+    );
+    if (keyless) {
+      return {
+        ok: true, code: "key_not_checked", models,
+        message: `Connected, and ${available}. This server also answers without a key, so the saved key wasn't checked.`,
+      };
+    }
+    return { ok: true, code: "ok", message: `Connected. The key works and ${available}.`, models };
+  } catch (error) {
+    if (!(error instanceof ProviderFailure)) throw error;
+    if (error.reason === "key_rejected" && !key) {
+      return { ok: false, code: "no_key", message: "This server requires an API key, and none is saved." };
+    }
+    return { ok: false, code: error.reason, message: error.message };
   }
 }
 
@@ -176,16 +289,10 @@ export function registerProviders(app: Hono, ctx: AppContext) {
   app.post("/api/providers/:id/test", async c => {
     const doc = await get(c.req.param("id"));
     const start = performance.now();
-    let ok = true;
-    let message = "The provider is reachable.";
-    try {
-      await fetchModels(ctx, doc.data);
-    } catch (error) {
-      if (!(error instanceof HttpError)) throw error;
-      ok = false;
-      message = error.message;
-    }
-    return c.json({ ok, message, latencyMs: Math.round(performance.now() - start) });
+    const { models, ...result } = await checkProvider(ctx, doc.data);
+    // A passing test has just read the list the model pickers are about to ask for.
+    if (models) cache.set(doc.data.id, { version: doc.version, expires: ctx.now() + 300_000, items: models });
+    return c.json({ ...result, latencyMs: Math.round(performance.now() - start) });
   });
   app.get("/api/providers/:id/models", async c => {
     const id = c.req.param("id");

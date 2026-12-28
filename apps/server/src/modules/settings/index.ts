@@ -7,6 +7,7 @@ import {
   type Conversation,
   type Health,
   type SettingsView,
+  type SetupReport,
   type StorageDriverView,
   type StorageTestResult,
   type StoragePlugin,
@@ -18,6 +19,7 @@ import { HttpError, type AppContext, type ServerModule } from "../../context.ts"
 import { isParticipant, optionalViewer, requireAdmin, sessionIdOf, viewerOf } from "../../lib/auth.ts";
 import { readJson } from "../../lib/http.ts";
 import { inspectEncryptedSecrets, rotateEncryptedSecrets } from "../../lib/secret-rotation.ts";
+import { runSetupChecks } from "../../setup/checks.ts";
 import { DRIVERS, loadDriverEnv, type DriverInfo } from "../../storage.ts";
 import { forMemberComputerEvent } from "../coordinator/records.ts";
 
@@ -427,6 +429,12 @@ export function createSettingsModule(options: SettingsOptions = {}): ServerModul
         storage: { documents: ctx.config.documents, objects: ctx.config.objects, drivers },
       };
       return c.json(view);
+    });
+
+    app.get("/api/settings/setup", async (c) => {
+      requireAdmin(c);
+      const report: SetupReport = { checks: await runSetupChecks({ config: ctx.config, stores: ctx, now: ctx.now }) };
+      return c.json(report);
     });
 
     app.post("/api/settings/storage/test", async (c) => {
