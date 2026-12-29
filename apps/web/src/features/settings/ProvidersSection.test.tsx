@@ -47,6 +47,22 @@ describe("recommended models", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
+  it("adds SubQ with the native endpoint and recommended Savant profile", async () => {
+    const server = mockApi({ "GET /api/providers": () => ({ items: [] }), "POST /api/providers": created, "POST /api/models/quick-setup": () => setupResult });
+    renderWithProviders(<ProvidersSection />);
+    await userEvent.click(await screen.findByRole("button", { name: "Add provider" }));
+    const d = within(await screen.findByRole("dialog", { name: "Add a model provider" }));
+    await userEvent.click(d.getByRole("radio", { name: /SubQ/ }));
+    await userEvent.type(d.getByRole("textbox", { name: "Name" }), "SubQ");
+    await userEvent.type(d.getByLabelText("API key"), "fixture-subq");
+    expect(d.getByText(/SubQ Savant 1.5 for every tier/)).toBeTruthy();
+    await userEvent.click(d.getByRole("button", { name: "Add provider" }));
+    await waitFor(() => expect(server.writes().map(w => [w.path, w.body])).toEqual([
+      ["/api/providers", { name: "SubQ", kind: "subq", baseUrl: "https://api.subq.ai/v1", headers: {}, apiKey: "fixture-subq" }],
+      ["/api/models/quick-setup", { providerId: "prv_new" }],
+    ]));
+  });
+
   it("adds the provider without models when unchecked, and never offers it for an OpenAI-compatible server", async () => {
     const server = mockApi({ "GET /api/providers": () => ({ items: [] }), "POST /api/providers": created });
     const d = await addAnthropic();

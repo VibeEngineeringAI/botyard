@@ -128,15 +128,15 @@ function AdminChecklist({ onCreate }: { onCreate: () => void }) {
 
 function ChooseChatModel({ providers, profiles, policy }: { providers: PublicProvider[]; profiles: readonly ModelProfile[]; policy: ModelPolicy | undefined }) {
   const client = useQueryClient();
-  const ids = new Set(providers.map((provider) => provider.id));
-  const existing = profiles.filter((profile) => profile.enabled && ids.has(profile.provider));
+  const chatModel = (provider: PublicProvider, model: string) => provider.kind !== "subq" || !model.startsWith("subq-snap-");
+  const existing = profiles.filter(profile => profile.enabled && providers.some(p => p.id === profile.provider && chatModel(p, profile.model)));
   const lists = useQueries({
     queries: providers.map((provider) => ({ queryKey: qk.providers.models(provider.id), queryFn: () => api.providers.models(provider.id) })),
   });
   const options = [
     ...existing.map((profile) => ({ value: `profile:${profile.id}`, label: `${profile.label} (${profile.model})` })),
     ...providers.flatMap((provider, i) => (lists[i]?.data?.items ?? [])
-      .filter((model) => !existing.some((profile) => profile.provider === provider.id && profile.model === model.id))
+      .filter((model) => chatModel(provider, model.id) && !existing.some((profile) => profile.provider === provider.id && profile.model === model.id))
       .map((model) => ({ value: `model:${provider.id}:${model.id}`, label: `${model.name?.trim() || model.id} (${provider.name})` }))),
   ];
   const loadingModels = lists.some((list) => list.isPending);
@@ -154,11 +154,14 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
         const modelId = rest.slice(providerId.length + 1);
         const provider = providers.find((p) => p.id === providerId)!;
         const info = lists[providers.indexOf(provider)]?.data?.items.find((model) => model.id === modelId);
+        const preset = providerPresetFor(provider.kind)?.standard;
+        const savant = provider.kind === "subq" && preset && modelId.startsWith("subq-savant-") ? preset : undefined;
         const created = await api.models.createProfile({
           label: (info?.name?.trim() || modelId).slice(0, 80),
           provider: providerId,
           model: modelId,
           tier: "medium",
+          ...(savant && { supports: savant.supports, contextTokens: savant.contextTokens }),
           ...(info?.contextLength && info.contextLength >= 1000 && { contextTokens: Math.floor(info.contextLength) }),
         });
         profileId = created.id;
@@ -190,7 +193,9 @@ function ChooseChatModel({ providers, profiles, policy }: { providers: PublicPro
             Use recommended models
           </Button>
           <p className="m-0 text-sm font-normal text-subtle">
-            From {recommended.name}: {preset.fast.label} for quick work, {preset.standard.label} for everyday chat, {preset.complex.label} for hard problems.
+            {preset.kind === "subq"
+              ? "Savant 1.5 adjusts reasoning effort to the task, from quick answers to complex work."
+              : <>From {recommended.name}: {preset.fast.label} for quick work, {preset.standard.label} for everyday chat, {preset.complex.label} for hard problems.</>}
           </p>
           <p className="m-0 mt-1 text-sm font-normal text-subtle">Or pick one model for everything:</p>
         </div>

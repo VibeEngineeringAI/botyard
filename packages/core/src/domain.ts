@@ -21,10 +21,10 @@ export const WORKSPACE_ID = "default";
 // --- Models and providers ---------------------------------------------------
 
 /**
- * `openai`, `anthropic`, `google` and `xai` talk to those vendors' own APIs.
+ * `openai`, `anthropic`, `google`, `xai` and `subq` talk to those vendors' own APIs.
  * `openai-compatible` is for any other server that speaks OpenAI chat completions.
  */
-export const ProviderKind = z.enum(["openrouter", "openai", "anthropic", "google", "xai", "openai-compatible", "mock"]);
+export const ProviderKind = z.enum(["openrouter", "openai", "anthropic", "google", "xai", "subq", "openai-compatible", "mock"]);
 export type ProviderKind = z.infer<typeof ProviderKind>;
 
 export const Provider = z.object({

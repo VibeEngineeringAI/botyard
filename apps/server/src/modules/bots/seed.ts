@@ -12,6 +12,7 @@ const envProviders = [
   { id: "prv_anthropic", name: "Anthropic", kind: "anthropic", envKeys: ["ANTHROPIC_API_KEY"], defaultModel: "claude-sonnet-5-5" },
   { id: "prv_google", name: "Google Gemini", kind: "google", envKeys: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], defaultModel: "gemini-3-pro" },
   { id: "prv_xai", name: "xAI Grok", kind: "xai", envKeys: ["XAI_API_KEY"], defaultModel: "grok-5" },
+  { id: "prv_subq", name: "SubQ", kind: "subq", envKeys: ["SUBQ_API_KEY"], defaultModel: "subq-savant-1.5" },
 ] as const;
 
 const team = [

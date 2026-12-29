@@ -88,13 +88,14 @@ it("does not carry one kind's address over when only the kind is changed", async
   }
 });
 
-it("reads Google's model list with x-goog-api-key and xAI's with a bearer token", async () => {
+it("reads Google's model list with x-goog-api-key and xAI and SubQ with a bearer token", async () => {
   const { app, close } = await createTestApp({ modules: [bots], config: { env: { BOTYARD_SEED: "off" } } });
   try {
     const seen: { url: string; headers: Headers }[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = String(input);
       seen.push({ url, headers: new Headers(init?.headers) });
+      if (url.includes("api.subq.ai")) return Response.json({ data: [{ id: "subq-savant-1.5", name: "Savant" }, { id: "subq-snap-1.3" }] });
       return Response.json(url.includes("googleapis")
         ? { models: [{ name: "models/gemini-3.8-live", displayName: "Gemini Live", inputTokenLimit: 131_072 }, { name: "models/gemini-3-pro" }] }
         : { object: "list", data: [{ id: "grok-voice-latest", object: "model" }] });
@@ -115,6 +116,14 @@ it("reads Google's model list with x-goog-api-key and xAI's with a bearer token"
     expect(await (await app.request(`/api/providers/${xai.id}/models`)).json()).toEqual({ items: [{ id: "grok-voice-latest" }] });
     expect(seen[1]!.url).toBe("https://api.x.ai/v1/models");
     expect(seen[1]!.headers.get("authorization")).toBe("Bearer xai-fixture");
+
+    const subq = await (await create({ name: "SubQ", kind: "subq", apiKey: "subq-fixture" })).json();
+    expect(subq).toMatchObject({ kind: "subq", baseUrl: "https://api.subq.ai/v1", hasApiKey: true });
+    expect(await (await app.request(`/api/providers/${subq.id}/models`)).json()).toEqual({
+      items: [{ id: "subq-savant-1.5", name: "Savant" }, { id: "subq-snap-1.3" }],
+    });
+    expect(seen[2]!.url).toBe("https://api.subq.ai/v1/models");
+    expect(seen[2]!.headers.get("authorization")).toBe("Bearer subq-fixture");
 
     // A model list that echoes the key is refused, as for the other vendors.
     vi.mocked(globalThis.fetch).mockImplementation(async () => Response.json({ models: [{ name: "models/g-fixture" }] }));

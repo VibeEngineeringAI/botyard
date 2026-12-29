@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import type { ListPrice, ModelProfile, ModelProfileInput, ModelProfilePatch, ModelTier, PublicProvider } from "@botyard/core";
-import { LIST_PRICES_AS_OF, listPrice } from "@botyard/core/rules";
+import { LIST_PRICES_AS_OF, SUBQ_PRICES_AS_OF, listPrice } from "@botyard/core/rules";
 import { api, errorMessage, type List, type ProviderModel } from "../../lib/api.ts";
 import { qk } from "../../lib/queryKeys.ts";
 import { useDiscardableMutation } from "../../lib/discardable.ts";
@@ -149,6 +149,7 @@ export function ProfileDialog({ open, onClose, profile, providers }: { open: boo
   const provider = providers.find((p) => p.id === draft.provider);
   // What a call is charged at when the fields below are left empty.
   const published = listPrice(provider?.kind, draft.model);
+  const priceDate = provider?.kind === "subq" ? SUBQ_PRICES_AS_OF : LIST_PRICES_AS_OF;
   const ownPrice = draft.priceIn.trim() !== "" || draft.priceOut.trim() !== "" || draft.priceCached.trim() !== "";
   const listed = useQuery<List<ProviderModel>>({ queryKey: qk.providers.models(draft.provider), queryFn: () => api.providers.models(draft.provider), enabled: false });
 
@@ -206,7 +207,7 @@ export function ProfileDialog({ open, onClose, profile, providers }: { open: boo
               />
             )}
           </Field>
-          <Field label="Model" hint="Pick from the provider's list or type any slug." error={errors.model}>
+          <Field label="Model" hint={provider?.kind === "subq" ? "Use Savant for chat and tools. Assign Snap only to Review." : "Pick from the provider's list or type any slug."} error={errors.model}>
             {({ id, describedBy, invalid }) => (
               <ModelCombobox
                 id={id}
@@ -278,7 +279,7 @@ export function ProfileDialog({ open, onClose, profile, providers }: { open: boo
               : published
                 ? ownPrice
                   ? `Your price is used instead of ${provider?.name ?? "the provider"}'s published one (${priceText(published)}). Empty all three fields to go back to it.`
-                  : `Leave these empty to use ${provider?.name ?? "the provider"}'s published price: ${priceText(published)}, as checked on ${new Date(`${LIST_PRICES_AS_OF}T00:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" })}. Enter your own if you pay something else.`
+                  : `Leave these empty to use ${provider?.name ?? "the provider"}'s published price: ${priceText(published)}, as checked on ${new Date(`${priceDate}T00:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" })}. Enter your own if you pay something else.`
                 : ownPrice
                   ? "Costs of this model are estimated from this price."
                   : "No published price is known for this model here. Until it has a price, its tokens are counted and its cost is not."}

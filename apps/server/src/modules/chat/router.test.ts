@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { keys, type ModelRef } from "@botyard/core";
-import { lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
-import { estimateCharge, estimateTokens, FailoverModel, REASONING_OUTPUT_FLOOR, type CallRecord, type LanguageModelV4 } from "./router.ts";
+import { experimental_decide } from "ai";
+import { ComputerSpec, keys, type ModelRef } from "@botyard/core";
+import { fakeCoordinator, lastUserText, readChunks, scripted, startHarness, streamedText, type Harness, type Step } from "./test-helpers.ts";
+import { resolveDecisionModel, estimateCharge, estimateTokens, FailoverModel, REASONING_OUTPUT_FLOOR, type CallRecord, type LanguageModelV4 } from "./router.ts";
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -145,6 +146,64 @@ describe("model routing", () => {
     expect(http.seen[0]).toMatchObject({ url: "http://llm.test/v1/chat/completions", headers: { authorization: "Bearer sk-local-secret", "x-team": "botyard" } });
     const answer = (await h.messages(id))[1]!;
     expect(answer.meta).toMatchObject({ provider: "prv_local", model: "good", fellBack: true, inputTokens: 7, outputTokens: 3 });
+  });
+
+  it("keeps Savant reasoning sealed while replaying it on tool calls and later turns", async () => {
+    let step = 0;
+    const http = mockHttp(({ body }) => {
+      if (!body.stream) return json({ choices: [{ message: { role: "assistant", content: "Notes" }, finish_reason: "stop" }] });
+      if (++step > 1) return sse("Read", { prompt_tokens_details: { cached_tokens: 5 } });
+      const delta = {
+        reasoning: "rt1.sealed",
+        tool_calls: [{ index: 0, type: "function", id: "read1", function: { name: "computer_read_file", arguments: '{"path":"notes.txt"}' } }],
+      };
+      return eventStream([{
+        id: "c", model: "subq-savant-1.5", choices: [{ index: 0, delta, finish_reason: "tool_calls" }],
+        usage: { prompt_tokens: 11, completion_tokens: 12, total_tokens: 23, completion_tokens_details: { reasoning_tokens: 6 } },
+      }]);
+    });
+    h = await startHarness({ fetch: http.fetch });
+    h.ctx.services.coordinator = fakeCoordinator();
+    await h.addProvider({ id: "prv_subq", kind: "subq" }, "fixture-subq");
+    const bot = await h.addBot("Savant", {
+      computer: ComputerSpec.parse({ enabled: true }),
+      routing: { primary: { provider: "prv_subq", model: "subq-savant-1.5" }, fallbacks: [] },
+    });
+    const id = await direct(h, bot.id);
+    const chunks = await readChunks(await h.send(id, "read notes"));
+    expect(streamedText(chunks)).toBe("Read");
+    expect(chunks.some(c => c.type === "reasoning-delta" && c.delta)).toBe(false);
+    const answer = (await h.messages(id))[1]!;
+    expect(answer.parts).toContainEqual(expect.objectContaining({ type: "reasoning", text: "" }));
+    expect(answer.meta).toMatchObject({ cacheReadTokens: 5, outputTokens: 15, inputTokens: 18 });
+    await readChunks(await h.send(id, "what else?"));
+    const turns = http.seen.filter(s => s.body.stream);
+    expect(turns[0]).toMatchObject({
+      url: "https://api.subq.ai/v1/chat/completions", headers: { authorization: "Bearer fixture-subq" },
+      body: { model: "subq-savant-1.5", temperature: 1, reasoning_effort: "high", prompt_cache_key: expect.any(String), max_tokens: 32768, stream_options: { include_usage: true } },
+    });
+    expect(turns).toHaveLength(3);
+    expect(turns[1]!.body.prompt_cache_key).toBe(turns[0]!.body.prompt_cache_key);
+    for (const turn of turns.slice(1)) {
+      expect(turn.body.messages).toContainEqual(expect.objectContaining({ role: "assistant", reasoning: "rt1.sealed" }));
+      expect(JSON.stringify(turn.body)).not.toContain("reasoning_content");
+    }
+  });
+
+  it("uses Snap's decisions endpoint for review questions, including custom gateways", async () => {
+    const http = mockHttp(() => json({ answers: { summarize: { type: "noul", noul: 0.87 } }, usage: { input_tokens: 123, output_tokens: 0 } }));
+    h = await startHarness();
+    await h.addProvider({ id: "prv_snap", kind: "subq", baseUrl: "https://gateway.example/v1/" }, "snap-key");
+    const model = await resolveDecisionModel(h.ctx, { provider: "prv_snap", model: "subq-snap-1.3" }, { fetch: http.fetch });
+    const result = await experimental_decide({
+      model: model!, state: { notes: "test" }, questions: { summarize: { type: "boolean", instructions: "Summarize?" } },
+    });
+    expect(http.seen[0]).toMatchObject({
+      url: "https://gateway.example/v1/systemone", headers: { authorization: "Bearer snap-key" },
+      body: { model: "subq-snap-1.3", store: false, state: { notes: "test" }, questions: { summarize: { type: "noul", instructions: "Summarize?" } } },
+    });
+    expect(result.answers.summarize).toEqual({ type: "boolean", probability: 0.87 });
+    expect(result.usage).toMatchObject({ inputTokens: 123, outputTokens: 0 });
   });
 
   it("answers text turns through xAI's and Google's OpenAI-compatible endpoints", async () => {
@@ -431,8 +490,6 @@ it("reports a partial answer if the provider reaches EOF without a finish chunk"
 it("redacts SDK errors after a tool step from the stream, history and diagnostic output", async () => {
   const { inspect } = await import("node:util");
   const { vi } = await import("vitest");
-  const { fakeCoordinator } = await import("./test-helpers.ts");
-  const { ComputerSpec } = await import("@botyard/core");
   const fixture = "fixture-second-step-key";
   const diagnostics: string[] = [];
   const spy = vi.spyOn(console, "error").mockImplementation((...args) => { diagnostics.push(inspect(args, { depth: 6 })); });

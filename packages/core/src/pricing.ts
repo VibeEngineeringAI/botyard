@@ -7,14 +7,14 @@
  *   dollars per million tokens. They know nothing of a negotiated discount, a
  *   batch, flex or fast tier, or regional pricing, so a cost worked out from
  *   them is an estimate and is shown as one.
- * - Only first-party endpoints get a default: provider kinds `anthropic` and
- *   `openai`. OpenRouter reports the cost of each call itself, and an
+ * - Only first-party endpoints get a default: provider kinds `anthropic`,
+ *   `openai` and `subq`. OpenRouter reports the cost of each call itself, and an
  *   `openai-compatible` endpoint can be anyone's, at any price.
  * - A model that is not listed has no default: its cost stays unknown until
  *   its profile is given a price.
  *
- * Prices change. Check both tables against the sources when updating and move
- * LIST_PRICES_AS_OF.
+ * Prices change. Check prices against the sources when updating and move
+ * LIST_PRICES_AS_OF (SUBQ_PRICES_AS_OF for SubQ).
  *   Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
  *   OpenAI:    https://developers.openai.com/api/docs/pricing
  *              https://developers.openai.com/api/docs/guides/prompt-caching (what a cache write costs)
@@ -33,7 +33,7 @@ export interface ListPrice extends TokenPrice {
   };
 }
 
-/** The day the tables below were last checked against the providers' pricing pages. */
+/** The day OpenAI and Anthropic were last checked against the providers' pricing pages. */
 export const LIST_PRICES_AS_OF = "2026-11-26";
 
 /**
@@ -122,7 +122,16 @@ const OPENAI: Record<string, ListPrice> = {
   "o3-pro": gpt(20, undefined, 80),
 };
 
-const TABLES: Partial<Record<ProviderKind, Record<string, ListPrice>>> = { anthropic: ANTHROPIC, openai: OPENAI };
+// https://subq.ai/pricing (standard rates, excluding temporary discounts).
+export const SUBQ_PRICES_AS_OF = "2026-12-29";
+const savant: ListPrice = { inputPerMTok: 0.1, cacheReadPerMTok: 0.01, outputPerMTok: 0.5 };
+const snap: ListPrice = { inputPerMTok: 0.04, outputPerMTok: 0 };
+const SUBQ: Record<string, ListPrice> = {
+  "subq-savant-1.4": savant, "subq-savant-1.5": savant, "subq-savant-latest": savant,
+  "subq-snap-1.3": snap, "subq-snap-latest": snap,
+};
+
+const TABLES: Partial<Record<ProviderKind, Record<string, ListPrice>>> = { anthropic: ANTHROPIC, openai: OPENAI, subq: SUBQ };
 
 /**
  * The published price of a model at a provider of this kind, or undefined

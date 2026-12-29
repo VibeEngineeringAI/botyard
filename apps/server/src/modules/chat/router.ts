@@ -11,6 +11,8 @@ import { getModelCapabilities as anthropicCapabilities } from "@ai-sdk/anthropic
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { keys, listPrice, tokenCharge, type Bot, type ComplexityTier, type ModelChoice, type ModelProfile, type ModelRef, type Provider, type TaskKind } from "@botyard/core";
+import { defaultBaseUrl } from "../bots/providers.ts";
+import { savantModel, snapModel } from "./subq.ts";
 import { providersFor } from "../bots/provider-store.ts";
 import type { AppContext } from "../../context.ts";
 import { secretAad } from "../../lib/secret-rotation.ts";
@@ -228,6 +230,17 @@ export async function resolveModel(
       });
       return { ref, kind: provider.kind, model: anthropic.languageModel(ref.model) };
     }
+    case "subq": {
+      const key = apiKey(ctx, provider);
+      if (!key) throw new ModelUnavailableError(`The provider "${provider.name}" has no API key. Add one in Settings.`, { category: "auth" });
+      if (ref.model.startsWith("subq-snap-")) {
+        throw new ModelUnavailableError("SubQ Snap only handles review decisions. Choose Savant for chat.", { category: "bad_request" });
+      }
+      const model = savantModel({
+        baseURL: provider.baseUrl ?? defaultBaseUrl.subq!, apiKey: key, headers: provider.headers, ...fetchOption,
+      }, provider.id, ref.model);
+      return { ref, kind: provider.kind, model };
+    }
     case "openai-compatible": {
       if (!provider.baseUrl) throw new ModelUnavailableError(`The provider "${provider.name}" has no base URL.`, { category: "not_configured" });
       const key = apiKey(ctx, provider);
@@ -274,6 +287,9 @@ export async function resolveDecisionModel(ctx: AppContext, ref: ModelRef, optio
   const key = provider && apiKey(ctx, provider);
   if (!provider || !key) return undefined;
   const settings = { apiKey: key, ...(provider.baseUrl ? { baseURL: provider.baseUrl } : {}), headers: provider.headers, ...(options.fetch ? { fetch: options.fetch } : {}) };
+  if (provider.kind === "subq" && ref.model.startsWith("subq-snap-")) {
+    return snapModel({ ...settings, baseURL: provider.baseUrl ?? defaultBaseUrl.subq! }, ref.model);
+  }
   if (provider.kind === "openai") return createOpenAI(settings).decisionModel(ref.model);
   if (provider.kind === "anthropic") return createAnthropic(settings).decisionModel(ref.model);
   return undefined;
@@ -458,12 +474,12 @@ function markAnthropicCache(prompt: CallOptions["prompt"]): CallOptions["prompt"
 }
 
 /**
- * OpenAI caches prompt prefixes on its own and uses this key to send calls
+ * OpenAI and SubQ cache prompt prefixes and use this key to send calls
  * with the same start to the same cache. Every conversation of a bot starts
  * with the same system prompt, so the key also takes the first message, which
  * tells conversations apart and stays put until a compaction rewrites it.
  */
-function openaiCacheKey(prompt: CallOptions["prompt"]): string {
+function promptCacheKey(prompt: CallOptions["prompt"]): string {
   const firstTurn = prompt.findIndex((message) => message.role !== "system");
   return createHash("sha256").update(JSON.stringify(prompt.slice(0, firstTurn < 0 ? prompt.length : firstTurn + 1))).digest("hex").slice(0, 32);
 }
@@ -487,6 +503,15 @@ function reasoningSummaryOptions(kind: "openai" | "anthropic", candidate: Candid
 
 /** Adjusts a call for the vendor it goes to. */
 function vendorOptions({ ref: candidate, kind }: ResolvedModel, options: CallOptions): CallOptions {
+  if (kind === "subq") {
+    // Savant shares the output budget with reasoning. Tiny title/classifier
+    // limits can otherwise return a successful response with no visible text.
+    const effort = candidate.tier === "complex" ? "max" : candidate.tier === "simple" || options.maxOutputTokens !== undefined ? "low" : "high";
+    return {
+      ...options, temperature: 1, maxOutputTokens: Math.max(options.maxOutputTokens ?? 0, 32_768),
+      providerOptions: { ...options.providerOptions, subq: { reasoningEffort: effort, prompt_cache_key: promptCacheKey(options.prompt) } },
+    };
+  }
   if (kind !== "openai" && kind !== "anthropic") return options;
   const adjusted = options.maxOutputTokens !== undefined && options.maxOutputTokens < REASONING_OUTPUT_FLOOR
     ? { ...options, maxOutputTokens: REASONING_OUTPUT_FLOOR }
@@ -502,7 +527,7 @@ function vendorOptions({ ref: candidate, kind }: ResolvedModel, options: CallOpt
   // Stateless: OpenAI keeps no copy of the exchange to continue from later. The history is sent each time.
   return {
     ...adjusted,
-    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: openaiCacheKey(adjusted.prompt), ...summaries, ...adjusted.providerOptions?.openai } },
+    providerOptions: { ...adjusted.providerOptions, openai: { store: false, promptCacheKey: promptCacheKey(adjusted.prompt), ...summaries, ...adjusted.providerOptions?.openai } },
   };
 }
 
@@ -770,6 +795,21 @@ export class FailoverModel implements LanguageModelV4 {
     this.allFailed(record, lastError);
   }
 
+  /** Savant can be silent until reasoning finishes, especially on large inputs. */
+  private startDeadline(kind: Provider["kind"], attempt: AbortController) {
+    const configured = this.options.firstChunkTimeoutMs;
+    const ms = kind === "subq" && configured === 45_000 ? 180_000 : configured;
+    let timer: ReturnType<typeof setTimeout>;
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const error = new ModelUnavailableError(`It did not start answering within ${Math.round(ms / 1000)} seconds.`, { category: "timeout" });
+        attempt.abort(error);
+        reject(error);
+      }, ms);
+    });
+    return { timedOut, clear: () => clearTimeout(timer) };
+  }
+
   async doStream(options: CallOptions): Promise<StreamResult> {
     const task = this.taskFor(options.prompt);
     const record = this.begin(task, options);
@@ -782,27 +822,18 @@ export class FailoverModel implements LanguageModelV4 {
       if (options.abortSignal?.aborted) onAbort();
       else options.abortSignal?.addEventListener("abort", onAbort, { once: true });
       const detach = () => options.abortSignal?.removeEventListener("abort", onAbort);
-      // The same deadline as the candidate loop for the response to start; after that passThrough's chunk timeout applies.
-      const { firstChunkTimeoutMs } = this.options;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timedOut = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          const error = new ModelUnavailableError(`It did not start answering within ${Math.round(firstChunkTimeoutMs / 1000)} seconds.`, { category: "timeout" });
-          attempt.abort(error);
-          reject(error);
-        }, firstChunkTimeoutMs);
-      });
-      timedOut.catch(() => {}); // it is only awaited inside the race below
+      let deadline: ReturnType<FailoverModel["startDeadline"]> | undefined;
       try {
         const resolved = await this.resolve(candidate);
-        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
-        clearTimeout(timer);
+        deadline = this.startDeadline(resolved.kind, attempt);
+        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), deadline.timedOut]);
+        deadline?.clear();
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         record.chosen = resolved.ref;
         record.chosenIndex = 0;
         return this.passThrough(record, result, [], { cleanup: detach, abort: (reason) => attempt.abort(reason) });
       } catch (error) {
-        clearTimeout(timer);
+        deadline?.clear();
         detach();
         this.failed(record, candidate, error, started);
         this.finish(record);
@@ -810,7 +841,6 @@ export class FailoverModel implements LanguageModelV4 {
       }
     }
     let lastError: unknown;
-    const { firstChunkTimeoutMs } = this.options;
     for (const [index, candidate] of (await this.candidatesFor(task)).entries()) {
       if (options.abortSignal?.aborted) {
         this.finish(record);
@@ -820,23 +850,16 @@ export class FailoverModel implements LanguageModelV4 {
       const attempt = new AbortController();
       const onAbort = () => attempt.abort(options.abortSignal?.reason);
       options.abortSignal?.addEventListener("abort", onAbort, { once: true });
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timedOut = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          const error = new ModelUnavailableError(`It did not start answering within ${Math.round(firstChunkTimeoutMs / 1000)} seconds.`, { category: "timeout" });
-          attempt.abort(error);
-          reject(error);
-        }, firstChunkTimeoutMs);
-      });
-      timedOut.catch(() => {}); // it is only awaited inside the races below
+      let deadline: ReturnType<FailoverModel["startDeadline"]> | undefined;
       let reader: ReadableStreamDefaultReader<StreamPart> | undefined;
       try {
         const resolved = await this.resolve(candidate);
-        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), timedOut]);
+        deadline = this.startDeadline(resolved.kind, attempt);
+        const result = await Promise.race([resolved.model.doStream({ ...optionsFor(resolved, options, record.contextTokens), abortSignal: attempt.signal }), deadline.timedOut]);
         reader = result.stream.getReader();
         const buffered: StreamPart[] = [];
         for (;;) {
-          const next = await Promise.race([reader.read(), timedOut]);
+          const next = await Promise.race([reader.read(), deadline.timedOut]);
           if (next.done) throw new ModelUnavailableError("The provider closed the stream before answering.", { category: "empty" });
           if (next.value.type === "error") throw next.value.error;
           if (next.value.type === "finish") throw new ModelUnavailableError("The provider finished without answering.", { category: "empty" });
@@ -844,7 +867,7 @@ export class FailoverModel implements LanguageModelV4 {
           if ((next.value.type === "text-delta" || next.value.type === "reasoning-delta") && !next.value.delta) continue;
           if (!NOT_CONTENT.has(next.value.type)) break;
         }
-        clearTimeout(timer);
+        deadline?.clear();
         record.attempts.push({ ...choiceOf(candidate), ok: true, ms: Math.round(performance.now() - started) });
         this.lock(resolved.ref, task, index, record);
         return this.passThrough(record, { ...result, stream: undefined as never }, buffered, {
@@ -853,7 +876,7 @@ export class FailoverModel implements LanguageModelV4 {
           abort: (reason) => attempt.abort(reason),
         });
       } catch (error) {
-        clearTimeout(timer);
+        deadline?.clear();
         options.abortSignal?.removeEventListener("abort", onAbort);
         reader?.cancel().catch(() => {});
         this.failed(record, candidate, error, started);

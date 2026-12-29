@@ -29,6 +29,7 @@ const kinds: { value: ProviderKind; label: string; hint: string }[] = [
   { value: "anthropic", label: "Anthropic", hint: "Claude models, with an Anthropic key." },
   { value: "google", label: "Google Gemini", hint: "Gemini models and Gemini Live voice, with a Google AI key." },
   { value: "xai", label: "xAI Grok", hint: "Grok models and Grok Voice, with an xAI key." },
+  { value: "subq", label: "SubQ", hint: "Savant for chat and tools, Snap for review decisions." },
   { value: "openai-compatible", label: "OpenAI-compatible", hint: "vLLM, Ollama, LiteLLM or another gateway." },
 ];
 
@@ -261,6 +262,7 @@ const keySource: Partial<Record<ProviderKind, string>> = {
   anthropic: "From platform.claude.com/settings/keys.",
   google: "From aistudio.google.com/apikey.",
   xai: "From console.x.ai.",
+  subq: "From console.subq.ai/api-keys.",
 };
 const keyPlaceholder: Partial<Record<ProviderKind, string>> = {
   openrouter: "sk-or-v1-…",

@@ -6,7 +6,7 @@ Botyard is a self-hosted, open-source workspace for running a team of always-on 
 - **Per-bot Linux computers:** Every bot can lease its own [unkernel](https://github.com/pithings/unkernel) Linux VM (WebAssembly-isolated, no KVM or root required) that boots on demand, snapshots its disk, and powers off when idle.
 - **Routines & webhooks:** Run bots on cron schedules or from idempotent incoming webhooks.
 - **Marketplace:** Install skills and MCP servers onto bots.
-- **Flexible models & storage:** Route per bot across OpenRouter, OpenAI, Anthropic, Google Gemini, xAI Grok, or any OpenAI-compatible endpoint. Store state on local disk (SQLite + filesystem) or on AWS, Google Cloud, or Azure.
+- **Flexible models & storage:** Route per bot across OpenRouter, OpenAI, Anthropic, Google Gemini, xAI Grok, SubQ, or any OpenAI-compatible endpoint. Store state on local disk (SQLite + filesystem) or on AWS, Google Cloud, or Azure.
 
 ## Quickstart
 
@@ -73,6 +73,7 @@ Without any API keys, Botyard starts with a key-less built-in demo model so you 
 - `ANTHROPIC_API_KEY` — Anthropic
 - `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) — Google Gemini
 - `XAI_API_KEY` — xAI Grok
+- `SUBQ_API_KEY` — [SubQ Savant and Snap](docs/RUNNING.md#subq)
 
 Set `BOTYARD_SEED=on` before first start to create four sample bots (Atlas, Juno, Pike, Wren) and a starter group chat.
 

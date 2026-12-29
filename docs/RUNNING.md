@@ -216,8 +216,19 @@ The demo model (`prv_demo`, model `demo`) needs no key. On first start, any of t
 - `ANTHROPIC_API_KEY` → `prv_anthropic` (Anthropic)
 - `GEMINI_API_KEY` or `GOOGLE_API_KEY` → `prv_google` (Google Gemini)
 - `XAI_API_KEY` → `prv_xai` (xAI Grok)
+- `SUBQ_API_KEY` → `prv_subq` (SubQ Savant 1.5)
 
-With `BOTYARD_SEED=on`, the sample bots route to the first configured real provider (preferring OpenRouter, then OpenAI, Anthropic, Google Gemini, xAI Grok) with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API), `google`, `xai`, or any `openai-compatible` endpoint. The first-party providers need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
+With `BOTYARD_SEED=on`, the sample bots route to the first configured real provider (preferring OpenRouter, then OpenAI, Anthropic, Google Gemini, xAI Grok, then SubQ) with the demo model as fallback. Other providers are created through `POST /api/providers` or the web client (Settings → Model providers): `openrouter`, `openai` (OpenAI's Responses API; requests are sent with `store: false`, so OpenAI keeps no copy to continue from), `anthropic` (Anthropic's Messages API), `google`, `xai`, `subq`, or any `openai-compatible` endpoint. The first-party providers need only a key; a base URL is for a gateway in front of them. Each bot routes through `routing.primary`, then `routing.fallbacks` in order.
+
+### SubQ
+
+1. Create a key in the [SubQ console](https://console.subq.ai/api-keys). Open **Models → Providers → Add provider**, pick **SubQ**, enter a name and the key, and leave the base URL empty for `https://api.subq.ai/v1`. For an empty workspace you can instead pass `SUBQ_API_KEY` to the server on first start with seeding enabled.
+2. Use recommended models to set up `subq-savant-1.5` for Fast, Everyday and Heavy. This changes the default policy. Uncheck automatic setup to keep your current policy, then add a profile and assign it to selected tasks. Test the connection and check the provider's model list for availability.
+3. Optionally create a separate `subq-snap-1.3` profile and assign it only to **Review** in the policy's per-task settings. Snap answers the reviewer's yes/no questions through `/systemone` with `store: false`. Keep Savant on tasks that generate text, including titles and summaries.
+
+Savant uses Chat Completions with tools, image input and a 4M-token context window. Simple, standard and complex chat tiers use low, high and maximum reasoning effort respectively. Short helper calls use low effort. The default output budget of 32,768 tokens includes reasoning. A profile's explicit output cap still applies. Botyard preserves SubQ's opaque reasoning state for later turns with the same provider.
+
+The [SubQ plan](https://docs.subq.ai/using-the-api/plans/) applies to direct API calls across the organization's keys. Botyard estimates usage at standard list rates, including cached input. Check the SubQ console for remaining weekly usage, discounts and prepaid charges. Review [SubQ data retention](https://docs.subq.ai/using-the-api/data-retention/) before connecting private data.
 
 The Providers page shows what is left to spend. OpenRouter reports it: the limit that applies to the key, and the account's credit if the key may read it (a key that may not says so; OpenRouter lets management keys and some account owners' keys). OpenAI and Anthropic report neither to an ordinary API key, so for those and other providers an admin can enter a monthly budget. It is compared with the spend Botyard recorded in the current UTC month, so it is an estimate that leaves out other uses of the same key, and it never stops a bot (a bot's own daily limit does).
 

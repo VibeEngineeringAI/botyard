@@ -26,7 +26,14 @@ export interface ProviderPreset {
   complex: PresetModelSpec;
 }
 
+// Savant handles all text tiers. Snap only answers structured decision questions.
+const savant: PresetModelSpec = {
+  model: "subq-savant-1.5", label: "SubQ Savant 1.5", tier: "medium", contextTokens: 4_000_000,
+  supports: { tools: true, images: true, reasoning: true },
+};
+
 export const PROVIDER_PRESETS: Record<ProviderPreset["kind"], ProviderPreset> = {
+  subq: { kind: "subq", fast: savant, standard: savant, complex: savant },
   anthropic: {
     kind: "anthropic",
     fast: { model: "claude-haiku-5-5", label: "Claude Haiku 5.5", tier: "small", contextTokens: 200_000, supports: { tools: true, images: true, reasoning: false } },

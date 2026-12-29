@@ -186,6 +186,19 @@ describe("FirstChat", () => {
     expect(api.writes()).toEqual([{ method: "POST", path: "/api/models/quick-setup", body: { providerId: "prv_claude", policyId: "mpl_std" } }]);
   });
 
+  it("keeps Snap review profiles and discovered Snap models out of the chat picker", async () => {
+    const subq: PublicProvider = { ...openai, id: "prv_subq", kind: "subq", name: "SubQ" };
+    mockApi({
+      "GET /api/providers": () => ({ items: [subq] }),
+      "GET /api/models/profiles": () => ({ items: [profile("mpf_snap", "Snap", { provider: subq.id, model: "subq-snap-1.3" })] }),
+      "GET /api/models/policies": () => ({ items: [standard] }),
+      "GET /api/providers/prv_subq/models": () => ({ items: [{ id: "subq-snap-latest" }, { id: "subq-savant-1.5" }] }),
+    });
+    renderWithProviders(<FirstChat onCreate={() => {}} />);
+    expect(await screen.findByRole("option", { name: /subq-savant-1.5/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /snap/i })).toBeNull();
+  });
+
   it("does not offer recommended models for an OpenAI-compatible server", async () => {
     server({ providers: [demoProvider, openai], profiles: [demoProfile], policies: [standard] });
     renderWithProviders(<FirstChat onCreate={() => {}} />);

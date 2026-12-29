@@ -10,6 +10,12 @@ describe("listPrice", () => {
     expect(listPrice("openai", "gpt-6-luna")).toMatchObject({ inputPerMTok: 0.1, outputPerMTok: 0.5, cacheReadPerMTok: 0.01 });
   });
 
+  it("uses standard SubQ rates for Savant cache hits and text-only Snap decisions", () => {
+    expect(listPrice("subq", "subq-savant-1.5")).toEqual({ inputPerMTok: 0.1, cacheReadPerMTok: 0.01, outputPerMTok: 0.5 });
+    expect(listPrice("subq", "subq-snap-latest")).toEqual({ inputPerMTok: 0.04, outputPerMTok: 0 });
+    expect(listPrice("openai-compatible", "subq-savant-1.5")).toBeUndefined();
+  });
+
   it("knows what OpenAI charges for writing to the prompt cache, for the models that charge for it", () => {
     // The "30m write" column: 1.25 times input, at the short and the long-context prices.
     expect(listPrice("openai", "gpt-6.2-astra")).toMatchObject({ cacheWritePerMTok: 10, long: { cacheWritePerMTok: 20 } });

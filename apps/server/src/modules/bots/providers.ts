@@ -18,6 +18,7 @@ export const defaultBaseUrl: Partial<Record<Provider["kind"], string>> = {
   anthropic: "https://api.anthropic.com/v1",
   google: "https://generativelanguage.googleapis.com",
   xai: "https://api.x.ai/v1",
+  subq: "https://api.subq.ai/v1",
 };
 /** The Anthropic API version the model list is read with. */
 const ANTHROPIC_VERSION = "2023-06-01";

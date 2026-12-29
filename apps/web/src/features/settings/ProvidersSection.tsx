@@ -82,6 +82,7 @@ const kindHint: Record<PublicProvider["kind"], string> = {
   anthropic: "Anthropic's own API",
   google: "Google Gemini API",
   xai: "xAI Grok API",
+  subq: "SubQ API",
   "openai-compatible": "Self-hosted server or gateway",
   mock: "Canned replies · no key needed",
 };

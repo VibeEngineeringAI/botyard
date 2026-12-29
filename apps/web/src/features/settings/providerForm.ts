@@ -10,6 +10,7 @@ export const DEFAULT_URL: Partial<Record<ProviderKind, string>> = {
   anthropic: "https://api.anthropic.com/v1",
   google: "https://generativelanguage.googleapis.com",
   xai: "https://api.x.ai/v1",
+  subq: "https://api.subq.ai/v1",
 };
 
 export const kindLabel: Record<ProviderKind, string> = {
@@ -18,6 +19,7 @@ export const kindLabel: Record<ProviderKind, string> = {
   anthropic: "Anthropic",
   google: "Google Gemini",
   xai: "xAI Grok",
+  subq: "SubQ",
   "openai-compatible": "OpenAI-compatible",
   mock: "Built-in demo",
 };

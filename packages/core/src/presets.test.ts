@@ -7,6 +7,9 @@ describe("model presets and simple policy slots", () => {
     expect(providerPresetFor("openai-compatible")).toBeUndefined();
     const anthropic = providerPresetFor("anthropic")!;
     expect(uniquePresetSpecs(anthropic).map((s) => s.model)).toEqual(["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]);
+    expect(uniquePresetSpecs(providerPresetFor("subq")!)).toEqual([
+      expect.objectContaining({ model: "subq-savant-1.5", contextTokens: 4_000_000, supports: { tools: true, images: true, reasoning: true } }),
+    ]);
     const openrouter = providerPresetFor("openrouter")!;
     expect(uniquePresetSpecs(openrouter)).toHaveLength(1);
   });
